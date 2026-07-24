@@ -1,0 +1,25 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: nexuscore
+      POSTGRES_PASSWORD: nexuscore-dev
+      POSTGRES_DB: nexuscore
+    ports:
+      - "5432:5432"
+    volumes:
+      # Anything here runs once, automatically, on first container init —
+      # standard behavior of the official postgres image, not something
+      # NexusCore has to do itself. That's what the README's "About
+      # pgstore" note means by "docker compose up already does this
+      # automatically."
+      - ./migrations:/docker-entrypoint-initdb.d
+      - nexuscore-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nexuscore"]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  nexuscore-postgres-data:

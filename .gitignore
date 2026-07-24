@@ -1,0 +1,48 @@
+# NexusCore — repo-root .gitignore
+# (the web/ frontend keeps its own .gitignore for node_modules/dist.)
+
+# ---- Compiled binaries -------------------------------------------------
+# Windows executables anywhere (no source file uses .exe).
+*.exe
+*.dll
+*.so
+*.dylib
+# The Core binary when built at the repo root (`go build -o nexuscore ...`).
+# Leading slash anchors to root so it never matches the modules/ or cmd/
+# source directories.
+/nexuscore
+# Recommended output dirs — build here to keep binaries out of git.
+/bin/
+/dist/
+
+# ---- Go test / profiling output ----------------------------------------
+*.test          # `go test -c` binaries
+*.out           # coverage.out, cpu.out, autotest scratch, etc.
+*.prof
+coverage.*
+
+# ---- Secrets & local config (never commit) -----------------------------
+# The file secrets backend writes these (normally under the OS config dir,
+# but ignore them defensively in case config points at the repo).
+*.enc
+secrets.index.json
+.env
+.env.*
+
+# ---- Local workspace overrides -----------------------------------------
+# Sandbox/CI-only workspace files with machine-specific replace directives.
+go.work.sandbox
+go.work.*.local
+
+# ---- OS / editor junk --------------------------------------------------
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~
+
+# NOTE — intentionally committed, do NOT ignore:
+#   go.work, go.work.sum      (define the multi-module workspace)
+#   proto/gen/**              (generated stubs are committed so a fresh
+#                              checkout builds without protoc)

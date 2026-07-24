@@ -1,0 +1,176 @@
+// module.proto defines the wire contract between NexusCore Core and any
+// out-of-process module, in any language. It is the single source of truth
+// for that boundary: the generated Go stubs at proto/gen/go/ are the only
+// thing a module is allowed to import from Core (a module must never import
+// core/internal/*), and Parts D-H all build against exactly this contract.
+//
+// Two services, in opposite directions:
+//
+//   - CoreService is exposed by Core and called by a module. It is how a
+//     module reaches back into Core's shared infrastructure — the event bus,
+//     the record store, and its own scoped secrets — without linking Core's
+//     code. The Core side is backed by module.Deps (see
+//     core/internal/module/grpcmodule).
+//   - ModuleService is exposed by each module and called by Core. It is the
+//     lifecycle surface the in-process module.Module interface already
+//     describes (Start/Stop), plus a HealthCheck for liveness.
+//
+// Compatibility rule, binding once any of Parts D-H depends on this: changes
+// are additive only — new fields and new RPCs are fine; renumbering or
+// removing fields is not.
+syntax = "proto3";
+
+package nexuscore.module.v1;
+
+option go_package = "nexuscore/proto/gen/go/modulev1;modulev1";
+
+// CoreService is exposed by Core and called by modules. Only live calls
+// travel over it — publishing events, reading/writing records, and reading
+// or writing the caller's own secrets. Non-secret configuration (vault
+// paths, folder paths, API base URLs) is deliberately NOT carried here: it
+// is handed to the module process at spawn time via environment variables
+// or command-line arguments instead, so this surface stays limited to
+// runtime traffic.
+service CoreService {
+  // PublishEvent publishes one event onto Core's event bus (and persists it
+  // via Core's store, mirroring what the in-process HTTP path does). A
+  // module-originated event's topic must follow "module.<module_id>.<kind>"
+  // — see Event.topic.
+  rpc PublishEvent(PublishEventRequest) returns (PublishEventResponse);
+
+  // SaveRecord persists one typed record for the calling module. record_type
+  // is module-defined (e.g. "message", "note"); payload is opaque bytes
+  // (typically JSON). See the module_records model in the consolidated
+  // architecture doc section 7.
+  rpc SaveRecord(SaveRecordRequest) returns (SaveRecordResponse);
+
+  // ListRecords returns previously saved records for the calling module,
+  // newest first, optionally filtered by record_type.
+  rpc ListRecords(ListRecordsRequest) returns (ListRecordsResponse);
+
+  // GetSecret reads one secret. The key must fall within the caller's own
+  // "<module_id>." namespace; Core enforces this from the identity it
+  // assigned the caller, never from a value the caller supplies.
+  rpc GetSecret(GetSecretRequest) returns (GetSecretResponse);
+
+  // SetSecret writes one secret, under the same "<module_id>." scoping rule
+  // as GetSecret.
+  rpc SetSecret(SetSecretRequest) returns (SetSecretResponse);
+
+  // SubscribeEvents streams every future event whose topic matches pattern.
+  // Pattern matching is Core's own (one trailing ".*" wildcard segment, or
+  // "*" for everything) — see core/internal/eventbus.
+  rpc SubscribeEvents(SubscribeEventsRequest) returns (stream Event);
+}
+
+// ModuleService is exposed by each module and called by Core. It mirrors the
+// in-process module.Module lifecycle (Start/Stop) across the process
+// boundary, plus a liveness probe.
+service ModuleService {
+  // Start tells the module to begin work. It should return once the module
+  // is ready; long-running work belongs on the module's own goroutines/
+  // threads, not blocking this call — the same contract module.Module.Start
+  // documents in-process.
+  rpc Start(StartRequest) returns (StartResponse);
+
+  // Stop tells the module to release everything Start acquired and return.
+  rpc Stop(StopRequest) returns (StopResponse);
+
+  // HealthCheck reports whether the module is alive and serving.
+  rpc HealthCheck(HealthCheckRequest) returns (HealthCheckResponse);
+}
+
+// Event is the wire form of core/internal/eventbus.Event. created_at is
+// carried as unix milliseconds rather than a well-known Timestamp to keep
+// the contract dependency-free and unambiguous across languages.
+message Event {
+  string id = 1;
+  string topic = 2;
+  string source = 3;
+  bytes payload = 4;
+  int64 created_at_unix_ms = 5;
+}
+
+message PublishEventRequest {
+  // The event to publish. id and created_at_unix_ms may be left unset; Core
+  // fills them in and echoes the result back on PublishEventResponse.
+  Event event = 1;
+}
+
+message PublishEventResponse {
+  // The event as Core stored it, including any id / created_at_unix_ms Core
+  // assigned.
+  Event event = 1;
+}
+
+// Record is the wire form of a module_records row (consolidated architecture
+// doc section 7): a typed, module-scoped blob.
+message Record {
+  string id = 1;
+  string module_id = 2;
+  string record_type = 3;
+  bytes payload = 4;
+  int64 created_at_unix_ms = 5;
+}
+
+message SaveRecordRequest {
+  // module_id names the owning module. Core validates it against the
+  // caller's assigned identity and rejects a mismatch, so a module cannot
+  // write records under another module's id.
+  string module_id = 1;
+  string record_type = 2;
+  bytes payload = 3;
+}
+
+message SaveRecordResponse {
+  // The record as stored, including the id Core assigned.
+  Record record = 1;
+}
+
+message ListRecordsRequest {
+  string module_id = 1;
+  // record_type is optional; empty means "every type for this module".
+  string record_type = 2;
+  // limit caps the number returned, newest first; 0 or less means no limit.
+  int32 limit = 3;
+}
+
+message ListRecordsResponse {
+  repeated Record records = 1;
+}
+
+message GetSecretRequest {
+  // key must be within the caller's "<module_id>." namespace.
+  string key = 1;
+}
+
+message GetSecretResponse {
+  string value = 1;
+  // found is false when the key has no stored value; value is then empty.
+  bool found = 2;
+}
+
+message SetSecretRequest {
+  // key must be within the caller's "<module_id>." namespace.
+  string key = 1;
+  string value = 2;
+}
+
+message SetSecretResponse {}
+
+message SubscribeEventsRequest {
+  // pattern uses Core's event-bus matching: an exact topic, a "<prefix>.*"
+  // trailing wildcard, or "*" for every topic.
+  string pattern = 1;
+}
+
+message StartRequest {}
+message StartResponse {}
+
+message StopRequest {}
+message StopResponse {}
+
+message HealthCheckRequest {}
+message HealthCheckResponse {
+  bool healthy = 1;
+}

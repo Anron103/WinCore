@@ -1,0 +1,22 @@
+{
+  "name": "nexuscore-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "NexusCore Control Center — web admin dashboard (Plan C). Talks only to the Core HTTP/SSE API.",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "mock": "node mock/server.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.4",
+    "vite": "^5.4.11"
+  }
+}

@@ -1,0 +1,12 @@
+// Module nexuscore/proto carries the generated gRPC/protobuf stubs for the
+// module contract (proto/module.proto). It is deliberately its own module so
+// both Core and every out-of-process module can import the generated client
+// and server code without a module ever importing core/internal/*.
+module nexuscore/proto
+
+go 1.22
+
+require (
+	google.golang.org/grpc v1.65.0
+	google.golang.org/protobuf v1.34.2
+)
