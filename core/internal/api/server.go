@@ -111,14 +111,24 @@ func (s *Server) Handler() http.Handler {
 // Access-Control-Allow-Origin (which browsers don't accept — that header
 // must be "*" or exactly one origin). "*" in NEXUSCORE_CORS_ORIGINS means
 // "allow anything," matched via allowOrigin below.
+//
+// The allowed methods and headers cover the full admin surface, not just the
+// read routes: the Part C browser dashboard (see web/) calls PUT and DELETE on
+// /api/v1/secrets/{key} and sends an Authorization: Bearer header on every
+// authenticated request. Each of those triggers a CORS preflight, so
+// Access-Control-Allow-Methods must include PUT/DELETE and
+// Access-Control-Allow-Headers must include Authorization — otherwise the
+// browser blocks the real request before it is ever sent. (In dev the
+// dashboard uses a same-origin Vite proxy and skips preflight entirely; this
+// is what makes a cross-origin static build work too.)
 func (s *Server) withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if origin := r.Header.Get("Origin"); allowOrigin(s.allowedOrigins, origin) {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
 		}
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, "+webhookSignatureHeader)
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, "+webhookSignatureHeader)
 
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)

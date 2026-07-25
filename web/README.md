@@ -97,6 +97,11 @@ src/
 key names only, the value input is cleared the moment a save succeeds, and
 success is a plain confirmation — never an echo of what was stored.
 
+**Secrets list caveat (keyring backend).** The list shows only credentials
+written *through the API*. When the Core uses the OS keyring backend, its
+key list is a side-index of API writes, so a credential placed in the keyring
+out of band won't appear here. That's expected, not a bug.
+
 ## The mock Core (`mock/server.js`)
 
 A tiny, zero-dependency Node stand-in that speaks the exact contract so this

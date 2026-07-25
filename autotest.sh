@@ -8,9 +8,11 @@
 #   1. gofmt        — formatting is clean
 #   2. go vet       — static analysis across all workspace modules
 #   3. go build     — host + cross-compile for linux and windows
-#   4. go test      — unit + integration tests (store, grpcmodule, proxy loop)
+#   4. go test      — unit + integration tests (store, grpcmodule, proxy loop,
+#                     Plan C CORS preflight for admin routes)
 #   5. grpc e2e     — build ping, run pingcheck (real cross-process gRPC loop)
-#   6. http smoke   — smoke-test.sh (admin API), if curl + openssl are present
+#   6. http smoke   — smoke-test.sh (admin API + CORS preflight), if curl + openssl
+#   7. web dash     — Plan C dashboard: npm unit tests + production build, if npm
 #
 # Optional: set NEXUSCORE_DATABASE_URL (with 0001_init.sql and
 # 0002_module_records.sql applied) to also run the pgstore integration test in
@@ -75,6 +77,36 @@ if command -v curl >/dev/null && command -v openssl >/dev/null; then
   fi
 else
   echo "SKIP  smoke-test.sh (needs curl + openssl)"
+fi
+
+step "7. web dashboard (Plan C)"
+# The web/ dashboard is a standalone Vite + React app that talks to the Core
+# only over HTTP/SSE. Verify its own unit tests (SSE frame parser + payload
+# formatting) and that it builds to a static bundle. Self-skips without npm or
+# without web/, exactly like step 6 self-skips without curl/openssl.
+if ! command -v npm >/dev/null 2>&1; then
+  echo "SKIP  web dashboard (needs npm)"
+elif [ ! -d web ]; then
+  echo "SKIP  web dashboard (web/ not present)"
+else
+  if [ ! -d web/node_modules ]; then
+    echo "      installing web deps (first run only)…"
+    ( cd web && npm install --no-audit --no-fund --loglevel=error ) >/tmp/autotest.out 2>&1
+  fi
+  if [ -d web/node_modules ]; then
+    if ( cd web && npm test ) >/tmp/autotest.out 2>&1; then
+      ok "web unit tests (npm test)"; grep -E '^# (tests|pass|fail)' /tmp/autotest.out | sed 's/^/      /'
+    else
+      bad "web unit tests (npm test)"; sed 's/^/      /' /tmp/autotest.out
+    fi
+    if ( cd web && npm run build ) >/tmp/autotest.out 2>&1; then
+      ok "web build (npm run build)"; grep -E 'built in|dist/' /tmp/autotest.out | sed 's/^/      /'
+    else
+      bad "web build (npm run build)"; sed 's/^/      /' /tmp/autotest.out
+    fi
+  else
+    bad "web npm install (node_modules missing after install)"; sed 's/^/      /' /tmp/autotest.out
+  fi
 fi
 
 echo

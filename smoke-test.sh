@@ -63,6 +63,29 @@ check "stop echo -> 200"       200 -X POST -H "$AUTH" "$ADDR/api/v1/modules/echo
 check "start echo -> 200"      200 -X POST -H "$AUTH" "$ADDR/api/v1/modules/echo/start"
 check "unknown -> 500"         500 -X POST -H "$AUTH" "$ADDR/api/v1/modules/nope/start"
 
+echo "== cors preflight (Plan C browser dashboard) =="
+# The web/ dashboard calls PUT/DELETE on the secrets routes with an
+# Authorization header from a different origin; withCORS must allow all three
+# on the preflight or the browser blocks the real request. (See mention.md, Plan C CORS.)
+check "preflight -> 204"       204 -X OPTIONS \
+  -H "Origin: http://localhost:5173" \
+  -H "Access-Control-Request-Method: PUT" \
+  -H "Access-Control-Request-Headers: authorization" \
+  "$ADDR/api/v1/secrets/discord.bot_token"
+PF="$(curl -s -D - -o /dev/null -X OPTIONS \
+  -H 'Origin: http://localhost:5173' \
+  -H 'Access-Control-Request-Method: PUT' \
+  -H 'Access-Control-Request-Headers: authorization' \
+  "$ADDR/api/v1/secrets/discord.bot_token")"
+if echo "$PF" | grep -iq '^access-control-allow-headers:.*authorization' \
+   && echo "$PF" | grep -iq '^access-control-allow-methods:.*PUT' \
+   && echo "$PF" | grep -iq '^access-control-allow-methods:.*DELETE' \
+   && echo "$PF" | grep -iq '^access-control-allow-origin: http://localhost:5173'; then
+  echo "PASS  preflight allows Authorization + PUT/DELETE, echoes origin"; pass=$((pass+1))
+else
+  echo "FAIL  preflight missing Authorization/PUT/DELETE/origin"; fail=$((fail+1)); echo "$PF" | sed 's/^/      /'
+fi
+
 echo "== value-leak check =="
 if grep -q 'aaa' "$TMP/cfg/nexuscore/secrets.enc" 2>/dev/null; then
   echo "FAIL  plaintext value found on disk"; fail=$((fail+1))
