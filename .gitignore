@@ -1,5 +1,3 @@
-# NexusCore — repo-root .gitignore
-# (the web/ frontend keeps its own .gitignore for node_modules/dist.)
 
 # ---- Compiled binaries -------------------------------------------------
 # Windows executables anywhere (no source file uses .exe).
