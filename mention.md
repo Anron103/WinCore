@@ -6,7 +6,7 @@ advice: for forward-looking guidance and cautions aimed at the *next* plan, see
 the `PLAN_*_MERGE.md` files.
 
 Merged so far: Plan A (core admin essentials), Plan B (gRPC module contract +
-proxy), Plan C (web admin dashboard).
+proxy), Plan C (web admin dashboard), Plan D (Discord module).
 
 ---
 
@@ -197,4 +197,164 @@ SSE, config + secrets populate); every endpoint exercised directly against the
 mock (correct shapes, `401`/`204`/`400`, base64 payloads); `bash -n` clean on
 `autotest.sh` and `smoke-test.sh`. Not run here: `go build`/`go vet`/`go test`
 of the `withCORS` change + `cors_test.go`, and the live CORS preflight in
-`smoke-test.sh` — all covered by `./autotest.sh` (steps 4 and 6) on a Go machine.
+`smoke-test.sh` — all covered by `./autotest.sh` (steps 4 and 7) on a Go machine.
+
+---
+
+## Plan D — Discord module
+
+**What it adds.** `modules/discord/` — the first real module: an
+out-of-process Go module that connects to Discord as a bot, publishes inbound
+messages onto Core's event bus, and posts outbound messages when asked to over
+that same bus. It talks to Core only through the Part B gRPC contract, imports
+`nexuscore/proto` and `github.com/bwmarrin/discordgo` and never
+`core/internal/*`. Along with it, the module-registration seam Plan B's notes
+asked for: Core now builds its module set from configuration instead of
+hard-coding it.
+
+**DiscordGo version.** `github.com/bwmarrin/discordgo v0.29.0` — the current
+release, confirmed against `proxy.golang.org` at merge time rather than
+assumed. It pulls in `github.com/gorilla/websocket` and `golang.org/x/crypto`,
+which is why `go.work.sum` changed.
+
+**Files — new (additive):**
+
+- `modules/discord/` — `go.mod` (own module, `replace nexuscore/proto =>
+  ../../proto`), `main.go` (process wiring: env → listen → serve
+  `ModuleService`), `module.go` (Start/Stop/HealthCheck), `payload.go` (the two
+  event payload shapes), `backoff.go` (429 handling), `README.md`, and unit
+  tests for all three non-`main` files.
+- `core/internal/config/modules.go` + `modules_test.go` — `ModuleSpec` and the
+  `NEXUSCORE_MODULES` / `NEXUSCORE_MODULE_<NAME>_*` parsing.
+- `core/cmd/nexuscore/main_test.go` — tests for `buildModule`.
+- `core/cmd/discordcheck/main.go` — the end-to-end verification harness
+  (offline by default; live checks opt in).
+
+**Files — changed:**
+
+- `core/cmd/nexuscore/main.go` — registers `cfg.Modules` in a loop instead of
+  `modules.Register(echomodule.New())`. Adds `inProcessModules` (only `echo`),
+  `buildModule`, `freeLoopbackAddr`, and `moduleDialTimeout`.
+- `core/internal/config/config.go` — `Config.Modules []ModuleSpec`, populated
+  by `loadModules()`; `Load` now fails on a bad module list.
+- `go.work` — adds `./modules/discord`.
+- `autotest.sh` — discord added to `PKGS` and to both cross-compiles; new step 6
+  (`discordcheck`); old steps 6 and 7 renumbered to 7 and 8.
+- `TESTING.md` — documents step 6 and the opt-in live variables.
+- `core/go.mod`, `core/go.sum`, `modules/ping/go.mod`, `proto/go.mod`,
+  `go.work.sum`, and new `proto/go.sum` + `modules/ping/go.sum` — the result of
+  finally running the `go work sync` + per-module `go mod tidy` that Plan B's
+  entry above prescribed but that had never been run on a networked machine.
+  Tidy pinned the previously-approximate indirect versions and filled in the
+  missing `go.sum` hashes, so each module now builds standalone as intended. No
+  dependency was added to anything but `modules/discord`.
+
+**Deliberately untouched:** `proto/*` (the contract needed no change — Plan D is
+its first real consumer, which is the point), `module.go` / `Manager`,
+`eventbus`, `secrets`, `api/*`, every store, and `web/`.
+
+**The module-registration seam.** Core's module set now comes from the
+environment:
+
+```bash
+NEXUSCORE_MODULES=echo,discord              # default: "echo"
+NEXUSCORE_MODULE_DISCORD_COMMAND=./bin/discord   # Core spawns it
+NEXUSCORE_MODULE_DISCORD_ADDR=127.0.0.1:9100     # …or dials one already running
+```
+
+`<NAME>` is the module id upper-cased with everything outside `[A-Z0-9]`
+replaced by `_`. A name in `inProcessModules` (only `echo`) becomes that
+in-process module and rejects a `_COMMAND`/`_ADDR`; anything else becomes a
+`grpcmodule.Proxy`, and with a command but no address Core picks a free
+loopback port and passes it at spawn time. Unset `NEXUSCORE_MODULES` reproduces
+the previous behaviour exactly, so this is backward compatible.
+
+**Event payload shapes** (also in `modules/discord/README.md`, which is the
+authority):
+
+- `module.discord.message_received`, published by the module —
+  `{message_id, channel_id, guild_id?, author_id, author_username, author_bot,
+  content, timestamp}`. `guild_id` is omitted for a DM. `timestamp` is
+  Discord's send time, distinct from the event's Core-assigned `created_at`.
+  The bot's own messages are never published, so a reply rule can't loop.
+- `module.discord.send_request`, consumed by the module —
+  `{channel_id, content, reply_to_message_id?}`. First two required; unknown
+  fields ignored, so publishers can add fields later. A malformed or failing
+  request is logged and dropped, never fatal.
+
+**Credentials.** The bot token is read once per `Start` via
+`CoreService.GetSecret("discord.bot_token")` — never from an environment
+variable or a config file. Store it with
+`PUT /api/v1/secrets/discord.bot_token` before starting the module. The token
+never reaches a log line or an error: errors built by DiscordGo are passed
+through `scrub`, which redacts it if present. The bot also needs the
+**Message Content** privileged intent enabled in the Discord developer portal,
+or `content` arrives empty.
+
+**Rate limits.** `Session.ShouldRetryOnRateLimit` is set to `false` and 429s are
+retried in `sendWithBackoff` instead, honouring `Retry-After`, bounded to
+`maxSendAttempts` tries and `maxRetryAfterWait` per wait, and cancellable by
+context. DiscordGo's built-in retry uses a bare `time.Sleep` that `Stop` cannot
+interrupt — that is the whole reason for taking it over. Non-429 errors are
+returned on the first attempt.
+
+**Shutdown.** `Stop` sets `runState.stopping` (refusing new work), cancels the
+subscription, closes the Gateway, waits for in-flight publishes, and only then
+closes the connection back to Core — in that order, because a handler still
+publishing needs Core reachable to finish. `runState` exists because inbound
+handlers run on DiscordGo's own goroutines, where a plain `WaitGroup` would
+race `Stop`'s `Wait`.
+
+**Health.** `HealthCheck` reports the live Gateway connection, tracked from
+DiscordGo's `Connect`/`Disconnect` events (it exposes no "is connected"
+accessor). Nothing in Core consumes it yet.
+
+**Build / run / test.**
+
+```bash
+go build -o bin/discord ./modules/discord
+
+NEXUSCORE_MODULES=echo,discord \
+NEXUSCORE_MODULE_DISCORD_COMMAND=./bin/discord \
+go run ./core/cmd/nexuscore
+
+go test ./modules/discord/...
+go run ./core/cmd/discordcheck -discord bin/discord   # offline
+```
+
+`discordcheck` stands up real Core infrastructure (event bus, memstore, and a
+real file-backed `secrets.Store` in a temp dir), registers the module through
+`grpcmodule.New` via `Manager`, and asserts: the token is read under exactly
+`discord.bot_token`; a missing token is a clean `Start` failure with the module
+marked `failed` while the bus and store keep working; the token never appears in
+the error Core receives; and `Stop` after a failed `Start` is a no-op. Setting
+`NEXUSCORE_DISCORD_BOT_TOKEN` (and optionally
+`NEXUSCORE_DISCORD_TEST_CHANNEL_ID`) adds the live Gateway and outbound checks;
+without them they self-skip.
+
+**Verification performed** (offline, Go 1.22.12, whole workspace): `gofmt -l`
+clean; `go vet` clean; `go build` for core, proto, ping, discord, plus
+`GOOS=linux` **and** `GOOS=windows` cross-compiles; `go test` across the
+workspace, including `-race` on `modules/discord`; and `discordcheck` end to
+end:
+
+```
+no-token:    Start failed cleanly, module status=failed
+bogus-token: read discord.bot_token from Core, then failed at Discord without leaking it
+live:        SKIP (set NEXUSCORE_DISCORD_BOT_TOKEN to run it)
+PASS: discord module honours the contract (secret scope, clean failure, clean stop)
+```
+
+`./autotest.sh` was run end to end: steps 1–7 all pass, including the HTTP smoke
+test (17/17 — which also confirms the config seam still starts Core with `echo`
+by default) and the web dashboard's 14 unit tests.
+
+Not run here: the live Discord Gateway checks (no bot token — step 6's live part
+self-skipped). Step 8's `npm run build` fails **in this Linux sandbox only**:
+`web/node_modules` was installed on Windows, so it contains only
+`@rollup/rollup-win32-*` and Vite cannot find the Linux native binary. That is
+a pre-existing platform artifact of the shared checkout, unrelated to Plan D;
+it passes on the machine the dependencies were installed on, and `rm -rf
+web/node_modules && npm install` fixes it anywhere else.
+
+Reproduce everything with `./autotest.sh`.

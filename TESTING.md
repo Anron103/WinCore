@@ -15,16 +15,44 @@ root:
 It runs, and reports PASS/FAIL for, every automated check: `gofmt`, `go vet`,
 `go build` (host + `linux` + `windows` cross-compile), `go test ./...` (unit +
 integration), the gRPC end-to-end loop (`pingcheck` — spawns the out-of-process
-`ping` module and confirms its event reaches the real bus and store), and the
-HTTP smoke test below. Exit code is 0 only if everything passed. Needs Go 1.22+;
-`curl` + `openssl` are only needed for the HTTP smoke step (auto-skipped if
-absent). Set `NEXUSCORE_DATABASE_URL` to also run the pgstore integration test
+`ping` module and confirms its event reaches the real bus and store), the
+Discord module end-to-end check (`discordcheck` — below), the HTTP smoke test
+below, and the web dashboard's own tests + build. Exit code is 0 only if
+everything passed. Needs Go 1.22+; `curl` + `openssl` are only needed for the
+HTTP smoke step and `npm` for the dashboard step (both auto-skipped if absent).
+Set `NEXUSCORE_DATABASE_URL` to also run the pgstore integration test
 (otherwise it self-skips).
 
 What the Go tests cover: `memstore` events + `module_records`; `grpcmodule`
 scope enforcement (topic namespace, `module_id`, secret prefix) and the full
-Proxy→module→CoreService loop in-process; and `pgstore` events + records against
-a real database when one is configured.
+Proxy→module→CoreService loop in-process; the config-driven module list and how
+`main.go` turns each entry into an in-process module or a `grpcmodule.Proxy`;
+the Discord module's event payload shapes, 429 backoff, Gateway-backed health,
+and token scrubbing; and `pgstore` events + records against a real database
+when one is configured.
+
+### The Discord module check (`discordcheck`)
+
+Step 6 builds `modules/discord` and drives it through `grpcmodule` and a real
+`module.Manager`. It is **offline by default** — Discord is never contacted —
+and asserts the module's side of the contract: the bot token is read from Core
+over `CoreService.GetSecret` under exactly `discord.bot_token`, a missing token
+is a clean `Start` failure that Core survives with the module marked `failed`,
+no token appears in the error Core receives, and `Stop` leaves no module
+process behind.
+
+To also exercise the real Gateway, set a bot token before running:
+
+```bash
+export NEXUSCORE_DISCORD_BOT_TOKEN='<bot token>'
+# optional: also send one real message and confirm the module stays connected
+export NEXUSCORE_DISCORD_TEST_CHANNEL_ID='<channel id>'
+./autotest.sh
+```
+
+Without those variables the live part self-skips, exactly like the pgstore test
+does without `NEXUSCORE_DATABASE_URL`. See `modules/discord/README.md` for the
+event payload shapes and how to run the module under Core.
 
 ## Plan A admin surface (manual)
 

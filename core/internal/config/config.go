@@ -42,6 +42,12 @@ type Config struct {
 	// modules and write credentials, so an unauthenticated admin surface
 	// is a remote-control handle for anyone who can reach the port.
 	AdminToken string
+
+	// Modules lists the modules to register at startup, in order. main.go
+	// builds the module set from this rather than hard-coding it, so an
+	// out-of-process module (Discord, Telegram, …) is added by configuration
+	// instead of by editing Core's wiring. See modules.go.
+	Modules []ModuleSpec
 }
 
 // Load reads Config from environment variables:
@@ -51,6 +57,8 @@ type Config struct {
 //	NEXUSCORE_ADMIN_TOKEN     required
 //	NEXUSCORE_DATABASE_URL    optional
 //	NEXUSCORE_CORS_ORIGINS    optional, default "*"
+//	NEXUSCORE_MODULES         optional, default "echo" (see modules.go for the
+//	                          per-module NEXUSCORE_MODULE_<NAME>_* settings)
 func Load() (Config, error) {
 	cfg := Config{
 		ListenAddr:    getEnv("NEXUSCORE_LISTEN_ADDR", ":8080"),
@@ -65,6 +73,13 @@ func Load() (Config, error) {
 	if cfg.AdminToken == "" {
 		return Config{}, fmt.Errorf("config: NEXUSCORE_ADMIN_TOKEN is required but not set")
 	}
+
+	mods, err := loadModules()
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.Modules = mods
+
 	return cfg, nil
 }
 

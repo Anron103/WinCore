@@ -12,9 +12,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -24,6 +26,7 @@ import (
 	"nexuscore/core/internal/eventbus"
 	"nexuscore/core/internal/module"
 	"nexuscore/core/internal/module/echomodule"
+	"nexuscore/core/internal/module/grpcmodule"
 	"nexuscore/core/internal/secrets"
 	"nexuscore/core/internal/store"
 	"nexuscore/core/internal/store/memstore"
@@ -90,8 +93,19 @@ func run(logger *slog.Logger) error {
 
 	modules := module.NewManager(module.Deps{Bus: bus, Store: st, Secrets: secretsStore, Logger: logger})
 
-	if err := modules.Register(echomodule.New()); err != nil {
-		return fmt.Errorf("registering echomodule: %w", err)
+	// The module set comes from configuration, not from wiring here: each
+	// spec becomes either an in-process module or a grpcmodule.Proxy fronting
+	// an out-of-process one. Adding the next module is a NEXUSCORE_MODULES
+	// entry, not an edit to this file.
+	for _, spec := range cfg.Modules {
+		mod, err := buildModule(spec)
+		if err != nil {
+			return err
+		}
+		if err := modules.Register(mod); err != nil {
+			return fmt.Errorf("registering module %q: %w", spec.Name, err)
+		}
+		logger.Info("nexuscore: module registered", "module", spec.Name, "out_of_process", len(spec.Command) > 0 || spec.Addr != "")
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -154,4 +168,66 @@ func run(logger *slog.Logger) error {
 	}
 
 	return nil
+}
+
+// inProcessModules maps the id of a module compiled into Core to its
+// constructor. Everything not listed here is out-of-process and reached
+// through grpcmodule over the proto contract — which is where every module
+// from the Discord module onwards lives, so that Core never links a module's
+// code.
+var inProcessModules = map[string]func() module.Module{
+	"echo": func() module.Module { return echomodule.New() },
+}
+
+// moduleDialTimeout bounds how long Core waits for an out-of-process module
+// to come up and accept its Start call. A module that misses it is reported
+// as failed by the Manager; it does not stop Core or the other modules.
+const moduleDialTimeout = 15 * time.Second
+
+// buildModule turns one config.ModuleSpec into a registerable module.
+func buildModule(spec config.ModuleSpec) (module.Module, error) {
+	if newModule, ok := inProcessModules[spec.Name]; ok {
+		if len(spec.Command) > 0 || spec.Addr != "" {
+			return nil, fmt.Errorf(
+				"module %q is built into Core, so it takes no NEXUSCORE_MODULE_%s_COMMAND or _ADDR",
+				spec.Name, strings.ToUpper(spec.Name))
+		}
+		return newModule(), nil
+	}
+
+	addr := spec.Addr
+	if addr == "" {
+		if len(spec.Command) == 0 {
+			return nil, fmt.Errorf(
+				"module %q is not built into Core: set NEXUSCORE_MODULE_%s_COMMAND to the module "+
+					"binary for Core to spawn, or NEXUSCORE_MODULE_%s_ADDR to reach one already running",
+				spec.Name, strings.ToUpper(spec.Name), strings.ToUpper(spec.Name))
+		}
+		// Core spawns it, so Core may as well choose the port and tell the
+		// module about it over the environment at spawn time.
+		var err error
+		if addr, err = freeLoopbackAddr(); err != nil {
+			return nil, fmt.Errorf("module %q: pick a listen address: %w", spec.Name, err)
+		}
+	}
+
+	return grpcmodule.New(grpcmodule.Config{
+		Name:        spec.Name,
+		ModuleAddr:  addr,
+		Command:     spec.Command,
+		DialTimeout: moduleDialTimeout,
+	}), nil
+}
+
+// freeLoopbackAddr returns a currently-free 127.0.0.1 address. There is a
+// small window between closing this listener and the module opening its own,
+// which is acceptable for a loopback port Core hands to a process it spawned
+// itself.
+func freeLoopbackAddr() (string, error) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", err
+	}
+	defer l.Close()
+	return l.Addr().String(), nil
 }

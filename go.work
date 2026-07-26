@@ -1,8 +1,9 @@
-go 1.22
+go 1.22.12
 
 use (
 	./core
 	./core/internal/store/pgstore
-	./proto
+	./modules/discord
 	./modules/ping
+	./proto
 )
