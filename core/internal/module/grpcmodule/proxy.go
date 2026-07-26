@@ -125,9 +125,15 @@ func (p *Proxy) Start(ctx context.Context, deps module.Deps) (err error) {
 		return fmt.Errorf("grpcmodule %q: listen CoreService: %w", p.cfg.Name, err)
 	}
 	p.lis = lis
-	p.srv = grpc.NewServer()
-	modulev1.RegisterCoreServiceServer(p.srv, newCoreService(p.cfg.Name, deps))
-	go func() { _ = p.srv.Serve(lis) }()
+	srv := grpc.NewServer()
+	p.srv = srv
+	modulev1.RegisterCoreServiceServer(srv, newCoreService(p.cfg.Name, deps))
+	// Serve the local srv, not p.srv: if Start fails further down, its
+	// deferred unwind runs teardown and sets p.srv to nil before this
+	// goroutine is scheduled, and Serve on a nil *grpc.Server panics — which
+	// would take Core down with it. teardown's srv.Stop() still ends this
+	// goroutine, because Stop acts on the same server value.
+	go func() { _ = srv.Serve(lis) }()
 
 	// 2. Optionally spawn the module process, telling it (over env, not gRPC)
 	//    where to listen and where to find Core.

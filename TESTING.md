@@ -227,11 +227,30 @@ curl -H "$AUTH" $ADDR/api/v1/modules
 # -> [{"name":"echo","status":"running"}]
 ```
 
-### (Optional) existing webhook route — unchanged by Plan A
+> **The reported status is not proof the module works.** `running` records that
+> `Start` returned nil, and for `echo` restarted through this route it does so
+> while doing nothing at all — the module is handed the HTTP request's context
+> and is cancelled when the response is written. Verify a restart by observing
+> behaviour (send a webhook and look for the echoed event), not by reading the
+> status. `AUDIT.md` A-1 and A-2 have the reproduction; section 12.4 below has
+> the short version.
+
+### Webhook route
+
+The webhook route is behind the admin bearer token like every other route —
+`auth.Middleware` exempts only `OPTIONS` and `GET /healthz` — *and* it checks
+the HMAC signature. Both are required; a valid signature alone gets a 401 from
+the middleware before the handler ever runs.
+
+The signature is the **bare hex digest** of the raw body. There is no
+`sha256=` prefix; sending one fails verification.
 
 ```bash
-SIG=$(printf '{}' | openssl dgst -sha256 -hmac "$NEXUSCORE_WEBHOOK_SECRET" | cut -d' ' -f2)
-curl -X POST $ADDR/api/v1/webhooks/github -H "X-NexusCore-Signature: $SIG" -d '{}'
+BODY='{}'
+SIG=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$NEXUSCORE_WEBHOOK_SECRET" | cut -d' ' -f2)
+curl -X POST $ADDR/api/v1/webhooks/github \
+  -H "Authorization: Bearer $NEXUSCORE_ADMIN_TOKEN" \
+  -H "X-NexusCore-Signature: $SIG" -d "$BODY"
 # -> 202 {"id":"...","topic":"webhook.github"}
 ```
 
@@ -257,3 +276,404 @@ export NEXUSCORE_DATABASE_URL=postgres://user:pass@localhost:5432/nexuscore?sslm
 ```
 
 `deploy/docker-compose.dev.yml` has a ready Postgres for local use.
+
+---
+
+# Manual verification guide
+
+Everything below is what `./autotest.sh` **cannot** check for you: it needs a
+real network, a real browser, a real bot token, or a deliberately broken
+system. Each section is a numbered procedure with the expected result stated,
+so a failure is unambiguous.
+
+Run them in order the first time. After that, section 9 is the one to repeat
+whenever the Discord module or its credentials change, and section 12 is the
+one to repeat after any change to an API handler.
+
+## 9. Discord module: live network verification
+
+`./autotest.sh` step 6 proves the *contract* offline. This proves the module
+actually talks to Discord. It needs a bot token and outbound internet.
+
+### 9.1 Prepare the Discord application (once)
+
+1. At <https://discord.com/developers/applications>, create an application and
+   add a **Bot**.
+2. On the Bot page, enable the **Message Content Intent** under *Privileged
+   Gateway Intents*. **Without this, `content` arrives empty on every message**
+   and everything below will look like it works while publishing blank events.
+3. Copy the bot token. Treat it as a password — the module is written so that
+   it never appears in a log or an error, and you should hold up your end too.
+4. Invite the bot to a test server with the `bot` scope and, at minimum, the
+   *Send Messages* and *Read Message History* permissions.
+5. Note the channel id of a test channel (Discord → User Settings → Advanced →
+   Developer Mode, then right-click the channel → Copy Channel ID).
+
+### 9.2 Check outbound connectivity first
+
+If this fails, nothing below will work, and the module's error will be a
+network error rather than anything to do with your token:
+
+```bash
+curl -sS -o /dev/null -w '%{http_code}\n' https://discord.com/api/v10/gateway
+# -> 200
+```
+
+A proxy-only or egress-filtered host needs `HTTPS_PROXY` set in the
+environment Core spawns the module in; DiscordGo honours it.
+
+### 9.3 Store the token in Core, not in the environment
+
+Start Core (section 5), then:
+
+```bash
+curl -X PUT $ADDR/api/v1/secrets/discord.bot_token \
+  -H "Authorization: Bearer $NEXUSCORE_ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"value":"<bot token>"}'
+# -> 204
+
+curl -s $ADDR/api/v1/secrets -H "Authorization: Bearer $NEXUSCORE_ADMIN_TOKEN"
+# -> ["discord.bot_token"]   (names only — never the value)
+```
+
+**Expected:** the key appears in the list. If you are on the OS-keyring
+backend and stored the token out of band, it will *not* appear here — that is
+a known keyring limitation, not a failure (see `web/README.md`).
+
+### 9.4 Run Core with the module
+
+```bash
+go build -o bin/discord ./modules/discord
+
+export NEXUSCORE_MODULES=echo,discord
+export NEXUSCORE_MODULE_DISCORD_COMMAND=./bin/discord
+./nexuscore
+```
+
+**Expected:** the log shows `module registered module=discord
+out_of_process=true`, then no error. Confirm:
+
+```bash
+curl -s $ADDR/api/v1/modules -H "Authorization: Bearer $NEXUSCORE_ADMIN_TOKEN"
+# -> [{"name":"echo","status":"running"},{"name":"discord","status":"running"}]
+```
+
+If `discord` is `"failed"`, the `error` field says why. The three you are
+likely to see:
+
+| `error` contains | Cause |
+| --- | --- |
+| `secret "discord.bot_token" is not set` | 9.3 was skipped, or Core is on a different secrets backend than the one you wrote to |
+| `open gateway … 401` | the token is wrong or was regenerated |
+| `open gateway … dial tcp` / `no such host` | 9.2 fails — network, DNS or proxy |
+
+### 9.5 Inbound: a Discord message becomes an event
+
+Post a message in the test channel from your own (non-bot) account, then:
+
+```bash
+curl -s $ADDR/api/v1/events -H "Authorization: Bearer $NEXUSCORE_ADMIN_TOKEN" \
+  | python3 -m json.tool | head -20
+```
+
+**Expected:** an event with `"topic": "module.discord.message_received"` and
+`"source": "discord"`. `payload` is base64 (Go marshals `[]byte` that way);
+decode it and check every field is populated:
+
+```bash
+curl -s $ADDR/api/v1/events -H "Authorization: Bearer $NEXUSCORE_ADMIN_TOKEN" \
+  | python3 -c 'import sys,json,base64
+for e in json.load(sys.stdin):
+    if e["topic"]=="module.discord.message_received":
+        print(json.loads(base64.b64decode(e["payload"]))); break'
+# -> {"message_id": "...", "channel_id": "...", "guild_id": "...",
+#     "author_id": "...", "author_username": "...", "author_bot": false,
+#     "content": "your message", "timestamp": "2026-..."}
+```
+
+**Check `content` is not empty.** An empty `content` with everything else
+populated means the Message Content Intent (9.1 step 2) is off.
+
+Then send a **direct message** to the bot and repeat: `guild_id` must be
+absent, and the rest populated.
+
+### 9.6 Outbound: an event becomes a Discord message
+
+The module consumes `module.discord.send_request` off Core's bus. Anything
+that reaches the bus can drive it; the webhook route is the simplest way to
+get an arbitrary event onto it from the shell. Easier still, use the harness:
+
+```bash
+export NEXUSCORE_DISCORD_BOT_TOKEN='<bot token>'
+export NEXUSCORE_DISCORD_TEST_CHANNEL_ID='<channel id>'
+go run ./core/cmd/discordcheck -discord bin/discord
+```
+
+**Expected:** `live: Gateway open, HealthCheck healthy`, then
+`live send: published module.discord.send_request …`, then `PASS`. **Look at
+the channel** — the message must actually be there. The harness confirms the
+module accepted and processed the request and stayed connected; only your eyes
+confirm Discord accepted it.
+
+Then check the loop does not feed itself: the message the bot just posted must
+**not** produce a `module.discord.message_received` event. A module that
+echoes its own output turns any reply rule into an infinite loop.
+
+### 9.7 Reply threading
+
+Publish a send request carrying `reply_to_message_id` set to the id of a real
+message in the same channel.
+
+**Expected:** the message appears in Discord rendered as a reply to that
+message, not as a plain message.
+
+### 9.8 Clean shutdown
+
+With the module running, send Core `SIGINT` (Ctrl-C).
+
+**Expected:** Core exits within a second or two, the log shows no panic, and
+the spawned `discord` process is gone:
+
+```bash
+pgrep -f bin/discord   # -> no output
+```
+
+A leftover process means `Stop` did not return, which is the failure the
+module's `runState` exists to prevent.
+
+## 10. Web dashboard verification
+
+`./autotest.sh` step 8 runs the dashboard's unit tests and production build.
+It cannot open a browser. This does.
+
+### 10.1 Install and build from clean
+
+```bash
+cd web
+rm -rf node_modules            # see the note at the end of this section
+npm install
+npm test                       # -> 14 passing
+npm run build                  # -> dist/ written, no errors
+```
+
+### 10.2 Against the bundled mock Core (no Go needed)
+
+Two terminals:
+
+```bash
+npm run mock    # zero-dependency stand-in on :8080, token: dev-token
+npm run dev     # http://localhost:5173
+```
+
+Open <http://localhost:5173> and work through:
+
+1. **Token gate** — the app asks for a token before showing anything. Enter a
+   wrong one: an error appears and you stay on the gate. Enter `dev-token`:
+   the dashboard renders.
+2. **No console errors** — open DevTools before logging in and keep it open.
+   Any red is a failure.
+3. **Status bar** — shows the backend, the secrets backend, and the listen
+   address from `GET /api/v1/config`.
+4. **Module rail** — lists modules with their statuses. Click stop on one: the
+   status changes and stays changed after a reload.
+5. **Event stream** — the live badge goes green and events append on their own
+   over SSE, without a reload.
+6. **Secrets panel** — add a key, see it in the list, delete it, see it gone.
+   The value is never displayed anywhere, at any point.
+7. **Reload the page** — you are returned to the token gate. The token is held
+   in memory only, never in `localStorage`.
+
+### 10.3 Against a real Core
+
+Stop the mock, start the real Core (section 5), and repeat 10.2 with the real
+admin token. Everything must behave identically. Then:
+
+8. **Cross-origin** — serve the production build from a *different* origin
+   than the Core (e.g. `npx serve web/dist -l 4173`) and log in. This is the
+   path that needs the widened CORS: preflights for `Authorization` and for
+   `PUT`/`DELETE` on secrets must succeed. In dev the Vite proxy makes
+   everything same-origin and skips preflight entirely, so this step is the
+   only one that actually exercises it.
+9. **Discord module visible** — with section 9 running, the module rail shows
+   `discord` and its status, and Discord messages appear in the event stream
+   as they arrive.
+
+> **If `npm run build` fails with `Cannot find module @rollup/rollup-<os>`:**
+> `node_modules` was installed on a different operating system than the one
+> you are building on — a shared checkout between Windows and WSL/Linux does
+> this. `rm -rf node_modules && npm install` fixes it. It is not a code fault,
+> and it is why 10.1 starts by deleting `node_modules`.
+
+## 11. Failure injection: what must survive
+
+The rule this system is built on is that **one broken module must not take
+Core down**. These procedures break things on purpose and state what must
+still be true. Each has an automated counterpart in
+`core/internal/module/grpcmodule/failure_test.go`; run these when you change
+startup, shutdown or the module seam.
+
+For each: Core must still be serving (`curl $ADDR/healthz` → `200`), the log
+must contain no `panic`, and the broken module must be reported `"failed"`
+with a usable `error` on `GET /api/v1/modules`.
+
+| # | Break it like this | Expected |
+| --- | --- | --- |
+| 11.1 | `NEXUSCORE_MODULE_DISCORD_COMMAND=/no/such/binary` | `failed`, error names the spawn failure. Core serves. |
+| 11.2 | Module binary that exits immediately (`=/bin/true`) | `failed`, `connection refused` after the dial timeout. Core serves. |
+| 11.3 | `NEXUSCORE_MODULE_DISCORD_ADDR=127.0.0.1:1`, no command | `failed`, `DeadlineExceeded` after ~15s. Core serves. |
+| 11.4 | Start with no `discord.bot_token` stored | `failed`, error names the missing secret. Core serves. |
+| 11.5 | Kill the spawned module process while Core runs (`pkill -f bin/discord`) | Core serves. See the note below. |
+| 11.6 | Revoke the bot token in the Discord portal while running | Sends fail and are logged; Core serves. See the note below. |
+| 11.7 | `NEXUSCORE_MODULES=echo,echo` | Core **refuses to start** with a config error naming the duplicate. This one is meant to be fatal. |
+| 11.8 | `NEXUSCORE_MODULES=nosuch` with no command or address | Core refuses to start, error names the setting to add. Fatal by design. |
+| 11.9 | `NEXUSCORE_MODULES=echo` plus `NEXUSCORE_MODULE_ECHO_COMMAND=/bin/true` | Core refuses to start: `echo` is built in and takes no command. Fatal by design. |
+
+Recover from 11.1–11.4 without restarting Core:
+
+```bash
+# fix the cause (store the token, correct the path), then:
+curl -X POST $ADDR/api/v1/modules/discord/start \
+  -H "Authorization: Bearer $NEXUSCORE_ADMIN_TOKEN"
+```
+
+**Expected:** `200` and the module goes to `running`. A still-broken cause
+returns `500` with the same error — which is the right diagnosis loop.
+
+> **Known gaps these procedures will expose.** 11.5 and 11.6 do *not*
+> currently self-heal, and 11.5's status stays `running`: nothing supervises a
+> module after a successful start, and a dropped `SubscribeEvents` stream is
+> not re-established. Both are recorded in `AUDIT.md` (D-1, D-2) with the
+> reasoning. Restart the module through the admin API to recover.
+
+### 11.10 Startup is serial — a failing module delays the HTTP listener
+
+Modules start one at a time, before the HTTP server binds. A module that fails
+by timing out (11.3) therefore holds up `GET /healthz` for its full dial
+timeout — 15 seconds each, additively.
+
+**Verify:** configure two unreachable modules and time how long `/healthz`
+takes to answer. Roughly 30s is expected behaviour today, not a hang. Keep it
+in mind before pointing a container liveness probe at a Core with several
+out-of-process modules.
+
+## 12. Invalid input: what the API must reject
+
+Run these against a live Core. The point is that **every one of them returns a
+status code, and none of them takes the process down** — check the log for
+`panic` afterwards.
+
+```bash
+A="Authorization: Bearer $NEXUSCORE_ADMIN_TOKEN"
+J='Content-Type: application/json'
+```
+
+### 12.1 Auth
+
+| Request | Expected |
+| --- | --- |
+| No `Authorization` header | `401` |
+| Wrong token | `401` |
+| `Authorization: Bearer` with an empty token | `401` |
+| `Authorization: Basic …` | `401` |
+| Lower-case `bearer` scheme | `401` — the scheme is compared exactly |
+| `GET /healthz` with no token | `200` — the one exempt route |
+| `OPTIONS` on any route with no token | `204` — preflight is exempt so browsers work |
+
+### 12.2 Secrets
+
+```bash
+curl -X PUT $ADDR/api/v1/secrets/a.b -H "$A" -H "$J" -d '{"value":null}'    # 400
+curl -X PUT $ADDR/api/v1/secrets/a.b -H "$A" -H "$J" -d '{"value":123}'     # 400
+curl -X PUT $ADDR/api/v1/secrets/a.b -H "$A" -H "$J" -d '[1,2,3]'           # 400
+curl -X PUT $ADDR/api/v1/secrets/a.b -H "$A" -H "$J" -d '{"value":'         # 400
+curl -X PUT $ADDR/api/v1/secrets/a.b -H "$A" -H "$J" \
+  --data-binary @<(python3 -c 'import json;print(json.dumps({"value":"x"*10_000_000}))')   # 400
+curl -X PUT "$ADDR/api/v1/secrets/../../etc/passwd" -H "$A" -H "$J" -d '{"value":"v"}'     # 404
+curl -X DELETE $ADDR/api/v1/secrets/never.existed -H "$A"                   # 204 (idempotent)
+```
+
+**Expected:** the codes in the comments. Note that the oversized body reports
+`invalid JSON body` rather than "too large" — the size cap truncates the body
+and the decoder then fails on it. Confusing, not dangerous (`AUDIT.md`, A-3).
+
+Two things the API deliberately does **not** police, so do not report them as
+failures: a key may be any non-empty path segment (`ключ.секрет`, a 2 KB name,
+or `a%2Fb` are all accepted — the `<module_id>.<credential>` convention is a
+convention, and Core enforces scoping only on the gRPC side), and duplicate
+JSON object keys take the last value, per the Go decoder.
+
+### 12.3 Webhooks
+
+```bash
+BODY='{"n":1}'
+SIG=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$NEXUSCORE_WEBHOOK_SECRET" | cut -d' ' -f2)
+
+curl -X POST $ADDR/api/v1/webhooks/github -H "$A" -H "X-NexusCore-Signature: $SIG" -d "$BODY"   # 202
+curl -X POST $ADDR/api/v1/webhooks/github -H "$A" -H "X-NexusCore-Signature: bad"  -d "$BODY"   # 401
+curl -X POST $ADDR/api/v1/webhooks/github -H "$A"                                  -d "$BODY"   # 401
+curl -X POST $ADDR/api/v1/webhooks/github -H "$A" -H "X-NexusCore-Signature: $SIG" -d '{"n":2}' # 401 (body changed)
+curl -X POST $ADDR/api/v1/webhooks/github      -H "X-NexusCore-Signature: $SIG" -d "$BODY"      # 401 (no admin token)
+```
+
+**Signature spoofing check.** Post to
+`/api/v1/webhooks/module.discord.message_received` with a valid signature. It
+succeeds — `202` — but look at the topic it produced:
+
+```
+"topic": "webhook.module.discord.message_received"
+```
+
+**Expected: the `webhook.` prefix is still there.** That prefix is what stops
+a webhook from forging a module's event; a subscriber listening on
+`module.discord.*` never sees it. If a change ever lets a webhook produce a
+bare `module.*` topic, that is a security regression.
+
+### 12.4 Module control
+
+```bash
+curl -X POST $ADDR/api/v1/modules/nope/start -H "$A"   # 500, "is not registered"
+curl -X POST $ADDR/api/v1/modules/a/b/start  -H "$A"   # 404 (not a valid route)
+curl -X POST $ADDR/api/v1/modules/echo/stop  -H "$A"   # 200
+curl -X POST $ADDR/api/v1/modules/echo/stop  -H "$A"   # 200 again — idempotent
+```
+
+**Do not re-start an already-running module.** `POST …/start` on a module that
+is already running calls its `Start` a second time, which for `echo` orphans
+the first goroutine permanently. See `AUDIT.md` (C-1, C-2) — this is a real
+defect, documented rather than fixed, and it is easy to trip over here.
+
+### 12.5 Event list parameters
+
+```bash
+for q in 'limit=-1' 'limit=0' 'limit=abc' 'limit=99999999999999999999' 'limit=5&limit=9'; do
+  curl -s "$ADDR/api/v1/events?$q" -H "$A" | python3 -c 'import sys,json;print(len(json.load(sys.stdin)))'
+done
+```
+
+**Expected:** every one returns `200` with the full list — anything that is
+not a positive integer means "no limit". Garbage is not rejected, by design.
+Only `limit=1` should return one event.
+
+## 13. Known limits worth knowing before you debug
+
+These are documented behaviours, not bugs. Each has cost someone an hour.
+
+- **The event bus drops, it does not block.** Each subscriber has a 64-event
+  buffer; a subscriber that falls behind loses events silently, and only for
+  itself. Publishing 200 events to an idle subscriber delivers 64 and drops
+  136 — measured, not estimated. A burst of more than 64
+  `module.discord.send_request` events faster than the module drains them will
+  lose some.
+- **`memstore` is not persistence.** Without `NEXUSCORE_DATABASE_URL`
+  everything is in memory and a restart is a clean slate. `GET
+  /api/v1/config` reports which one is live.
+- **`pgstore.Open` does not run migrations.** Apply both
+  `0001_init.sql` and `0002_module_records.sql` yourself.
+- **Event payloads are base64 over HTTP**, because `Payload` is Go `[]byte`.
+  Decode before reading.
+- **The secrets list shows only keys written through the API.** With the OS
+  keyring backend, a credential placed in the keyring out of band will not
+  appear.
+- **Config errors are prefixed twice** — `config: config: …`. Cosmetic;
+  `main.go` wraps an error the `config` package already labelled.

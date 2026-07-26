@@ -5,10 +5,20 @@ record — what it added, file disposition, how to run/build/test, the CORS and
 SSE details, verification performed — lives in `mention.md`. This file is only
 the things worth acting on in a later plan.
 
+Plan C is independent of the module/gRPC lineage; that one's notes are in
+`PLAN_BD_MERGE.md`.
+
 - **The dashboard is built against the API contract, not against any module.**
-  When Parts D–H add real modules (Discord/Telegram/…), the module rail and
-  event stream need no changes — they already handle all four module statuses
-  and arbitrary event topics/payloads. Don't special-case modules in the UI.
+  Plan D confirmed this: the Discord module needed no dashboard change at all —
+  it appears in the module rail and its events in the stream, unmodified. Keep
+  it that way for Parts E–H; don't special-case modules in the UI.
+
+- **The module rail is ready for a status the Core doesn't yet report.** It
+  already handles all four statuses, but `failed` was effectively unreachable
+  until Plan D's review made Core survive a module that fails to start. If a
+  later plan adds health polling and a fifth "unhealthy" status
+  (`PLAN_BD_MERGE.md` argues it should), the rail is where it surfaces — check
+  `ModuleRail` renders an unknown status legibly rather than blank.
 
 - **Keep the HTTP/SSE contract stable and additive.** `web/src/api/client.js` is
   the single place the shapes live. Adding fields is safe; renaming or removing a

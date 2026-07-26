@@ -1,11 +1,18 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"log/slog"
 	"strings"
 	"testing"
 
 	"nexuscore/core/internal/config"
+	"nexuscore/core/internal/eventbus"
+	"nexuscore/core/internal/module"
 	"nexuscore/core/internal/module/grpcmodule"
+	"nexuscore/core/internal/secrets"
+	"nexuscore/core/internal/store/memstore"
 )
 
 // The built-in module still resolves by name, so the default configuration
@@ -67,6 +74,63 @@ func TestBuildModuleBuiltInRejectsCommand(t *testing.T) {
 	if err == nil {
 		t.Fatal("buildModule = nil error for a built-in module given a command")
 	}
+}
+
+// A module that fails to start is reported, not fatal — so the startup log
+// has to be able to name which ones failed. This is the reporting half of
+// that behaviour; grpcmodule's TestManagerIsolatesOneFailingModule covers the
+// isolation half.
+func TestFailedModules(t *testing.T) {
+	mgr := module.NewManager(module.Deps{
+		Bus:     eventbus.New(0),
+		Store:   memstore.New(),
+		Secrets: secrets.Unavailable(errors.New("test: no secrets")),
+		Logger:  slog.Default(),
+	})
+
+	// An out-of-process module pointed at a binary that does not exist: it
+	// fails to start, and Core must survive it.
+	broken, err := buildModule(config.ModuleSpec{
+		Name:    "broken",
+		Command: []string{"/nonexistent/nexuscore-module-binary"},
+	})
+	if err != nil {
+		t.Fatalf("buildModule: %v", err)
+	}
+	if err := mgr.Register(broken); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	if err := mgr.Register(mustBuild(t, config.ModuleSpec{Name: "echo"})); err != nil {
+		t.Fatalf("register echo: %v", err)
+	}
+
+	if err := mgr.StartAll(context.Background()); err == nil {
+		t.Fatal("StartAll = nil error with a module that cannot start")
+	}
+
+	got := failedModules(mgr)
+	if len(got) != 1 || got[0] != "broken" {
+		t.Fatalf("failedModules() = %v, want [broken]", got)
+	}
+
+	// The healthy module still started, which is the point of not being fatal.
+	for _, info := range mgr.List() {
+		if info.Name == "echo" && info.Status != module.StatusRunning {
+			t.Errorf("echo status = %s, want running", info.Status)
+		}
+	}
+	if err := mgr.StopAll(context.Background()); err != nil {
+		t.Errorf("StopAll: %v", err)
+	}
+}
+
+func mustBuild(t *testing.T, spec config.ModuleSpec) module.Module {
+	t.Helper()
+	m, err := buildModule(spec)
+	if err != nil {
+		t.Fatalf("buildModule(%q): %v", spec.Name, err)
+	}
+	return m
 }
 
 func TestFreeLoopbackAddr(t *testing.T) {

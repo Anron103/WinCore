@@ -122,6 +122,23 @@ return promptly while a send is being rate-limited. Errors that aren't `429`s
 are returned on the first attempt; a bad channel id will not improve on a
 retry.
 
+## Known limits
+
+- **The outbound subscription is not re-established if it breaks.** If Core
+  restarts or the `SubscribeEvents` stream drops, the watch goroutine exits and
+  nothing restarts it: inbound keeps working and `HealthCheck` keeps reporting
+  healthy, because the Gateway is still open, while outbound is silently dead.
+  Restart the module (`POST /api/v1/modules/discord/start`) to recover.
+  Recorded as `AUDIT.md` B-2.
+- **Nothing polls `HealthCheck`.** The module answers it truthfully; no part of
+  Core asks. `AUDIT.md` B-1.
+- **Message length is not pre-validated.** `content` is only checked for being
+  non-empty. Discord's own 2000-character limit is enforced by Discord, so an
+  over-long message costs a request and comes back as a `400` in the log.
+- **A burst of more than 64 send requests may lose some.** Core's event bus
+  gives each subscriber a 64-event buffer and drops rather than blocks when it
+  is full. That is Core's documented behaviour, not this module's.
+
 ## Tests
 
 ```bash

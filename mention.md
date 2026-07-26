@@ -2,8 +2,15 @@
 
 Factual record of what each merged plan added to `nexuscore-core-v2` and how to
 build, run, test, regenerate, and develop it. This is reference data, not
-advice: for forward-looking guidance and cautions aimed at the *next* plan, see
-the `PLAN_*_MERGE.md` files.
+advice. The other documents, so you land in the right one:
+
+| Document | Holds |
+| --- | --- |
+| `mention.md` (this file) | what each merged plan added, and how to build/run/test it |
+| `PLAN_BD_MERGE.md` | what the *next* plan should act on in the module/gRPC lineage (Plans B + D) |
+| `PLAN_C_MERGE.md` | the same, for the web dashboard (Plan C) |
+| `AUDIT.md` | known defects, duplication and design findings, with reproductions |
+| `TESTING.md` | how to test everything — the automated suite and the manual guide |
 
 Merged so far: Plan A (core admin essentials), Plan B (gRPC module contract +
 proxy), Plan C (web admin dashboard), Plan D (Discord module).
@@ -358,3 +365,34 @@ it passes on the machine the dependencies were installed on, and `rm -rf
 web/node_modules && npm install` fixes it anywhere else.
 
 Reproduce everything with `./autotest.sh`.
+
+### Plan D post-merge review
+
+A failure-injection pass after the merge (`AUDIT.md` has the full report) found
+and fixed two defects, both of which broke the rule that a module failure must
+not take Core down:
+
+- `core/internal/module/grpcmodule/proxy.go` — the CoreService serve goroutine
+  read `p.srv` instead of a local, so when `Start` failed and its unwind nil'd
+  the field first, it called `Serve` on a nil `*grpc.Server` and panicked,
+  killing Core. Reproduced with
+  `NEXUSCORE_MODULE_DISCORD_COMMAND=/no/such/binary`.
+- `core/cmd/nexuscore/main.go` — `StartAll`'s aggregate error was fatal, so one
+  module failing to start exited Core, undoing the isolation `StartAll`
+  documents. Now logged (with the failed module names, via the new
+  `failedModules` helper) and Core keeps serving.
+
+New test files from that pass:
+`core/internal/module/grpcmodule/failure_test.go` (unspawnable command,
+unreachable module, incomplete `Config`, Manager isolation) and
+`TestFailedModules` in `core/cmd/nexuscore/main_test.go`.
+
+Also verified in that pass: `-race` clean across the workspace; the build
+matrix extended to linux/windows/darwin × amd64/arm64 (all six pass); the web
+dashboard installed clean, tested 14/14, built, and served, with its mock Core
+exercised end to end including SSE and CORS preflight. Measured, for the
+record: the event bus delivers 64 of 200 events to an idle subscriber and drops
+136 — the documented per-subscriber buffer, not a leak.
+
+Known-but-unfixed findings are in `AUDIT.md`; the manual procedures that expose
+them are `TESTING.md` sections 9–13.

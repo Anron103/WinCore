@@ -111,8 +111,15 @@ func run(logger *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// A module that fails to start is reported, not fatal. Manager.StartAll
+	// already isolates the failure and starts the rest; treating its
+	// aggregate error as fatal here would undo that and let one module —
+	// say, Discord with no bot token stored yet — take the whole Core down.
+	// The failure is visible on GET /api/v1/modules as status "failed", and
+	// POST /api/v1/modules/{name}/start retries it once the cause is fixed.
 	if err := modules.StartAll(ctx); err != nil {
-		return fmt.Errorf("starting modules: %w", err)
+		logger.Error("nexuscore: some modules failed to start; Core is serving without them",
+			"error", err, "modules", failedModules(modules))
 	}
 
 	srv := api.New(bus, st, modules, secretsStore, api.Config{
@@ -168,6 +175,18 @@ func run(logger *slog.Logger) error {
 	}
 
 	return nil
+}
+
+// failedModules names the modules currently in the failed state, so the
+// startup log says which ones need attention rather than only how many.
+func failedModules(mgr *module.Manager) []string {
+	var names []string
+	for _, info := range mgr.List() {
+		if info.Status == module.StatusFailed {
+			names = append(names, info.Name)
+		}
+	}
+	return names
 }
 
 // inProcessModules maps the id of a module compiled into Core to its
