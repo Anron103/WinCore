@@ -3,7 +3,9 @@ go 1.22.12
 use (
 	./core
 	./core/internal/store/pgstore
+	./modules/ai
 	./modules/discord
 	./modules/ping
+	./modules/telegram
 	./proto
 )

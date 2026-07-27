@@ -16,7 +16,8 @@ It runs, and reports PASS/FAIL for, every automated check: `gofmt`, `go vet`,
 `go build` (host + `linux` + `windows` cross-compile), `go test ./...` (unit +
 integration), the gRPC end-to-end loop (`pingcheck` — spawns the out-of-process
 `ping` module and confirms its event reaches the real bus and store), the
-Discord module end-to-end check (`discordcheck` — below), the HTTP smoke test
+Discord, Telegram and AI module end-to-end checks (`discordcheck`,
+`telegramcheck` and `aicheck` — below), the HTTP smoke test
 below, and the web dashboard's own tests + build. Exit code is 0 only if
 everything passed. Needs Go 1.22+; `curl` + `openssl` are only needed for the
 HTTP smoke step and `npm` for the dashboard step (both auto-skipped if absent).
@@ -28,8 +29,13 @@ scope enforcement (topic namespace, `module_id`, secret prefix) and the full
 Proxy→module→CoreService loop in-process; the config-driven module list and how
 `main.go` turns each entry into an in-process module or a `grpcmodule.Proxy`;
 the Discord module's event payload shapes, 429 backoff, Gateway-backed health,
-and token scrubbing; and `pgstore` events + records against a real database
-when one is configured.
+and token scrubbing; the Telegram module's payload shapes and chat-id forms,
+per-chat throttle, `retry_after` backoff, poll-backed health and token
+scrubbing; the AI module's request/result payload shapes and correlation rule,
+its provider configuration and endpoint derivation, the HTTP provider against a
+local test server (success, provider errors, timeouts, key redaction), its
+bounded request concurrency and its provider-backed health; and `pgstore`
+events + records against a real database when one is configured.
 
 ### The Discord module check (`discordcheck`)
 
@@ -53,6 +59,71 @@ export NEXUSCORE_DISCORD_TEST_CHANNEL_ID='<channel id>'
 Without those variables the live part self-skips, exactly like the pgstore test
 does without `NEXUSCORE_DATABASE_URL`. See `modules/discord/README.md` for the
 event payload shapes and how to run the module under Core.
+
+### The Telegram module check (`telegramcheck`)
+
+Step 7 is the same idea for `modules/telegram`, and likewise **offline by
+default**. It asserts one thing `discordcheck` does not: it spawns the module
+binary on its own, with no Core at all, and confirms `HealthCheck` reports
+**unhealthy before `Start`** — the RPC must reflect whether polling is active,
+not whether the process is up, or a health poll would be worthless. Then, through
+`grpcmodule` and a real `module.Manager`: the bot token is read from Core under
+exactly `telegram.bot_token`, a missing token is a clean `Start` failure Core
+survives with the module marked `failed`, neither the token nor its secret half
+appears in the error Core receives (Telegram puts the token in the request
+*path*, so a leaked URL is a leaked credential), and `Stop` leaves no module
+process behind.
+
+To also exercise real polling, set a bot token before running:
+
+```bash
+export NEXUSCORE_TELEGRAM_BOT_TOKEN='<bot token from @BotFather>'
+# optional: also send one real message and confirm the module keeps polling
+export NEXUSCORE_TELEGRAM_TEST_CHAT_ID='<chat id, or @channelusername>'
+./autotest.sh
+```
+
+See `modules/telegram/README.md` for the event payload shapes, the `chat_id`
+forms accepted, and how to run the module under Core.
+
+### The AI module check (`aicheck`)
+
+Step 8 is the same idea for `modules/ai`, and covers more ground offline than
+either of the others — because the AI module is provider-agnostic, "some other
+endpoint" is a supported configuration rather than a workaround. `aicheck`
+serves a **fake OpenAI-compatible endpoint on loopback**, points the module at
+it with `NEXUSCORE_AI_BASE_URL`, and drives the entire trigger loop through
+Core's real event bus:
+
+- `HealthCheck` reports **unhealthy before `Start`**, as for Telegram;
+- a missing `NEXUSCORE_AI_BASE_URL` is a clean `Start` failure that names the
+  variable — the module has no default base URL on purpose, since a default
+  would be the vendor lock-in it exists to avoid;
+- a missing `ai.api_key` is likewise a clean `Start` failure Core survives with
+  the module marked `failed`;
+- a `module.ai.completion_request` published on the bus comes back as a
+  `module.ai.completion_result` carrying the completion, correlated by the
+  request's `request_id` (and by the event id when it had none), on the bus
+  **and** in the store, with `source` assigned by Core;
+- the API key reached the provider as a bearer token — proof it was read from
+  Core under exactly `ai.api_key`, not from the environment;
+- a provider `500` becomes a **failed result event** (`ok:false`), not silence
+  and not a dead module, and `HealthCheck` goes unhealthy because the provider
+  is not usable;
+- an API key the provider echoes back in its own error body is redacted before
+  it can reach that event.
+
+To also run one completion against a real provider, set all three:
+
+```bash
+export NEXUSCORE_AI_TEST_BASE_URL='https://api.example.com/v1'
+export NEXUSCORE_AI_TEST_MODEL='<model name>'
+export NEXUSCORE_AI_TEST_API_KEY='<api key>'
+./autotest.sh
+```
+
+Without them the live part self-skips. See `modules/ai/README.md` for the event
+payload shapes and how to run the module under Core.
 
 ## Plan A admin surface (manual)
 

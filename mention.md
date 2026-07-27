@@ -7,13 +7,14 @@ advice. The other documents, so you land in the right one:
 | Document | Holds |
 | --- | --- |
 | `mention.md` (this file) | what each merged plan added, and how to build/run/test it |
-| `PLAN_BD_MERGE.md` | what the *next* plan should act on in the module/gRPC lineage (Plans B + D) |
+| `PLAN_BDEF_MERGE.md` | what the *next* plan should act on in the module/gRPC lineage (Plans B + D + E + F) |
 | `PLAN_C_MERGE.md` | the same, for the web dashboard (Plan C) |
 | `AUDIT.md` | known defects, duplication and design findings, with reproductions |
 | `TESTING.md` | how to test everything — the automated suite and the manual guide |
 
 Merged so far: Plan A (core admin essentials), Plan B (gRPC module contract +
-proxy), Plan C (web admin dashboard), Plan D (Discord module).
+proxy), Plan C (web admin dashboard), Plan D (Discord module), Plan E (Telegram
+module), Plan F (AI module).
 
 ---
 
@@ -396,3 +397,379 @@ record: the event bus delivers 64 of 200 events to an idle subscriber and drops
 
 Known-but-unfixed findings are in `AUDIT.md`; the manual procedures that expose
 them are `TESTING.md` sections 9–13.
+
+---
+
+## Plan E — Telegram module
+
+**What it adds.** `modules/telegram/` — the second real module: an
+out-of-process Go module that connects to Telegram as a bot, publishes inbound
+messages onto Core's event bus, and sends outbound messages when asked to over
+that same bus. It talks to Core only through the Part B gRPC contract, imports
+`nexuscore/proto` and `github.com/go-telegram/bot` and never `core/internal/*`.
+It runs in **polling mode** (`getUpdates`), so it needs no public HTTPS
+endpoint; webhook mode is deliberately deferred. Core needed no change at all
+to host it — the Plan D registration seam was sufficient, which is the seam
+working as designed.
+
+**Library version.** `github.com/go-telegram/bot v1.22.0` — the current release
+(2026-06-30), confirmed against `proxy.golang.org` at merge time rather than
+assumed. It has **no dependencies of its own** (its `go.mod` requires nothing
+but Go 1.18), so this module adds exactly one third-party entry to `go.work.sum`
+and pulls in no new transitive packages anywhere else in the workspace.
+
+**Files — new (additive):**
+
+- `modules/telegram/` — `go.mod` + `go.sum` (own module, `replace nexuscore/proto
+  => ../../proto`), `main.go` (process wiring: env → listen → serve
+  `ModuleService`), `module.go` (Start/Stop/HealthCheck, the inbound handler and
+  the outbound watch loop), `payload.go` (the two event payload shapes and the
+  `chat_id` type), `throttle.go` (per-chat send spacing), `backoff.go`
+  (`retry_after` handling), `poll.go` (the HTTP wrapper that makes polling health
+  observable), `README.md`, and unit tests for every non-`main` file
+  (`module_test.go`, `payload_test.go`, `throttle_test.go`, `backoff_test.go`,
+  `poll_test.go`).
+- `core/cmd/telegramcheck/main.go` — the end-to-end verification harness
+  (offline by default; live checks opt in).
+
+**Files — changed:**
+
+- `go.work` — adds `./modules/telegram`.
+- `go.work.sum` — the one new entry for `github.com/go-telegram/bot`.
+- `autotest.sh` — telegram added to `PKGS` and to both cross-compiles; new step 7
+  (`telegramcheck`); old steps 7 and 8 renumbered to 8 and 9.
+- `TESTING.md` — documents step 7 and the opt-in live variables.
+- `PLAN_BD_MERGE.md` → `PLAN_BDE_MERGE.md` — the module lineage's
+  forward-looking notes now cover B + D + E in one file, for the same reason B
+  and D were merged. `PLAN_C_MERGE.md` and this file's index were repointed.
+  (Plan F folded itself in again the same way: the file is now
+  `PLAN_BDEF_MERGE.md`.)
+
+**Deliberately untouched:** `proto/*` (the contract needed no change — Plan E is
+its *second* real consumer, unchanged again), `core/` apart from the new check
+harness, `modules/discord`, `modules/ping`, every store, and `web/`.
+
+**Wiring.** Nothing new; the Plan D seam, with the module's own name:
+
+```bash
+NEXUSCORE_MODULES=echo,telegram
+NEXUSCORE_MODULE_TELEGRAM_COMMAND=./bin/telegram   # Core spawns it
+NEXUSCORE_MODULE_TELEGRAM_ADDR=127.0.0.1:9101      # …or dials one already running
+```
+
+**Event payload shapes** (also in `modules/telegram/README.md`, which is the
+authority):
+
+- `module.telegram.message_received`, published by the module —
+  `{message_id, chat_id, chat_type, chat_title?, author_id, author_username,
+  author_bot, content, timestamp, thread_id?}`. Field names match
+  `module.discord.message_received` for everything both platforms have;
+  `chat_id` stands where Discord has `channel_id`. Types are Telegram's own:
+  `message_id` and `thread_id` are integers, `chat_id` is an int64 (negative for
+  groups, supergroups and channels), and `message_id` is unique only *within its
+  chat*. `author_id`/`author_username` are zero for a channel post; `content` is
+  the text or a media caption and may be empty. Message and channel-post updates
+  are published; nothing else is even requested from Telegram. The bot's own
+  messages are never published, so a reply rule can't loop.
+- `module.telegram.send_request`, consumed by the module —
+  `{chat_id, text, reply_to_message_id?, thread_id?}`. `chat_id` and `text`
+  required. `chat_id` accepts a number, a **quoted** number (a full-width
+  Telegram id does not survive a `float64` round trip, so publishers in many
+  languages must quote it) or `"@channelusername"`. `content` is accepted as an
+  alias for `text` because that is Discord's name for the same field; `text`
+  wins if both are present. Unknown fields are ignored. A malformed or failing
+  request is logged and dropped, never fatal.
+
+**Credentials.** The bot token is read once per `Start` via
+`CoreService.GetSecret("telegram.bot_token")` — never from an environment
+variable or a config file. Store it with
+`PUT /api/v1/secrets/telegram.bot_token` before starting the module. Telegram
+puts the token in the **request path**, so any error carrying a URL carries the
+credential: the module installs its own errors handler for the bot library and
+passes everything through `scrub` before logging or returning it.
+`telegramcheck` asserts that neither the token nor its secret half reaches the
+error Core receives. Two BotFather settings matter operationally: get the token
+from `/newbot`, and to receive ordinary group messages either make the bot a
+group admin or turn **Group Privacy** off (`/setprivacy` → Disable).
+
+**Rate limits.** Two layers. `throttle.go` spaces sends per chat at Telegram's
+documented per-chat ceiling (`perChatRate` = 30/second, so `perChatInterval` ≈
+33ms), as a reservation ledger rather than a queue of sleeping goroutines, with
+different chats never waiting on each other and elapsed chats pruned so the map
+cannot grow forever. `backoff.go` then honours `retry_after` when Telegram says
+no anyway — bounded to `maxSendAttempts` tries and `maxRetryAfterWait` per wait,
+cancellable by context, and non-429 errors returned on the first attempt.
+Telegram's sustained guidance for groups is stricter than 30/second (nearer one
+per second); the module relies on `retry_after` for that lower bound rather than
+enforcing it.
+
+**Shutdown.** `Stop` sets `runState.stopping` (refusing new work), cancels the
+module's context — which is the entire bot shutdown: it aborts the in-flight
+`getUpdates`, ends the poll loop and the library's update workers, and ends the
+subscription — waits for in-flight publishes, and only then closes the
+connection back to Core, in that order because a handler still publishing needs
+Core reachable to finish. `runState` exists because inbound handlers run on the
+bot library's own goroutines, where a plain `WaitGroup` would race `Stop`'s
+`Wait`. The library has no `Close`; context cancellation is the whole API.
+
+**Health.** `HealthCheck` reports `polling && reachable`: the poll loop is
+running *and* its most recent `getUpdates` round trip succeeded. The library
+exposes no per-poll callback, so `poll.go` wraps the HTTP client it polls with
+and reads the outcome of every `getUpdates` — a transport error, a `401`/`403`,
+or a `5xx` clears the flag; a `429` does **not**, because being rate-limited
+means Telegram is answering. A cancelled request is ignored, since that is
+`Stop`. Nothing in Core consumes any of this yet.
+
+**Build / run / test.**
+
+```bash
+go build -o bin/telegram ./modules/telegram
+
+NEXUSCORE_MODULES=echo,telegram \
+NEXUSCORE_MODULE_TELEGRAM_COMMAND=./bin/telegram \
+go run ./core/cmd/nexuscore
+
+go test ./modules/telegram/...
+go run ./core/cmd/telegramcheck -telegram bin/telegram   # offline
+```
+
+`telegramcheck` stands up real Core infrastructure (event bus, memstore, and a
+real file-backed `secrets.Store` in a temp dir), registers the module through
+`grpcmodule.New` via `Manager`, and asserts: `HealthCheck` reports **unhealthy
+before `Start`** — checked by spawning the binary with no Core at all, because a
+module that reports healthy merely for being alive makes a health poll
+worthless; the token is read under exactly `telegram.bot_token`; a missing token
+is a clean `Start` failure with the module marked `failed` while the bus and
+store keep working; neither the token nor its secret half appears in the error
+Core receives; and `Stop` after a failed `Start` is a no-op. Setting
+`NEXUSCORE_TELEGRAM_BOT_TOKEN` (and optionally
+`NEXUSCORE_TELEGRAM_TEST_CHAT_ID`, which may be a quoted id or `@username`) adds
+the live polling and outbound checks; without them they self-skip.
+
+**Verification performed** (offline, Go 1.22.12, whole workspace): `gofmt -l`
+clean; `go vet` clean; `go build` for core, proto, ping, discord, telegram, plus
+`GOOS=linux` **and** `GOOS=windows` cross-compiles; `go test` across the
+workspace, and `-race` on `modules/telegram` and `nexuscore/core/...`; and
+`telegramcheck` end to end:
+
+```
+no-start:    HealthCheck unhealthy before Start, Stop is a clean no-op
+no-token:    Start failed cleanly, module status=failed
+bogus-token: read telegram.bot_token from Core, then failed at Telegram without leaking it
+live:        SKIP (set NEXUSCORE_TELEGRAM_BOT_TOKEN to run it)
+PASS: telegram module honours the contract (health before start, secret scope, clean failure, clean stop)
+```
+
+`./autotest.sh` steps 1–8 all pass, including the HTTP smoke test (17/17) and
+the web dashboard's 14 unit tests.
+
+Not run here: the live Telegram checks (no bot token — step 7's live part
+self-skipped). Step 9's `npm run build` fails **in this Linux sandbox only**, for
+the pre-existing reason recorded under Plan D: `web/node_modules` was installed
+on Windows, so Vite cannot find `@rollup/rollup-linux-x64-gnu`. Unrelated to
+Plan E; `rm -rf web/node_modules && npm install` fixes it on any host.
+
+Reproduce everything with `./autotest.sh`.
+
+---
+
+## Plan F — AI module
+
+**What it adds.** `modules/ai/` — the third real module, and the first that is
+not a chat connector: an out-of-process Go module that answers completion
+requests published on Core's event bus by calling an external AI API over HTTP,
+and publishes each answer back onto that same bus. It talks to Core only through
+the Part B gRPC contract, imports `nexuscore/proto` **and nothing else** — no
+third-party package at all — and never `core/internal/*`. Core needed no change
+to host it, which is the Plan D registration seam working as designed for the
+second time running.
+
+**Provider-agnostic by construction.** No vendor is named in the module's
+interface or hardcoded anywhere in its code. The internal seam is one method,
+`completer.Complete(ctx, completion) (string, error)`, and the single wired-up
+implementation (`provider.go`) speaks the OpenAI-compatible chat-completions
+request shape — chosen because several providers serve it under their own base
+URLs — against a **configurable base URL and model name**. A second provider is a
+second implementation of that one method. Local model inference is explicitly
+out of scope and would be its own module.
+
+**Dependencies.** None. The provider client is `net/http`, so this module adds
+nothing to `go.work.sum` and pulls in no new transitive package anywhere in the
+workspace. It is the only module besides `ping` with no third-party requirement.
+
+**Files — new (additive):**
+
+- `modules/ai/` — `go.mod` + `go.sum` (own module, `replace nexuscore/proto =>
+  ../../proto`), `main.go` (process wiring: env → listen → serve
+  `ModuleService`), `module.go` (Start/Stop/HealthCheck, the subscription loop
+  and per-request handling), `provider.go` (the `completer` interface, the
+  HTTP implementation, provider configuration and the reachability rule),
+  `payload.go` (the two event payload shapes and the correlation rule),
+  `README.md`, and unit tests for every non-`main` file (`module_test.go`,
+  `provider_test.go`, `payload_test.go`).
+- `core/cmd/aicheck/main.go` — the end-to-end verification harness (offline by
+  default; the live provider check opts in).
+
+**Files — changed:**
+
+- `go.work` — adds `./modules/ai`.
+- `autotest.sh` — ai added to `PKGS` and to both cross-compiles; new step 8
+  (`aicheck`); old steps 8 and 9 renumbered to 9 and 10.
+- `TESTING.md` — documents step 8, what it proves, and the opt-in live variables.
+- `PLAN_BDE_MERGE.md` → `PLAN_BDEF_MERGE.md` — the module lineage's
+  forward-looking notes now cover B + D + E + F in one file, the same way Plan E
+  folded itself in. `PLAN_C_MERGE.md` and this file's index were repointed.
+
+**Deliberately untouched:** `proto/*` (the contract needed no change — Plan F is
+its *third* real consumer and its first non-connector one), `core/` apart from
+the new check harness, `modules/discord`, `modules/telegram`, `modules/ping`,
+every store, and `web/`.
+
+**Wiring.** The Plan D seam, plus this module's own two settings:
+
+```bash
+NEXUSCORE_MODULES=echo,ai
+NEXUSCORE_MODULE_AI_COMMAND=./bin/ai       # Core spawns it
+NEXUSCORE_MODULE_AI_ADDR=127.0.0.1:9102    # …or dials one already running
+
+NEXUSCORE_AI_BASE_URL=https://api.example.com/v1   # required, no default
+NEXUSCORE_AI_MODEL=<model name>                    # required, no default
+```
+
+The last two are the first use of the contract's "non-secret configuration goes
+over the environment at spawn time, not over gRPC" rule for something other than
+an address. No plumbing was needed: `grpcmodule` spawns with `os.Environ()`, so
+setting them on Core is enough. Neither has a default on purpose — a default
+base URL would hardcode the vendor the module exists not to name, and a default
+model would be a name only one provider recognises. A missing or malformed value
+is a `Start` failure before any network call.
+
+**Event payload shapes** (also in `modules/ai/README.md`, which is the
+authority):
+
+- `module.ai.completion_request`, consumed by this module —
+  `{prompt, request_id?, system?, model?, max_tokens?, temperature?}`. Only
+  `prompt` is required. `model` overrides `NEXUSCORE_AI_MODEL` for one request;
+  `temperature` is a pointer internally so an explicit `0` is distinguishable
+  from "not specified". Unknown fields are ignored.
+- `module.ai.completion_result`, published by this module —
+  `{request_id, event_id, ok, completion?, model?, error?}`. **Every request
+  produces exactly one of these**, success or failure.
+
+**Correlation rule.** `request_id` on the result is the publisher's own
+`request_id` when it supplied one, and otherwise the Core-assigned id of the
+request event — which the publisher received back from `PublishEvent`, so there
+is always something to match on, including for a payload too malformed to read
+an id from. `event_id` is always the request event's id, so both kinds of
+publisher can correlate. This is the first request/response pair on the bus; the
+convention is worth reusing.
+
+**Failure is an event, not silence.** A malformed payload, a timeout and a
+provider refusal all arrive as `ok:false` with a readable `error`. The module
+does not crash, does not retry, and does not drop the request. It does not retry
+on purpose: a completion costs money and may not be idempotent for the caller,
+so that decision belongs to whoever published the request.
+
+**Credentials.** The API key is read once per `Start` via
+`CoreService.GetSecret("ai.api_key")` — never from an environment variable or a
+config file. Store it with `PUT /api/v1/secrets/ai.api_key` before starting the
+module. It travels to the provider as an `Authorization: Bearer` header and
+nowhere else — never in a URL. Providers do sometimes quote the rejected
+credential back in their own error body, so foreign text is bounded
+(`maxErrorBody`, 512 bytes) and passed through `scrub` before it is logged or
+published; `aicheck` proves this against a provider that does exactly that.
+
+**Concurrency and timeouts.** Requests are handled concurrently, up to
+`maxInFlight` (4) at once — a completion takes seconds where a chat message
+takes milliseconds, so the serial outbound loop the connector modules use would
+make one slow request delay every request behind it, and Core's bus buffers only
+64 events per subscriber. One provider call is bounded by `completionTimeout`
+(120s) and one result publish by `publishTimeout` (10s), the latter also being
+the longest a single stuck publish can hold `Stop` up.
+
+**Shutdown.** `Stop` sets `runState.stopping` (refusing new work), cancels the
+module's context — which ends the subscription and aborts every in-flight
+provider call — waits for in-flight results to be published, and only then
+closes the connection back to Core, in that order because a completion still
+publishing needs Core reachable to finish. `runState` and `scrub` are the same
+code the Discord and Telegram modules carry; see `PLAN_BDEF_MERGE.md` on the
+shared package that should absorb them.
+
+**Health.** `HealthCheck` reports `subscribed && reachable`: the subscription
+loop is running *and* the provider is answering. A `429` counts as answering
+(being rate-limited means we are being served); a transport failure, a
+`401`/`403`, a `404` (the base URL does not serve this route) and any `5xx` do
+not. Nothing in Core consumes it yet.
+
+**A contract gap Plan F surfaced.** `CoreService.SubscribeEvents` returns a
+stream to the module as soon as the RPC is *sent*, so Core's handler — which is
+what calls `Bus.Subscribe` — may not have run when the module's `Start` returns.
+An event published in that window reaches nobody. Discord and Telegram never
+noticed, because nothing publishes to them the instant they start; `aicheck`
+publishes a completion request immediately after `StartAll` and hit it
+intermittently. The harness republishes to work around it (matching results on
+`event_id`, so a duplicate is skipped rather than mistaken for the next phase's
+answer). `PLAN_BDEF_MERGE.md` records the two additive Core-side fixes.
+
+**Build / run / test.**
+
+```bash
+go build -o bin/ai ./modules/ai
+
+NEXUSCORE_MODULES=echo,ai \
+NEXUSCORE_MODULE_AI_COMMAND=./bin/ai \
+NEXUSCORE_AI_BASE_URL=https://api.example.com/v1 \
+NEXUSCORE_AI_MODEL=<model name> \
+go run ./core/cmd/nexuscore
+
+go test ./modules/ai/...
+go run ./core/cmd/aicheck -ai bin/ai   # offline, whole loop
+```
+
+`aicheck` stands up real Core infrastructure (event bus, memstore, and a real
+file-backed `secrets.Store` in a temp dir), registers the module through
+`grpcmodule.New` via `Manager`, and — because the module is provider-agnostic —
+serves its **own fake OpenAI-compatible endpoint on loopback**, so the entire
+request → completion → result loop runs offline rather than only the failure
+paths. It asserts: `HealthCheck` is unhealthy before `Start`; a missing
+`NEXUSCORE_AI_BASE_URL` and a missing `ai.api_key` are each clean `Start`
+failures naming what is missing, with the module marked `failed` and the bus and
+store still working; a request published on Core's real bus comes back as a
+correlated result on the bus **and** in the store, with `source` assigned by
+Core; the key reached the provider as a bearer token (proof it came from Core
+under exactly `ai.api_key`, not the environment); a provider `500` becomes a
+failed result event with an echoed key redacted, while the module keeps serving
+and `HealthCheck` goes unhealthy; and `Stop` is clean. Setting
+`NEXUSCORE_AI_TEST_BASE_URL`, `NEXUSCORE_AI_TEST_MODEL` and
+`NEXUSCORE_AI_TEST_API_KEY` adds one real completion against a real provider;
+without them it self-skips.
+
+**Verification performed** (offline, Go 1.22.12, whole workspace): `gofmt -l`
+clean; `go vet` clean; `go build` for core, proto, ping, discord, telegram, ai,
+plus `GOOS=linux` **and** `GOOS=windows` cross-compiles; `go test` across the
+workspace, and `go test -race -count=2` on `modules/ai`; `aicheck` end to end,
+run five times consecutively after the subscription-race fix, all passing:
+
+```
+no-start:    HealthCheck unhealthy before Start, Stop is a clean no-op
+no-config:   Start failed cleanly naming NEXUSCORE_AI_BASE_URL, module status=failed
+no-key:      Start failed cleanly naming ai.api_key, module status=failed
+round-trip:  module.ai.completion_request -> module.ai.completion_result, completion returned on the bus and in the store, HealthCheck healthy
+failure:     provider 500 became a failed module.ai.completion_result (ok=false), key redacted, module still serving
+live:        SKIP (set NEXUSCORE_AI_TEST_BASE_URL, NEXUSCORE_AI_TEST_MODEL and NEXUSCORE_AI_TEST_API_KEY to run it)
+PASS: ai module honours the contract (health before start, secret scope, request/result loop, failure as a result, clean stop)
+```
+
+`./autotest.sh` steps 1–9 all pass, including `pingcheck`, `discordcheck`,
+`telegramcheck`, `aicheck` and the HTTP smoke test (17/17 — which also confirms
+the config seam still starts Core with `echo` by default), plus the web
+dashboard's 14 unit tests.
+
+Not run here: the live provider check (no API key — step 8's live part
+self-skipped). Step 10's `npm run build` fails **in this Linux sandbox only**,
+for the pre-existing reason recorded under Plans D and E: `web/node_modules` was
+installed on Windows, so Vite cannot find `@rollup/rollup-linux-x64-gnu`.
+Unrelated to Plan F; `rm -rf web/node_modules && npm install` fixes it on any
+host.
+
+Reproduce everything with `./autotest.sh`.

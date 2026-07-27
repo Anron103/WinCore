@@ -6,19 +6,28 @@ SSE details, verification performed — lives in `mention.md`. This file is only
 the things worth acting on in a later plan.
 
 Plan C is independent of the module/gRPC lineage; that one's notes are in
-`PLAN_BD_MERGE.md`.
+`PLAN_BDEF_MERGE.md`.
 
 - **The dashboard is built against the API contract, not against any module.**
-  Plan D confirmed this: the Discord module needed no dashboard change at all —
-  it appears in the module rail and its events in the stream, unmodified. Keep
-  it that way for Parts E–H; don't special-case modules in the UI.
+  Plans D, E and F all confirmed this: none of the Discord, Telegram or AI
+  modules needed a dashboard change at all — each appears in the module rail and
+  its events in the stream, unmodified. Keep it that way for Parts G–H; don't
+  special-case modules in the UI.
 
 - **The module rail is ready for a status the Core doesn't yet report.** It
   already handles all four statuses, but `failed` was effectively unreachable
   until Plan D's review made Core survive a module that fails to start. If a
   later plan adds health polling and a fifth "unhealthy" status
-  (`PLAN_BD_MERGE.md` argues it should), the rail is where it surfaces — check
-  `ModuleRail` renders an unknown status legibly rather than blank.
+  (`PLAN_BDEF_MERGE.md` argues it should, now that three modules answer it and
+  the AI module's answer visibly flips while it is still running), the rail is
+  where it surfaces — check `ModuleRail` renders an unknown status legibly
+  rather than blank.
+
+- **The event stream is where a request/result pair would be read.** Plan F's AI
+  module publishes `module.ai.completion_result` events whose payload is JSON
+  carrying a possibly long `completion` string. The stream view's best-effort
+  base64 decode renders them, but nothing pretty-prints or wraps them. If the
+  dashboard ever grows a per-topic renderer, that pair is the first useful case.
 
 - **Keep the HTTP/SSE contract stable and additive.** `web/src/api/client.js` is
   the single place the shapes live. Adding fields is safe; renaming or removing a

@@ -12,8 +12,11 @@
 #                     Plan C CORS preflight for admin routes)
 #   5. grpc e2e     — build ping, run pingcheck (real cross-process gRPC loop)
 #   6. discord e2e  — build discord, run discordcheck (Plan D module contract)
-#   7. http smoke   — smoke-test.sh (admin API + CORS preflight), if curl + openssl
-#   8. web dash     — Plan C dashboard: npm unit tests + production build, if npm
+#   7. telegram e2e — build telegram, run telegramcheck (Plan E module contract)
+#   8. ai e2e       — build ai, run aicheck (Plan F module contract + the full
+#                     completion_request -> completion_result loop, offline)
+#   9. http smoke   — smoke-test.sh (admin API + CORS preflight), if curl + openssl
+#  10. web dash     — Plan C dashboard: npm unit tests + production build, if npm
 #
 # Optional: set NEXUSCORE_DATABASE_URL (with 0001_init.sql and
 # 0002_module_records.sql applied) to also run the pgstore integration test in
@@ -22,15 +25,19 @@
 # Optional: set NEXUSCORE_DISCORD_BOT_TOKEN (and optionally
 # NEXUSCORE_DISCORD_TEST_CHANNEL_ID) to also run step 6's live Discord checks
 # against the real Gateway — otherwise they self-skip and step 6 stays offline.
+# Likewise NEXUSCORE_TELEGRAM_BOT_TOKEN (and optionally
+# NEXUSCORE_TELEGRAM_TEST_CHAT_ID) for step 7's live Telegram checks, and
+# NEXUSCORE_AI_TEST_BASE_URL + NEXUSCORE_AI_TEST_MODEL +
+# NEXUSCORE_AI_TEST_API_KEY for step 8's live provider check.
 #
-# Needs: go 1.22+. curl + openssl are only needed for step 7.
+# Needs: go 1.22+. curl + openssl are only needed for step 9.
 # Exit code is 0 only if every check passed.
 set -u
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 
-PKGS="nexuscore/core/... nexuscore/proto/... nexuscore/modules/ping/... nexuscore/modules/discord/..."
+PKGS="nexuscore/core/... nexuscore/proto/... nexuscore/modules/ping/... nexuscore/modules/discord/... nexuscore/modules/telegram/... nexuscore/modules/ai/..."
 FMT_DIRS="core proto modules"
 
 pass=0; fail=0
@@ -52,8 +59,8 @@ run "go vet $PKGS" go vet $PKGS
 
 step "3. go build (host + cross-compile)"
 run "build host"             go build $PKGS
-run "cross-compile linux"    env GOOS=linux   go build nexuscore/core/... nexuscore/modules/ping/... nexuscore/modules/discord/...
-run "cross-compile windows"  env GOOS=windows go build nexuscore/core/... nexuscore/modules/ping/... nexuscore/modules/discord/...
+run "cross-compile linux"    env GOOS=linux   go build nexuscore/core/... nexuscore/modules/ping/... nexuscore/modules/discord/... nexuscore/modules/telegram/... nexuscore/modules/ai/...
+run "cross-compile windows"  env GOOS=windows go build nexuscore/core/... nexuscore/modules/ping/... nexuscore/modules/discord/... nexuscore/modules/telegram/... nexuscore/modules/ai/...
 
 step "4. go test"
 run "go test $PKGS" go test $PKGS
@@ -96,7 +103,58 @@ else
 fi
 rm -rf "$BINDIR"
 
-step "7. http smoke test"
+step "7. telegram module end-to-end (telegramcheck)"
+# Plan E's module, driven through grpcmodule and a real module.Manager. What it
+# asserts is offline by default — HealthCheck reports unhealthy before Start
+# (polling, not process liveness), the bot token comes from Core over
+# CoreService.GetSecret under exactly "telegram.bot_token", a missing token is a
+# clean Start failure that Core survives with the module marked failed, no token
+# (nor its secret half — Telegram puts it in the request path) reaches the error
+# Core receives, and Stop leaves no process behind. Telegram itself is only
+# contacted when NEXUSCORE_TELEGRAM_BOT_TOKEN is set; telegramcheck self-skips
+# that part otherwise, like step 6 does for Discord.
+BINDIR="$(mktemp -d)"
+EXE="$(go env GOEXE)"
+if go build -o "$BINDIR/telegram$EXE" nexuscore/modules/telegram >/tmp/autotest.out 2>&1 \
+   && go build -o "$BINDIR/telegramcheck$EXE" nexuscore/core/cmd/telegramcheck >>/tmp/autotest.out 2>&1; then
+  if "$BINDIR/telegramcheck$EXE" -telegram "$BINDIR/telegram$EXE" >/tmp/autotest.out 2>&1; then
+    ok "telegramcheck end-to-end"; grep -E '^(no-start|no-token|bogus-token|live|PASS)' /tmp/autotest.out | sed 's/^/      /'
+  else
+    bad "telegramcheck end-to-end"; sed 's/^/      /' /tmp/autotest.out
+  fi
+else
+  bad "telegramcheck build"; sed 's/^/      /' /tmp/autotest.out
+fi
+rm -rf "$BINDIR"
+
+step "8. ai module end-to-end (aicheck)"
+# Plan F's module, driven through grpcmodule and a real module.Manager. Unlike
+# steps 6 and 7 this covers the *whole* loop offline, because the module is
+# provider-agnostic: aicheck serves a fake OpenAI-compatible endpoint on
+# loopback, points the module at it, publishes module.ai.completion_request on
+# Core's real bus and requires module.ai.completion_result back — on the bus and
+# in the store, correlated with the request. It also asserts HealthCheck is
+# unhealthy before Start, that a missing NEXUSCORE_AI_BASE_URL and a missing
+# ai.api_key are each clean Start failures Core survives, that a provider 500
+# becomes a failed result event rather than silence, and that an API key the
+# provider echoes back never reaches that event. A real provider is contacted
+# only when NEXUSCORE_AI_TEST_BASE_URL / _MODEL / _API_KEY are set; aicheck
+# self-skips that part otherwise, like steps 6 and 7 do.
+BINDIR="$(mktemp -d)"
+EXE="$(go env GOEXE)"
+if go build -o "$BINDIR/ai$EXE" nexuscore/modules/ai >/tmp/autotest.out 2>&1 \
+   && go build -o "$BINDIR/aicheck$EXE" nexuscore/core/cmd/aicheck >>/tmp/autotest.out 2>&1; then
+  if "$BINDIR/aicheck$EXE" -ai "$BINDIR/ai$EXE" >/tmp/autotest.out 2>&1; then
+    ok "aicheck end-to-end"; grep -E '^(no-start|no-config|no-key|round-trip|failure|live|PASS)' /tmp/autotest.out | sed 's/^/      /'
+  else
+    bad "aicheck end-to-end"; sed 's/^/      /' /tmp/autotest.out
+  fi
+else
+  bad "aicheck build"; sed 's/^/      /' /tmp/autotest.out
+fi
+rm -rf "$BINDIR"
+
+step "9. http smoke test"
 if command -v curl >/dev/null && command -v openssl >/dev/null; then
   if ./smoke-test.sh >/tmp/autotest.out 2>&1; then
     ok "smoke-test.sh"; grep -E '^(PASS|FAIL|== )' /tmp/autotest.out | sed 's/^/      /'
@@ -107,11 +165,11 @@ else
   echo "SKIP  smoke-test.sh (needs curl + openssl)"
 fi
 
-step "8. web dashboard (Plan C)"
+step "10. web dashboard (Plan C)"
 # The web/ dashboard is a standalone Vite + React app that talks to the Core
 # only over HTTP/SSE. Verify its own unit tests (SSE frame parser + payload
 # formatting) and that it builds to a static bundle. Self-skips without npm or
-# without web/, exactly like step 7 self-skips without curl/openssl.
+# without web/, exactly like step 9 self-skips without curl/openssl.
 if ! command -v npm >/dev/null 2>&1; then
   echo "SKIP  web dashboard (needs npm)"
 elif [ ! -d web ]; then
