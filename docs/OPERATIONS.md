@@ -1,0 +1,342 @@
+# OPERATIONS — running NexusCore day to day
+
+How the running system behaves, how to see what it is doing, and how to change,
+restart or roll back a deployment. Everything marked **verified** was reproduced
+against a running Core.
+
+This file is the *operations* half of the old `RUNBOOK.md`. The *defects* half —
+the five traps and the known-defect table — now lives in `KNOWN_BUGS.md`, one
+entry per problem with its reproduction and its real fix. Where a procedure
+below depends on one of them, it says which.
+
+| Document | Holds |
+| --- | --- |
+| `SETUP.md` | getting it running and connected in the first place |
+| `KNOWN_BUGS.md` | what is broken, how to reproduce it, and the real fix |
+| `OPERATIONS.md` (this file) | running it day to day |
+| `TESTING.md` | the automated suite and the manual test guide |
+| `ROADMAP.md` | what the next plan should act on |
+| `REFERENCE.md` | what each merged plan added, in detail |
+
+**Scope** is what is merged: Core, the module contract, and the six modules
+(`echo`, `discord`, `telegram`, `ai`, `obsidian`, `notepadpp`). Plan H's
+`notepadpp` is the Obsidian module under another name and another folder, so it
+behaves identically everywhere this file names Obsidian — including the
+start-wedge trap (`KNOWN_BUGS.md` **KB-4**), which is the one to read before
+restarting it.
+
+**Before you touch anything, the five that will cost you an hour.** Each is
+verified and each has a full entry in `KNOWN_BUGS.md`:
+
+| # | Trap | Entry |
+| --- | --- | --- |
+| 1 | Starting a module that is already running wedges it permanently. Check `/api/v1/modules` before every `start`. | **KB-4** |
+| 2 | Module processes get orphaned — on `kill -9`, on a failed HTTP bind, and on Windows for anything but Ctrl+C. | **KB-7** |
+| 3 | One open dashboard tab holds shutdown for the full 10s, so modules get SIGINT instead of a graceful stop. | **KB-6** |
+| 4 | `echo` is in the default module list and doubles every event. | **KB-5** |
+| 5 | The bus drops at 64 events per subscriber, silently. | **KB-8** |
+
+And the one that shapes what the system can do at all: **nothing in a running
+system can publish a request into a module's namespace**, so the AI, Obsidian,
+Notepad++, Discord and Telegram inbound halves are unreachable outside their
+check harnesses. `KNOWN_BUGS.md` **KB-1**, `SETUP.md` §0.
+
+---
+## 1. Reading the system in four commands
+
+```bash
+TOKEN=$NEXUSCORE_ADMIN_TOKEN; U=http://localhost:8080
+curl -s $U/healthz                                        # is the process up
+curl -s -H "Authorization: Bearer $TOKEN" $U/api/v1/config    # how it is wired
+curl -s -H "Authorization: Bearer $TOKEN" $U/api/v1/modules   # what it thinks of its modules
+curl -s -H "Authorization: Bearer $TOKEN" "$U/api/v1/events?limit=20"  # what has happened
+```
+
+What each one is worth:
+
+- **`/healthz`** is liveness only, and it is exempt from auth. It returns `200`
+  with every module dead. It answers "is the HTTP server up", nothing else.
+- **`/api/v1/config`** is the fastest way to catch a misconfigured deployment:
+  `database` (`memory` vs `postgres`), `secrets_backend` (`keyring`, `file`,
+  `unavailable`), `listen_addr`, `cors_origins`.
+- **`/api/v1/modules`** reports a *memory*, not an observation — see §3.
+- **`/api/v1/events`** is the real evidence that a module is working: payloads
+  are base64 (`Payload` is Go `[]byte`), so pipe through
+  `| python3 -c 'import sys,json,base64;[print(base64.b64decode(e["payload"]).decode()) for e in json.load(sys.stdin) if e.get("payload")]'`.
+
+Full request/response detail for every route is in `TESTING.md` §6.
+
+---
+
+## 2. Boot: what is fatal and what is not
+
+Order in `core/cmd/nexuscore/main.go`: config → store → bus → secrets probe →
+module *registration* → signal handler → `StartAll` → **then** the HTTP
+listener. The listener is last, which is why a slow module delays the port
+opening (`AUDIT.md` B-3).
+
+**Fatal — Core exits 1 and prints `nexuscore: fatal`** (all verified):
+
+| Cause | Error you get |
+| --- | --- |
+| `NEXUSCORE_ADMIN_TOKEN` or `NEXUSCORE_WEBHOOK_SECRET` unset | `config: config: NEXUSCORE_ADMIN_TOKEN is required but not set` |
+| A module listed twice in `NEXUSCORE_MODULES` | `config: config: NEXUSCORE_MODULES lists "echo" more than once` |
+| A module in the list that is not built in and has neither `_COMMAND` nor `_ADDR` | `module "nosuch" is not built into Core: set NEXUSCORE_MODULE_NOSUCH_COMMAND …` |
+| `_COMMAND`/`_ADDR` set for `echo` (built in) | `module "echo" is built into Core, so it takes no NEXUSCORE_MODULE_ECHO_COMMAND or _ADDR` |
+| `NEXUSCORE_DATABASE_URL` set and unreachable | `connecting to NEXUSCORE_DATABASE_URL (did you run deploy/migrations/0001_init.sql …)` |
+| The listen address is taken | `http server: listen tcp 127.0.0.1:8080: bind: address already in use` |
+
+The doubled `config: config:` prefix is cosmetic — `main.go` wraps an error the
+`config` package already labelled.
+
+**Not fatal — Core serves without the module** (verified):
+
+- A module binary that cannot be spawned →
+  `spawn module: fork/exec /no/such/binary: no such file or directory`, status
+  `failed`, `/healthz` still `200`, every other module unaffected.
+- A module whose `Start` returns an error (missing secret, missing vault, bad
+  base URL) → status `failed` with the module's own message, e.g.
+  `obsidian: NEXUSCORE_OBSIDIAN_VAULT_PATH "/no/such/vault" cannot be opened`.
+- No working secrets backend → `secrets_backend: "unavailable"` and a warning at
+  boot. Core runs; every module that needs a credential fails to start with that
+  probe error until it is fixed.
+
+**The distinction that matters:** a bad module *spec* kills Core at boot; a
+module that *fails to start* does not. If Core will not come up at all, the
+problem is configuration, not a module.
+
+**One sharp edge (verified).** If the HTTP listener fails to bind, `run` returns
+before `StopAll` — so **already-spawned module processes are orphaned** and Core
+exits 1 leaving them running. See `KNOWN_BUGS.md` **KB-7**.
+
+---
+
+## 3. What "running" means, and how to actually check a module
+
+`Manager` sets `running` when `Start` returns nil and **never looks again**
+(`AUDIT.md` B-1, D-3). Five modules implement `HealthCheck` against real state —
+Discord against the live Gateway, Telegram against its poll loop, AI against its
+subscription plus the provider, Obsidian and Notepad++ each against their watch
+loop plus a live `stat` of the folder — and **nothing in Core calls any of
+them.** There is no route that exposes health.
+
+So `status: running` means "it started once". It does not mean the Discord
+gateway is connected, the Telegram poll loop is alive, or the watched folder
+still exists.
+
+**How to check a module for real, without gRPC tooling — drive it and watch the
+bus** (verified for Obsidian; Notepad++ is the same module under another name):
+
+```bash
+# Obsidian: touch a note, then look for the event
+echo hello > "$NEXUSCORE_OBSIDIAN_VAULT_PATH/liveness.md"
+sleep 2
+curl -s -H "Authorization: Bearer $TOKEN" "$U/api/v1/events?limit=5" | grep note_changed
+```
+
+```powershell
+# Notepad++: same idea, different topic — and note you do not need Notepad++
+# running, because the module watches the folder, not the editor
+"hello" | Out-File "$env:NEXUSCORE_NOTEPADPP_FOLDER_PATH\liveness.txt"
+# …then look for file_changed in GET /api/v1/events
+```
+
+Same shape for the others: send a message in a Discord channel or Telegram chat
+the bot can see and look for `module.<id>.message_received`. The AI module
+cannot be driven this way — nothing in a running system is allowed to publish
+`module.ai.completion_request` (`KNOWN_BUGS.md` **KB-1**).
+
+**To probe `HealthCheck` directly** you need the module's address. For a spawned
+module Core picks an ephemeral loopback port and does not report it on any
+route — but the module prints it on the stdout it shares with Core:
+
+```
+obsidian: ModuleService listening on 127.0.0.1:32937, CoreService at 127.0.0.1:41551
+```
+
+Pin it instead if you want it stable: set `NEXUSCORE_MODULE_<NAME>_ADDR` and run
+the module yourself, or point Core at that address. The check harnesses
+(`core/cmd/*check`) are the supported way to exercise `HealthCheck` end to end;
+`TESTING.md` §0 covers them.
+
+---
+
+## 4. Data: what survives, what grows, what is lost
+
+**Events and records**
+
+- Default is `memstore`: **nothing survives a restart**, and it is
+  **unbounded** — `SaveEvent` appends forever, with no cap and no eviction. A
+  long-running Core with a chatty module is a slow memory leak by design.
+  `ListEvents` also copies and sorts the whole history on every call, so
+  `/api/v1/events` gets slower as it grows.
+- `NEXUSCORE_DATABASE_URL` switches to `pgstore`. **`pgstore.Open` does not run
+  migrations** — apply `deploy/migrations/0001_init.sql` *and*
+  `0002_module_records.sql` yourself first, or Core exits at boot.
+- `?limit=` that is not a positive integer means "no limit", by design.
+- `SaveRecord`/`ListRecords` are implemented and unit-tested but **no module
+  uses them**. The first plan that needs durable module state is the one that
+  will discover whatever is wrong with them.
+
+**Secrets**
+
+- `GET /api/v1/config` → `secrets_backend` tells you which of the three is live.
+- File backend: `NEXUSCORE_SECRETS_KEY` must be base64 decoding to **exactly 32
+  bytes** (`openssl rand -base64 32`). **Change or lose that key and every
+  stored secret is unrecoverable** — AES-256-GCM, no derivation, no escrow. The
+  file is not corrupt; it is just undecryptable. Recovery is: delete
+  `secrets.enc` and re-store every credential.
+- Keyring backend: `List` reads a *separate index file*
+  (`secrets.index.json`, next to the file-store path or under
+  `<UserConfigDir>/nexuscore/`). Credentials written into the OS keyring out of
+  band never appear in `GET /api/v1/secrets`, and losing the index empties the
+  list while `Get` keeps working. Not a bug — do not go hunting for one.
+- Values never come back out over HTTP: `GET /api/v1/secrets` returns names
+  only, and there is no read route.
+
+---
+
+## 5. Security surface as configured
+
+- Every route needs `Authorization: Bearer $NEXUSCORE_ADMIN_TOKEN`, compared in
+  constant time. Two exemptions, both deliberate: `GET /healthz` and any
+  `OPTIONS` (CORS preflight carries no auth header).
+- `NEXUSCORE_CORS_ORIGINS` defaults to `*`, and the Plan C widening allows
+  `Authorization` plus `PUT`/`DELETE`. That is fine on localhost and wrong the
+  moment the port is reachable from elsewhere — set it to the dashboard's origin.
+- Webhooks require a hex HMAC-SHA256 of the **raw body** keyed with
+  `NEXUSCORE_WEBHOOK_SECRET`, in `X-NexusCore-Signature`; unsigned or wrong →
+  `401`. Body cap 1 MiB. **They also require the admin bearer token** — the auth
+  middleware wraps the whole handler and exempts only `/healthz` and preflight,
+  so a third-party service cannot post one without holding a credential that
+  would let it stop your modules. Verified; see `KNOWN_BUGS.md` **KB-12** for
+  whether that is intended.
+- A module's identity is assigned by Core, never taken from the wire: `Source`
+  on every published event comes from the Proxy's configured name, and secret
+  keys are forced into `<module_id>.`.
+- Module ids are unvalidated bare strings (`AUDIT.md` B-5) — an id containing a
+  dot will produce confusing topic namespaces. Keep them `[a-z0-9]`.
+
+---
+
+## 6. Changing it: upgrade, replace, roll back
+
+### Rebuild and hot-swap one module binary
+
+The supported path, and the reason modules are separate processes:
+
+```bash
+go build -o bin/obsidian ./modules/obsidian     # build the new one first
+curl -X POST -H "Authorization: Bearer $TOKEN" $U/api/v1/modules/obsidian/stop
+# confirm it really stopped before starting again — see KNOWN_BUGS.md KB-4
+curl -s -H "Authorization: Bearer $TOKEN" $U/api/v1/modules
+curl -X POST -H "Authorization: Bearer $TOKEN" $U/api/v1/modules/obsidian/start
+```
+
+`stop` kills the process; `start` spawns the binary at the configured path
+again, so replacing the file between the two is the swap. **Verify the status
+between the two calls** — if `stop` did not take, `start` wedges it
+(`KNOWN_BUGS.md` **KB-4**).
+
+Changing a module's *configuration* (vault path, watched folder path, AI base
+URL) is not hot-swappable: it is read at spawn time from Core's environment, so
+it needs a Core restart.
+
+### Add a module to a running deployment
+
+Configuration, not code (`main.go` has needed no edit since Plan D):
+
+```bash
+export NEXUSCORE_MODULES=obsidian,ai
+export NEXUSCORE_MODULE_AI_COMMAND=./bin/ai
+export NEXUSCORE_AI_BASE_URL=... NEXUSCORE_AI_MODEL=...
+```
+
+Per-module settings follow `NEXUSCORE_<MODULE_ID>_<SETTING>`; Core's own
+registration variables are `NEXUSCORE_MODULE_<NAME>_COMMAND` / `_ADDR`. Store
+credentials first (`PUT /api/v1/secrets/<module>.<name>`) — a module that starts
+without its secret is a `failed` module.
+
+### Change the wire contract
+
+`proto/module.proto` is **additive only**: new fields and new RPCs are fine;
+renumbering or removing is not, and five modules now depend on it. Regenerate
+with the exact command in `proto/README.md`, then rebuild **every** module —
+they consume the stubs through a `replace` directive, so there is no version to
+bump, but a stale binary is a stale contract.
+
+### Upgrade a dependency
+
+The workspace is **Go 1.22**, and that bounds what you can take: `fsnotify`
+v1.10 requires Go 1.23, which is why `modules/obsidian` and `modules/notepadpp`
+both pin v1.9.0. Raising the toolchain is a decision for all eight workspace
+modules at once, not a side effect of a library bump. After any change: `go work sync`, then `go mod tidy`
+in the module you touched, then `./autotest.sh`.
+
+### Roll back / overwrite
+
+Everything is in git and the tree is clean apart from the current work. A module
+is a directory plus one line in `go.work`, one entry in `autotest.sh`'s `PKGS`
+and in whichever of `XC_LINUX` / `XC_WINDOWS` claim it, and one step block —
+removing it is exactly those four edits and
+`rm -rf modules/<name> core/cmd/<name>check`. Core needs no edit, because Core
+never referenced it. (`notepadpp` is in `XC_WINDOWS` only: Notepad++ is a
+Windows program, so `GOOS=linux` is deliberately not claimed for it even though
+the code compiles there.)
+
+### Before you trust any of it
+
+```bash
+./autotest.sh
+```
+
+12 steps, exit 0 only if all pass; `TESTING.md` §0 says what each proves and
+which need optional credentials. It is the single gate — run it after every
+change above.
+
+---
+
+## 7. Cold restart: the procedure that always works
+
+When the state is confusing — wedged module, missing events, "it says running
+but nothing happens":
+
+```bash
+# 1. Stop Core (SIGTERM, not -9, and close any dashboard tab first)
+kill -TERM $(pgrep -f bin/nexuscore)
+
+# 2. Clear orphans — Core does not always take them with it
+pgrep -laf 'bin/(obsidian|notepadpp|ai|discord|telegram|ping)'
+pkill -f 'bin/(obsidian|notepadpp|ai|discord|telegram|ping)'
+
+# 3. Check nothing holds the ports
+ss -ltnp | grep -E '8080|1270'
+
+# 4. Start Core and read the first twenty lines of its log — every module
+#    registration, every failure, and each module's listening address are there
+./bin/nexuscore 2>&1 | tee core.log
+
+# 5. Confirm what it thinks, then confirm what is true
+curl -s -H "Authorization: Bearer $TOKEN" $U/api/v1/modules
+echo hello > "$NEXUSCORE_OBSIDIAN_VAULT_PATH/liveness.md" && sleep 2 && \
+  curl -s -H "Authorization: Bearer $TOKEN" "$U/api/v1/events?limit=5" | grep note_changed
+```
+
+The same five steps on Windows Core:
+
+```powershell
+# 1. Ctrl+C in Core's console window — not Task Manager, or step 2 is guaranteed
+# 2. Clear orphans
+Get-Process obsidian, notepadpp, ai, discord, telegram -ErrorAction SilentlyContinue | Stop-Process -Force
+# 3. Check the ports
+netstat -ano | findstr ":8080"
+# 4. Start Core, keeping its output where you can read it
+.\bin\nexuscore.exe 2>&1 | Tee-Object core.log
+# 5. Confirm what it thinks, then confirm what is true
+curl.exe -s -H "Authorization: Bearer $env:NEXUSCORE_ADMIN_TOKEN" http://localhost:8080/api/v1/modules
+"hello" | Out-File -Encoding utf8 "$env:NEXUSCORE_OBSIDIAN_VAULT_PATH\liveness.md"
+curl.exe -s -H "Authorization: Bearer $env:NEXUSCORE_ADMIN_TOKEN" "http://localhost:8080/api/v1/events?limit=5"
+```
+
+Step 5 is the whole point: **check what it thinks, then check what is true.**
+Until something in Core polls `HealthCheck`, those are two different questions.

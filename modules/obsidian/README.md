@@ -223,7 +223,7 @@ within those 5 seconds is also suppressed. It is a change that changed nothing.
   when `Start` returns. The contract has no readiness signal to wait for. It is
   microseconds wide and not specific to this module — every module that
   subscribes has it. `obsidiancheck` republishes to work around it, as any
-  publisher would have to; `PLAN_BDEFG_MERGE.md` records the Core-side fix.
+  publisher would have to; `PLAN_BDEFGH_MERGE.md` records the Core-side fix.
 - **The subscription is not re-established if it breaks.** If Core restarts or
   the `SubscribeEvents` stream drops, the write half goes quiet while the watch
   half keeps publishing, and `HealthCheck` still reports healthy — health covers

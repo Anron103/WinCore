@@ -443,7 +443,7 @@ type completionResult struct {
 // carries the same event id, so a duplicate delivery produces an identical
 // result rather than a second, differently-correlated one.
 //
-// See PLAN_BDEF_MERGE.md: closing this properly means Core signalling that the
+// See PLAN_BDEFGH_MERGE.md: closing this properly means Core signalling that the
 // subscription is live, which is a Core change and not this module's to make.
 //
 // Results are matched on event_id, so a duplicate answer to an earlier phase's

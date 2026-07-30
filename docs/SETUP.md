@@ -1,0 +1,549 @@
+# SETUP — getting NexusCore working end to end
+
+Step by step, from an empty shell to a Core with Discord, Telegram, Obsidian,
+Notepad++ and the web dashboard attached. Every command here was run against a
+real Core while writing this file; the outputs quoted are the ones it produced.
+
+Read [§0](#0-what-actually-works-today) first. Two of the six modules have a
+half that **cannot be reached from a running system today**, and knowing that
+before you start saves an afternoon of thinking you configured it wrong.
+
+| Document | Holds |
+| --- | --- |
+| `SETUP.md` (this file) | how to get it running and connected |
+| `KNOWN_BUGS.md` | what is broken, how to reproduce it, and the real fix |
+| `OPERATIONS.md` | running it day to day: restart, upgrade, data, security |
+| `TESTING.md` | the automated suite and the manual test guide |
+| `ROADMAP.md` | what the next plan should act on |
+| `REFERENCE.md` | what each merged plan added, in detail |
+
+---
+
+## 0. What actually works today
+
+Be clear about the shape of the system before configuring it. Core is an event
+bus with an HTTP admin API; modules are separate processes that talk to it over
+gRPC. Every module has an **outbound** half (it puts events on the bus) and most
+have an **inbound** half (it acts on events published by someone else).
+
+| Module | Outbound — works today | Inbound — works today? |
+| --- | --- | --- |
+| `discord` | ✅ `module.discord.message_received` | ⚠️ `module.discord.send_request` — only from inside Core |
+| `telegram` | ✅ `module.telegram.message_received` | ⚠️ `module.telegram.send_request` — only from inside Core |
+| `obsidian` | ✅ `module.obsidian.note_changed` | ⚠️ `module.obsidian.write_request` — only from inside Core |
+| `notepadpp` | ✅ `module.notepadpp.file_changed` | ⚠️ `module.notepadpp.write_request` — only from inside Core |
+| `ai` | — (it has no outbound half of its own) | ⚠️ `module.ai.completion_request` — only from inside Core |
+| `echo` | ✅ republishes everything as `echo.<topic>` | — |
+
+**So what works end to end right now:** Core boots, every module starts,
+messages arriving in Discord and Telegram become events, changes in a watched
+folder become events, all of it lands in the store, and all of it shows up live
+in the web dashboard. That is a real, useful observability pipeline and it works
+today.
+
+**What does not:** nothing in a running system can *publish* a request into a
+module's namespace, so you cannot make it send a Discord message, write a note,
+or ask the AI module for a completion. `CoreService.PublishEvent` refuses any
+topic outside the calling module's own `module.<its id>.` prefix, and the only
+HTTP publish route is `POST /api/v1/webhooks/{source}`, hard-wired to
+`webhook.<source>`. Verified — this is the whole gap in one exchange:
+
+```console
+$ curl -s -X POST -H "$AUTH" -H "X-NexusCore-Signature: $SIG" \
+    -d '{"path":"from-webhook.txt","content":"can a webhook drive a write?"}' \
+    http://127.0.0.1:8097/api/v1/webhooks/notepadpp
+{"id":"63cf1065618ba2c0ee9aca761376507c","topic":"webhook.notepadpp"}
+
+$ ls /tmp/nx/npp3/        # no file was written, and none ever will be
+$
+```
+
+The event landed on `webhook.notepadpp`. The module subscribes to
+`module.notepadpp.write_request`. Nothing bridges the two.
+
+`KNOWN_BUGS.md` **KB-1** has the three candidate fixes and the trade-off of
+each. Until one lands, treat the inbound halves as proven-but-unreachable: their
+check harnesses drive them from inside Core, which is why `./autotest.sh` passes
+while a deployment cannot use them.
+
+---
+
+## 1. Prerequisites
+
+- **Go 1.22+**. The repo is a Go *workspace* (`go.work`), so build from the repo
+  root, always.
+- **curl** and **openssl** for the verification steps below.
+- **Node 18+ / npm** only if you want the web dashboard.
+- Nothing else. The default store is in-memory and the default secrets backend
+  falls back to a file, so there is no database and no keyring to install.
+
+```bash
+go version          # go1.22 or newer
+./autotest.sh       # 12 steps; do this before configuring anything
+```
+
+If `autotest.sh` fails, fix that first — it is the single gate, and a failure
+there means the problem is not your configuration.
+
+---
+
+## 2. Build the binaries
+
+Core and every out-of-process module are separate programs. Build them all into
+`bin/`, which is already in `.gitignore`:
+
+```bash
+mkdir -p bin
+go build -o bin/nexuscore ./core/cmd/nexuscore
+go build -o bin/discord   ./modules/discord
+go build -o bin/telegram  ./modules/telegram
+go build -o bin/ai        ./modules/ai
+go build -o bin/obsidian  ./modules/obsidian
+go build -o bin/notepadpp ./modules/notepadpp
+```
+
+On Windows, add `.exe` to every output name — Go's spawner needs the real
+filename:
+
+```powershell
+go build -o bin\nexuscore.exe .\core\cmd\nexuscore
+go build -o bin\notepadpp.exe .\modules\notepadpp
+# …and the rest
+```
+
+> **Build one package at a time with `-o`.** `go build ./modules/notepadpp`
+> without `-o` drops a binary in your current directory; there is already a
+> stray `telegram` binary in the repo root from someone doing exactly that.
+
+---
+
+## 3. Configure Core
+
+Core reads everything from the environment. Two variables are **required** and
+Core refuses to start without them:
+
+| Variable | Required | Default | What it is |
+| --- | --- | --- | --- |
+| `NEXUSCORE_ADMIN_TOKEN` | **yes** | — | Bearer token for every API route except `GET /healthz` |
+| `NEXUSCORE_WEBHOOK_SECRET` | **yes** | — | HMAC-SHA256 key for the webhook route |
+| `NEXUSCORE_LISTEN_ADDR` | no | `:8080` | HTTP listen address |
+| `NEXUSCORE_CORS_ORIGINS` | no | `*` | Allowlist for the dashboard's origin |
+| `NEXUSCORE_DATABASE_URL` | no | — | PostgreSQL DSN; unset means in-memory |
+| `NEXUSCORE_MODULES` | no | `echo` | Comma-separated module ids to register |
+| `NEXUSCORE_SECRETS_KEY` | see §4 | — | base64 32-byte key for the file secrets backend |
+
+Generate real values — do not ship the examples:
+
+```bash
+export NEXUSCORE_ADMIN_TOKEN="$(openssl rand -hex 32)"
+export NEXUSCORE_WEBHOOK_SECRET="$(openssl rand -hex 32)"
+export NEXUSCORE_LISTEN_ADDR="127.0.0.1:8080"
+export NEXUSCORE_CORS_ORIGINS="http://localhost:5173"   # the dashboard's dev origin
+```
+
+```powershell
+$env:NEXUSCORE_ADMIN_TOKEN     = -join ((1..32) | ForEach-Object { '{0:x2}' -f (Get-Random -Max 256) })
+$env:NEXUSCORE_WEBHOOK_SECRET  = -join ((1..32) | ForEach-Object { '{0:x2}' -f (Get-Random -Max 256) })
+$env:NEXUSCORE_LISTEN_ADDR     = "127.0.0.1:8080"
+```
+
+**Bind to `127.0.0.1`, not `:8080`,** unless you have deliberately decided
+otherwise. `:8080` listens on every interface, and the admin token is the only
+thing between a reachable port and someone starting and stopping your modules.
+See `OPERATIONS.md`, *Security surface*.
+
+---
+
+## 4. Set up the secrets backend
+
+Discord, Telegram and AI read their credentials from Core over gRPC. Core keeps
+them in an OS keyring when there is one, and in an encrypted file when there is
+not.
+
+**On a desktop with a keyring** (Windows Credential Manager, macOS Keychain,
+Linux with a running `gnome-keyring`/`kwallet`) there is nothing to do: Core
+probes the keyring with a real write/read/delete round trip at boot and uses it
+if it works.
+
+**On a headless machine, or if the probe fails,** set an encryption key:
+
+```bash
+export NEXUSCORE_SECRETS_KEY="$(openssl rand -base64 32)"
+```
+
+Confirm which one you got after starting Core — `secrets_backend` in
+`GET /api/v1/config` reports `keyring`, `file` or `unavailable`:
+
+```console
+$ curl -s -H "$AUTH" $U/api/v1/config
+{"cors_origins":"*","database":"memory","listen_addr":"127.0.0.1:8099","secrets_backend":"file"}
+```
+
+> **`NEXUSCORE_SECRETS_KEY` is not recoverable.** Lose it and every secret in
+> the file is unreadable — there is no escrow, no derivation from a passphrase,
+> no recovery. Back it up wherever you keep your other unrecoverable keys.
+> `unavailable` means Core is running but every module that needs a credential
+> will fail to start with the probe error until you fix it.
+
+---
+
+## 5. Start Core with no modules, and confirm it is healthy
+
+Before adding anything, get a clean baseline with no modules at all.
+
+**This is fiddlier than it looks.** The default module list is `echo`, and you
+do not want it (`KNOWN_BUGS.md` **KB-5**) — but setting the variable to the
+empty string does *not* disable it, because Core treats empty as unset and falls
+back to the default. Verified:
+
+```console
+$ NEXUSCORE_MODULES="" ./bin/nexuscore
+$ curl -s -H "$AUTH" $U/api/v1/modules
+[{"name":"echo","status":"running"}]        # not what you asked for
+
+$ NEXUSCORE_MODULES=" " ./bin/nexuscore     # a single space
+$ curl -s -H "$AUTH" $U/api/v1/modules
+[]                                           # this is the one that works
+```
+
+A lone `,` works too. Neither is a documented sentinel; they work because the
+parser skips blank entries after the empty-means-default check has already
+happened. Use a space, and know that it is a quirk you are relying on:
+
+```bash
+export NEXUSCORE_MODULES=" "
+./bin/nexuscore
+```
+
+In a second terminal:
+
+```bash
+U=http://127.0.0.1:8080
+AUTH="Authorization: Bearer $NEXUSCORE_ADMIN_TOKEN"
+
+curl -s $U/healthz                        # {"status":"ok","uptime_sec":2}
+curl -s -H "$AUTH" $U/api/v1/config       # how it is wired
+curl -s -H "$AUTH" $U/api/v1/modules      # []
+```
+
+If `/healthz` answers and `/api/v1/config` does not, your token is wrong —
+`{"error":"unauthorized"}` is the only symptom you will get.
+
+---
+
+## 6. Connect Discord
+
+**6.1 Create the bot.** In the [Discord developer
+portal](https://discord.com/developers/applications): New Application → Bot →
+copy the token. Then, on the same Bot page, enable the **Message Content**
+privileged intent. Without it Discord delivers an empty `content` for most
+messages and the module will look broken while working perfectly.
+
+**6.2 Invite it to a server** with the `bot` scope and permission to read the
+channels you care about.
+
+**6.3 Store the token in Core** — under exactly `discord.bot_token`. The module
+reads it over gRPC at `Start`; it is never read from an environment variable, a
+config file, or a command-line argument:
+
+```bash
+curl -X PUT "$U/api/v1/secrets/discord.bot_token" \
+  -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"value":"<bot token>"}'          # -> 204
+```
+
+**6.4 Register the module and restart Core.** The module list is read at boot,
+so this needs a restart — there is no "add a module to a running Core":
+
+```bash
+export NEXUSCORE_MODULES="discord"
+export NEXUSCORE_MODULE_DISCORD_COMMAND=./bin/discord
+./bin/nexuscore
+```
+
+**6.5 Verify.** Post a message in a channel the bot can see, then:
+
+```bash
+curl -s -H "$AUTH" "$U/api/v1/events?limit=5" \
+  | python3 -c 'import sys,json,base64
+for e in json.load(sys.stdin):
+    p=base64.b64decode(e["payload"]).decode() if e.get("payload") else ""
+    print(e["source"], e["topic"], p)'
+```
+
+You want a `module.discord.message_received`. If you get nothing, check
+`/api/v1/modules` — a `failed` status carries the module's own error message,
+and a missing or wrong token says so plainly (without ever echoing the token).
+
+**What you cannot do yet:** make the bot *send*. `module.discord.send_request`
+is implemented and tested, and nothing in a running system can publish it. §0.
+
+---
+
+## 7. Connect Telegram
+
+**7.1 Create the bot.** Message [@BotFather](https://t.me/BotFather), send
+`/newbot`, copy the token.
+
+**7.2 If you want group messages,** either make the bot a group administrator
+or turn **Group Privacy** off in BotFather (`/setprivacy` → Disable). Otherwise
+Telegram only delivers commands and replies, which is the single most common
+"my bot sees nothing" cause.
+
+**7.3 Store the token** under exactly `telegram.bot_token`:
+
+```bash
+curl -X PUT "$U/api/v1/secrets/telegram.bot_token" \
+  -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"value":"<bot token>"}'
+```
+
+**7.4 Register and restart:**
+
+```bash
+export NEXUSCORE_MODULES="discord,telegram"
+export NEXUSCORE_MODULE_DISCORD_COMMAND=./bin/discord
+export NEXUSCORE_MODULE_TELEGRAM_COMMAND=./bin/telegram
+./bin/nexuscore
+```
+
+**7.5 Verify.** Send the bot a direct message and look for
+`module.telegram.message_received` the same way as §6.5.
+
+No public HTTPS endpoint and no inbound port are needed: the module long-polls
+`getUpdates`. Note that a token may have only one consumer — a registered
+webhook and a poller conflict (Telegram answers `409`), so if the bot was
+previously on a webhook, delete it first.
+
+---
+
+## 8. Connect Obsidian
+
+There is nothing to install and nothing to configure inside Obsidian. A vault
+*is* a folder of Markdown files, so the module watches the folder:
+
+```bash
+export NEXUSCORE_MODULES="obsidian"
+export NEXUSCORE_MODULE_OBSIDIAN_COMMAND=./bin/obsidian
+export NEXUSCORE_OBSIDIAN_VAULT_PATH="$HOME/Obsidian/MyVault"
+./bin/nexuscore
+```
+
+**No secret is involved** — a vault path is configuration, not a credential.
+
+**Verify** (Obsidian does not even have to be running):
+
+```console
+$ echo "hello from a note" > "$NEXUSCORE_OBSIDIAN_VAULT_PATH/liveness.md"
+$ sleep 3 && curl -s -H "$AUTH" "$U/api/v1/events?limit=5" | …
+obsidian module.obsidian.note_changed {"path":"liveness.md","op":"created","size":18,"hash":"debe7981…"}
+```
+
+There is **no default path**, deliberately: guessing at a vault folder and
+watching the wrong one is worse than refusing to start. A missing path, a path
+that does not exist, and a path that is not a directory are each a clean `Start`
+failure that names what is wrong, and Core keeps running without the module.
+
+`.obsidian/`, `.trash/` and anything else dot-prefixed are ignored in both
+directions — not watched, not writable.
+
+---
+
+## 9. Connect Notepad++
+
+Same shape, and — at this tier, deliberately — Notepad++ itself is never
+contacted. Notepad++ has no inbound network control API, so the module watches
+the folder you edit rather than the editor. **Windows is the target.**
+
+```powershell
+$env:NEXUSCORE_MODULES = "notepadpp"
+$env:NEXUSCORE_MODULE_NOTEPADPP_COMMAND = ".\bin\notepadpp.exe"
+$env:NEXUSCORE_NOTEPADPP_FOLDER_PATH = "C:\Users\you\Documents\notes"
+.\bin\nexuscore.exe
+```
+
+**Verify** — save any file in that folder from Notepad++ (or any other program)
+and look for `module.notepadpp.file_changed`:
+
+```console
+notepadpp module.notepadpp.file_changed {"path":"liveness.txt","op":"created","size":18,"hash":"bffc61ff…"}
+```
+
+**What it can and cannot see:** it sees what Notepad++ *saves*. It does not see
+open tabs, unsaved edits or the cursor. That is the tier, not a defect — see
+`modules/notepadpp/README.md`, *Out of scope*, for what a tier-2 plugin DLL
+would take.
+
+> **Do not point `obsidian` and `notepadpp` at the same folder.** Nothing stops
+> you, and if you do, every save produces two events on two topics and each
+> module will announce the other's writes — the self-write guards are
+> per-process. `KNOWN_BUGS.md` **KB-9**.
+
+---
+
+## 10. Connect the AI module
+
+The AI module is provider-agnostic and speaks the OpenAI-compatible completion
+API, so it works against OpenAI, a local Ollama/llama.cpp server, or anything
+else with that shape.
+
+```bash
+curl -X PUT "$U/api/v1/secrets/ai.api_key" \
+  -H "$AUTH" -H 'Content-Type: application/json' -d '{"value":"<api key>"}'
+
+export NEXUSCORE_MODULES="ai"
+export NEXUSCORE_MODULE_AI_COMMAND=./bin/ai
+export NEXUSCORE_AI_BASE_URL="https://api.openai.com/v1"
+export NEXUSCORE_AI_MODEL="gpt-4o-mini"
+./bin/nexuscore
+```
+
+**Verify:** `/api/v1/modules` shows `ai` as `running`. That is as far as you can
+get from outside — the module answers `module.ai.completion_request` and nothing
+in a running system can publish one. §0 and `KNOWN_BUGS.md` **KB-1**.
+
+**Before you wire this to a folder watcher,** read `KNOWN_BUGS.md` **KB-2**: the
+AI module answers every request it sees with no quota and no budget cap, and a
+folder is an unbounded source of triggers. Restoring a folder from backup would
+bill you for every file in it.
+
+---
+
+## 11. Connect the web dashboard
+
+The dashboard is a standalone Vite + React app that talks to Core only over
+HTTP/SSE. It needs no Go and knows nothing about any module.
+
+```bash
+cd web
+npm install
+npm run dev          # http://localhost:5173, proxies /api and /healthz to :8080
+```
+
+Open it and paste your `NEXUSCORE_ADMIN_TOKEN` on the entry screen. You get the
+module rail, the live event stream, the secrets list and the config view.
+
+Point it elsewhere with `NEXUSCORE_CORE_URL` if Core is not on `:8080`. For a
+production build, `npm run build` writes a static bundle to `dist/` — serve it
+from anywhere, and add that origin to `NEXUSCORE_CORS_ORIGINS`.
+
+Two things worth knowing:
+
+- **The secrets list only shows keys written through the API.** A credential you
+  put into the OS keyring out of band will not appear. It is not a bug.
+- **Close the dashboard tab before a planned restart.** One open SSE connection
+  holds Core's shutdown for the full 10-second budget, after which modules get
+  SIGINT instead of a graceful stop. `KNOWN_BUGS.md` **KB-6**.
+
+If `npm run build` fails with a missing `@rollup/rollup-*` package, your
+`node_modules` was installed on a different OS: `rm -rf node_modules && npm install`.
+
+---
+
+## 12. Everything at once
+
+A complete, working configuration with all six modules. This is what a real
+deployment looks like:
+
+```bash
+#!/usr/bin/env bash
+set -eu
+
+export NEXUSCORE_ADMIN_TOKEN="…"          # from your password manager
+export NEXUSCORE_WEBHOOK_SECRET="…"
+export NEXUSCORE_SECRETS_KEY="…"          # only if there is no OS keyring
+export NEXUSCORE_LISTEN_ADDR="127.0.0.1:8080"
+export NEXUSCORE_CORS_ORIGINS="http://localhost:5173"
+
+export NEXUSCORE_MODULES="discord,telegram,ai,obsidian"
+export NEXUSCORE_MODULE_DISCORD_COMMAND=./bin/discord
+export NEXUSCORE_MODULE_TELEGRAM_COMMAND=./bin/telegram
+export NEXUSCORE_MODULE_AI_COMMAND=./bin/ai
+export NEXUSCORE_MODULE_OBSIDIAN_COMMAND=./bin/obsidian
+
+export NEXUSCORE_AI_BASE_URL="https://api.openai.com/v1"
+export NEXUSCORE_AI_MODEL="gpt-4o-mini"
+export NEXUSCORE_OBSIDIAN_VAULT_PATH="$HOME/Obsidian/MyVault"
+
+exec ./bin/nexuscore
+```
+
+Add `notepadpp` on Windows. Store `discord.bot_token`, `telegram.bot_token` and
+`ai.api_key` **before** the first start — a module that starts without its
+secret is a `failed` module.
+
+Verified boot, with two folder watchers running:
+
+```console
+level=INFO msg="nexuscore: using memstore (in-memory — nothing persists across restarts…)"
+level=INFO msg="nexuscore: module registered" module=obsidian out_of_process=true
+level=INFO msg="nexuscore: module registered" module=notepadpp out_of_process=true
+obsidian:  ModuleService listening on 127.0.0.1:43155, CoreService at 127.0.0.1:33661
+obsidian:  started; watching /tmp/nx/vault (1 folders), publishing module.obsidian.note_changed…
+notepadpp: started; watching /tmp/nx/npp (1 folders), publishing module.notepadpp.file_changed…
+level=INFO msg="nexuscore: listening" addr=127.0.0.1:8099
+```
+
+```console
+$ curl -s -H "$AUTH" $U/api/v1/modules
+[{"name":"obsidian","status":"running"},{"name":"notepadpp","status":"running"}]
+```
+
+---
+
+## 13. The configuration rules, in one place
+
+Two naming schemes, and mixing them up is the most common configuration
+mistake:
+
+| Shape | Whose it is | Example |
+| --- | --- | --- |
+| `NEXUSCORE_MODULE_<NAME>_COMMAND` / `_ADDR` | **Core's**, *about* a module | `NEXUSCORE_MODULE_OBSIDIAN_COMMAND` |
+| `NEXUSCORE_<MODULE_ID>_<SETTING>` | **the module's**, *for* itself | `NEXUSCORE_OBSIDIAN_VAULT_PATH` |
+
+- `_COMMAND` means **Core spawns it**. `_ADDR` means **Core dials one you are
+  running yourself**. Set one or the other, not both.
+- **Secrets go in the secrets store, never in the environment.** Bot tokens and
+  API keys are read over `CoreService.GetSecret` under `<module>.<name>`.
+- **Folder paths and base URLs go in the environment**, at spawn time. They are
+  configuration, not credentials.
+- **All of it is read at spawn time.** Changing any of it needs a Core restart.
+  There is no live reconfiguration.
+- **A module that fails to start does not take Core down.** It is marked
+  `failed` with its own error message and everything else keeps running.
+
+---
+
+## 14. When it does not work
+
+| Symptom | First thing to check |
+| --- | --- |
+| Core exits 1 at boot | A bad module *spec*, not a module failure. `NEXUSCORE_MODULES` naming something with no `_COMMAND`/`_ADDR`, a duplicate entry, or `_COMMAND` set for the built-in `echo`. `OPERATIONS.md` §2 has the exact error strings |
+| `{"error":"unauthorized"}` on everything but `/healthz` | Wrong `NEXUSCORE_ADMIN_TOKEN`. Note the webhook route needs it too |
+| Module status `failed` | Read the `error` field — modules report their own cause, and never leak the credential |
+| Status `running` but nothing happens | `running` only means `Start` returned nil. Drive the module and watch `/api/v1/events`; that is the only real check. `KNOWN_BUGS.md` **KB-3** |
+| Discord messages arrive with empty `content` | The Message Content privileged intent is off. §6.1 |
+| Telegram sees nothing in groups | Group Privacy is on. §7.2 |
+| A `start` call wedged a module | You started one that was already running. Only a Core restart clears it. **This is the trap most likely to cost you an hour** — `KNOWN_BUGS.md` **KB-4** |
+| Events double, store grows fast | `echo` is in `NEXUSCORE_MODULES`. `KNOWN_BUGS.md` **KB-5** |
+| Module processes left running after Core exits | Core does not always take its children with it. `KNOWN_BUGS.md` **KB-7** |
+| Everything looks right, nothing is written | You are hitting the trigger gap. §0 |
+
+---
+
+## 15. What to do next
+
+In the order that gets the most working system soonest:
+
+1. **Fix the trigger gap** (`KNOWN_BUGS.md` **KB-1**). One Core change makes
+   three modules' inbound halves usable and turns a monitoring pipeline into an
+   automation one. Everything below is smaller.
+2. **Add spend and rate controls at the same time** (**KB-2**). Do not wire a
+   folder watcher to a paid API without them.
+3. **Guard `Manager.Start`** (**KB-4**). Small, self-contained, removes the
+   sharpest operational edge.
+4. **Poll `HealthCheck`** (**KB-3**). Five modules already answer it truthfully
+   and nothing asks; the dashboard is ready to display the result.
+5. **Drop `echo` from the default module list and bound `memstore`** (**KB-5**).
+
+`ROADMAP.md` has the full list with the design reasoning behind each.

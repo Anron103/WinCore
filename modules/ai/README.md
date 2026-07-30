@@ -204,7 +204,7 @@ with `NEXUSCORE_MODULE_AI_ADDR` rather than `_COMMAND`.
   that subscribes has it — but this is the first module a publisher talks to
   *by* publishing, so it is the first place it shows. A publisher that cares
   should republish if no result arrives; `aicheck` does exactly that, and
-  `PLAN_BDEFG_MERGE.md` records the Core-side fix.
+  `PLAN_BDEFGH_MERGE.md` records the Core-side fix.
 - **The subscription is not re-established if it breaks.** If Core restarts or
   the `SubscribeEvents` stream drops, the watch goroutine exits and nothing
   restarts it: the module goes quiet, and `HealthCheck` reports it (unlike the

@@ -1,9 +1,16 @@
 # RUNBOOK — operating NexusCore as it stands today
 
+> **Superseded.** Operations content now lives in `docs/OPERATIONS.md`; the §4 traps and the §8 defect table now live in `docs/KNOWN_BUGS.md`. Kept for history; not maintained.
+
 What the running system actually does, how to see it, and what to do when it
-goes wrong. Scope is what is **merged**: Core, the module contract, and the five
-modules (`echo`, `discord`, `telegram`, `ai`, `obsidian`). Nothing here is about
-Parts H–N.
+goes wrong. Scope is what is **merged**: Core, the module contract, and the six
+modules (`echo`, `discord`, `telegram`, `ai`, `obsidian`, `notepadpp`). Nothing
+here is about Parts I–N.
+
+Everything below was reproduced against a Core running Plans A–G. Plan H's
+`notepadpp` is the Obsidian module under another name and another folder, so it
+behaves identically everywhere this file names Obsidian — including §4.1, which
+is the one to read before restarting it.
 
 The other documents, so you land in the right one:
 
@@ -13,7 +20,7 @@ The other documents, so you land in the right one:
 | `mention.md` | what each merged plan added, and how to build/run it |
 | `TESTING.md` | how to test it — automated suite and manual guide |
 | `AUDIT.md` | design findings and duplication, with reproductions |
-| `PLAN_BDEFG_MERGE.md` / `PLAN_C_MERGE.md` | what the next plan should act on |
+| `PLAN_BDEFGH_MERGE.md` / `PLAN_C_MERGE.md` | what the next plan should act on |
 
 Everything marked **verified** below was reproduced against a running Core while
 writing this file. Everything else is read from the code and marked as such.
@@ -92,24 +99,31 @@ exits 1 leaving them running. See §4.2.
 ## 3. What "running" means, and how to actually check a module
 
 `Manager` sets `running` when `Start` returns nil and **never looks again**
-(`AUDIT.md` B-1, D-3). Four modules implement `HealthCheck` against real state —
+(`AUDIT.md` B-1, D-3). Five modules implement `HealthCheck` against real state —
 Discord against the live Gateway, Telegram against its poll loop, AI against its
-subscription plus the provider, Obsidian against its watch loop plus a live
-`stat` of the vault — and **nothing in Core calls any of them.** There is no
-route that exposes health.
+subscription plus the provider, Obsidian and Notepad++ each against their watch
+loop plus a live `stat` of the folder — and **nothing in Core calls any of
+them.** There is no route that exposes health.
 
 So `status: running` means "it started once". It does not mean the Discord
-gateway is connected, the Telegram poll loop is alive, or the vault still
-exists.
+gateway is connected, the Telegram poll loop is alive, or the watched folder
+still exists.
 
 **How to check a module for real, without gRPC tooling — drive it and watch the
-bus** (verified for Obsidian):
+bus** (verified for Obsidian; Notepad++ is the same module under another name):
 
 ```bash
 # Obsidian: touch a note, then look for the event
 echo hello > "$NEXUSCORE_OBSIDIAN_VAULT_PATH/liveness.md"
 sleep 2
 curl -s -H "Authorization: Bearer $TOKEN" "$U/api/v1/events?limit=5" | grep note_changed
+```
+
+```powershell
+# Notepad++: same idea, different topic — and note you do not need Notepad++
+# running, because the module watches the folder, not the editor
+"hello" | Out-File "$env:NEXUSCORE_NOTEPADPP_FOLDER_PATH\liveness.txt"
+# …then look for file_changed in GET /api/v1/events
 ```
 
 Same shape for the others: send a message in a Discord channel or Telegram chat
@@ -172,14 +186,14 @@ An orphan keeps its port, keeps watching/polling, and fails every publish once
 Core's CoreService is gone. Nothing warns you.
 
 ```bash
-pgrep -laf 'bin/(obsidian|ai|discord|telegram|ping)'   # find them
+pgrep -laf 'bin/(obsidian|notepadpp|ai|discord|telegram|ping)'   # find them
 pkill -f bin/obsidian                                  # clear them
 ```
 
 ```powershell
 # Windows Core
-Get-Process obsidian, ai, discord, telegram -ErrorAction SilentlyContinue
-Stop-Process -Name obsidian -Force
+Get-Process obsidian, notepadpp, ai, discord, telegram -ErrorAction SilentlyContinue
+Stop-Process -Name notepadpp -Force
 ```
 
 Windows makes this more likely, not less: there is no `SIGTERM`, so Core unwinds
@@ -204,7 +218,8 @@ so each module's graceful `Stop` RPC fails immediately and the Proxy falls
 through to `SIGINT`, then `SIGKILL` after 3s. Modules do die — they just do not
 get to unwind. For the Obsidian module that can leave a
 `.nexuscore-obsidian-*.tmp` file in the vault (harmless, hidden, and never shown
-by Obsidian; delete it).
+by Obsidian; delete it), and the same for `.nexuscore-notepadpp-*.tmp` in the
+Notepad++ module's folder.
 
 **Close the dashboard before a planned restart** if you want clean module
 shutdowns.
@@ -233,7 +248,7 @@ suspect.
 
 ---
 
-## 5. Nothing in a running system can trigger the AI or Obsidian inbound half
+## 5. Nothing in a running system can trigger the AI, Obsidian or Notepad++ inbound half
 
 `CoreService.PublishEvent` enforces that a module may only publish into its own
 `module.<its id>.` namespace, and the only HTTP publish route is
@@ -241,11 +256,12 @@ suspect.
 unrestricted; publishing is not.
 
 Consequence: **no module and no API caller can publish
-`module.ai.completion_request` or `module.obsidian.write_request`.** Both loops
-are proven by their check harnesses (which publish from inside Core) and neither
-is reachable in a deployment. If you were expecting to POST a write request and
-see a note appear — you cannot, by design, today. `PLAN_BDEFG_MERGE.md` has the
-three candidate fixes; it is a Core change.
+`module.ai.completion_request`, `module.obsidian.write_request` or
+`module.notepadpp.write_request`.** All three loops are proven by their check
+harnesses (which publish from inside Core) and none is reachable in a
+deployment. If you were expecting to POST a write request and see a file
+appear — you cannot, by design, today. `PLAN_BDEFGH_MERGE.md` has the three
+candidate fixes; it is a Core change.
 
 ---
 
@@ -311,11 +327,11 @@ three candidate fixes; it is a Core change.
 | `AUDIT.md` A-2 | No guard on starting a running module → §4.1. | **Yes**, and worse for out-of-process modules than the audit records. |
 | `AUDIT.md` A-3 | An oversized `PUT /secrets/{key}` body is reported as `invalid JSON body`. | **Yes.** Cosmetic; the 64 KiB cap works. |
 | `AUDIT.md` B-1 | Nothing supervises a module after a successful start; no health polling, no restart. | **Yes.** |
-| `AUDIT.md` B-2 | A dropped `SubscribeEvents` stream is never re-established. Discord, Telegram and Obsidian keep reporting healthy with their outbound half dead; the AI module at least reports unhealthy. | **Yes.** |
+| `AUDIT.md` B-2 | A dropped `SubscribeEvents` stream is never re-established. Discord, Telegram, Obsidian and Notepad++ keep reporting healthy with their outbound half dead; the AI module at least reports unhealthy. | **Yes.** |
 | `AUDIT.md` B-3 | Startup is serial and precedes the listener: several slow/failing modules delay the port opening (15s dial timeout each). | **Yes.** |
 | `AUDIT.md` B-4 | `store.Store` carries events *and* records, so a new backend must implement both. | **Yes.** |
 | `AUDIT.md` B-5 | Module ids are unvalidated. | **Yes.** |
-| Contract | `SubscribeEvents` has no readiness signal: an event published in the microseconds after a module's `Start` returns can reach nobody. Publishers must be prepared to republish. | **Yes.** `aicheck` and `obsidiancheck` both work around it. |
+| Contract | `SubscribeEvents` has no readiness signal: an event published in the microseconds after a module's `Start` returns can reach nobody. Publishers must be prepared to republish. | **Yes.** `aicheck`, `obsidiancheck` and `notepadppcheck` all work around it. |
 | Doc bug | `config.Config.DatabaseURL`'s comment still says Core "refuses to start when this is set". It does not — `pgstore` has been wired in since Plan B. | **Yes.** Harmless, misleading. |
 
 `AUDIT.md` §F records two defects already fixed during Plan D's review: a panic
@@ -342,9 +358,9 @@ curl -X POST -H "Authorization: Bearer $TOKEN" $U/api/v1/modules/obsidian/start
 again, so replacing the file between the two is the swap. **Verify the status
 between the two calls** — if `stop` did not take, `start` wedges it (§4.1).
 
-Changing a module's *configuration* (vault path, AI base URL) is not hot-
-swappable: it is read at spawn time from Core's environment, so it needs a Core
-restart.
+Changing a module's *configuration* (vault path, watched folder path, AI base
+URL) is not hot-swappable: it is read at spawn time from Core's environment, so
+it needs a Core restart.
 
 ### Add a module to a running deployment
 
@@ -364,7 +380,7 @@ without its secret is a `failed` module.
 ### Change the wire contract
 
 `proto/module.proto` is **additive only**: new fields and new RPCs are fine;
-renumbering or removing is not, and four modules now depend on it. Regenerate
+renumbering or removing is not, and five modules now depend on it. Regenerate
 with the exact command in `proto/README.md`, then rebuild **every** module —
 they consume the stubs through a `replace` directive, so there is no version to
 bump, but a stale binary is a stale contract.
@@ -372,18 +388,21 @@ bump, but a stale binary is a stale contract.
 ### Upgrade a dependency
 
 The workspace is **Go 1.22**, and that bounds what you can take: `fsnotify`
-v1.10 requires Go 1.23, which is why `modules/obsidian` pins v1.9.0. Raising the
-toolchain is a decision for all seven workspace modules at once, not a side
-effect of a library bump. After any change: `go work sync`, then `go mod tidy`
+v1.10 requires Go 1.23, which is why `modules/obsidian` and `modules/notepadpp`
+both pin v1.9.0. Raising the toolchain is a decision for all eight workspace
+modules at once, not a side effect of a library bump. After any change: `go work sync`, then `go mod tidy`
 in the module you touched, then `./autotest.sh`.
 
 ### Roll back / overwrite
 
 Everything is in git and the tree is clean apart from the current work. A module
 is a directory plus one line in `go.work`, one entry in `autotest.sh`'s `PKGS`
-and cross-compile lists, and one step block — removing it is exactly those four
-edits and `rm -rf modules/<name> core/cmd/<name>check`. Core needs no edit,
-because Core never referenced it.
+and in whichever of `XC_LINUX` / `XC_WINDOWS` claim it, and one step block —
+removing it is exactly those four edits and
+`rm -rf modules/<name> core/cmd/<name>check`. Core needs no edit, because Core
+never referenced it. (`notepadpp` is in `XC_WINDOWS` only: Notepad++ is a
+Windows program, so `GOOS=linux` is deliberately not claimed for it even though
+the code compiles there.)
 
 ### Before you trust any of it
 
@@ -391,7 +410,7 @@ because Core never referenced it.
 ./autotest.sh
 ```
 
-11 steps, exit 0 only if all pass; `TESTING.md` §0 says what each proves and
+12 steps, exit 0 only if all pass; `TESTING.md` §0 says what each proves and
 which need optional credentials. It is the single gate — run it after every
 change above.
 
@@ -407,8 +426,8 @@ but nothing happens":
 kill -TERM $(pgrep -f bin/nexuscore)
 
 # 2. Clear orphans — Core does not always take them with it
-pgrep -laf 'bin/(obsidian|ai|discord|telegram|ping)'
-pkill -f 'bin/(obsidian|ai|discord|telegram|ping)'
+pgrep -laf 'bin/(obsidian|notepadpp|ai|discord|telegram|ping)'
+pkill -f 'bin/(obsidian|notepadpp|ai|discord|telegram|ping)'
 
 # 3. Check nothing holds the ports
 ss -ltnp | grep -E '8080|1270'
@@ -428,7 +447,7 @@ The same five steps on Windows Core:
 ```powershell
 # 1. Ctrl+C in Core's console window — not Task Manager, or step 2 is guaranteed
 # 2. Clear orphans
-Get-Process obsidian, ai, discord, telegram -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process obsidian, notepadpp, ai, discord, telegram -ErrorAction SilentlyContinue | Stop-Process -Force
 # 3. Check the ports
 netstat -ano | findstr ":8080"
 # 4. Start Core, keeping its output where you can read it

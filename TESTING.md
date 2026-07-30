@@ -1,5 +1,7 @@
 # Testing NexusCore
 
+> **Superseded.** Now `docs/TESTING.md`. Kept for history; not maintained.
+
 Everything you need to build, configure, and exercise the admin routes
 (module start/stop, secrets, config), auth, and the gRPC module contract.
 
@@ -16,8 +18,9 @@ It runs, and reports PASS/FAIL for, every automated check: `gofmt`, `go vet`,
 `go build` (host + `linux` + `windows` cross-compile), `go test ./...` (unit +
 integration), the gRPC end-to-end loop (`pingcheck` — spawns the out-of-process
 `ping` module and confirms its event reaches the real bus and store), the
-Discord, Telegram, AI and Obsidian module end-to-end checks (`discordcheck`,
-`telegramcheck`, `aicheck` and `obsidiancheck` — below), the HTTP smoke test
+Discord, Telegram, AI, Obsidian and Notepad++ module end-to-end checks
+(`discordcheck`, `telegramcheck`, `aicheck`, `obsidiancheck` and
+`notepadppcheck` — below), the HTTP smoke test
 below, and the web dashboard's own tests + build. Exit code is 0 only if
 everything passed. Needs Go 1.22+; `curl` + `openssl` are only needed for the
 HTTP smoke step and `npm` for the dashboard step (both auto-skipped if absent).
@@ -39,8 +42,10 @@ module's path validation and containment rules, its atomic temp-file-plus-rename
 write (including mode preservation and leaving no litter), its self-write guard,
 and its watcher against a **real folder** — creates, edits, deletes, folders
 appearing after `Start`, hidden entries ignored, and a burst of writes coalesced
-into one change; and `pgstore` events + records against a real database when one
-is configured.
+into one change; the same coverage again for the Notepad++ module, whose unit
+tests run on any host even though Windows is the target, because at this tier
+the module is a plain folder watcher with nothing Windows-specific in it; and
+`pgstore` events + records against a real database when one is configured.
 
 ### The Discord module check (`discordcheck`)
 
@@ -168,6 +173,44 @@ files.
 See `modules/obsidian/README.md` for the event payload shapes, what is refused
 from a `write_request` and why, and how to run the module under Core against a
 real vault.
+
+### The Notepad++ module check (`notepadppcheck`)
+
+Step 10 is step 9 again for `modules/notepadpp`, and like it **nothing self-
+skips**: the outside dependency is the filesystem, so the harness creates a real
+folder in the OS temp directory and drives the entire loop offline.
+
+**Notepad++ is never involved, deliberately.** At this tier the module is a
+plain folder watcher pointed at whatever folder is being edited — Notepad++ has
+no inbound network control API, and a plugin DLL for live-buffer awareness is a
+separate, later task (`modules/notepadpp/README.md`, *Out of scope*). That is
+also why this step runs on a Linux host: nothing in the module is
+Windows-specific, even though **Windows is the target** and step 3 only claims
+the `GOOS=windows` cross-compile for it.
+
+- `HealthCheck` reports **unhealthy before `Start`**;
+- a missing `NEXUSCORE_NOTEPADPP_FOLDER_PATH`, and one pointing at something
+  that is not a folder, are each clean `Start` failures naming what is wrong,
+  which Core survives with the module marked `failed`;
+- a change made in the folder **by anything else** — which is what saving from
+  Notepad++ looks like from here — becomes a `module.notepadpp.file_changed`
+  event on Core's real bus **and** in the store, carrying the folder-relative
+  path, the size and the SHA-256 of the file, with `source` assigned by Core;
+- so does a change in a folder created *after* `Start`;
+- a `module.notepadpp.write_request` writes the file, atomically, and leaves no
+  temp file behind;
+- and publishes **nothing** back for it, while a later external edit of that
+  same file *is* published;
+- a request naming a path outside the watched folder (`../escaped.txt`) writes
+  nothing, anywhere, and the module keeps serving the requests after it;
+- `HealthCheck` goes **unhealthy when the watched folder disappears** underneath
+  the running module;
+- `Stop` leaves no module process behind, and no secret was ever read — a folder
+  path is configuration, not a credential (the harness counts the reads).
+
+See `modules/notepadpp/README.md` for the event payload shapes, what is refused
+from a `write_request` and why, what this module cannot see (unsaved edits in an
+open Notepad++ tab), and how to run it under Core.
 
 ## Plan A admin surface (manual)
 
@@ -559,7 +602,7 @@ module's `runState` exists to prevent.
 
 ## 10. Web dashboard verification
 
-`./autotest.sh` step 11 runs the dashboard's unit tests and production build.
+`./autotest.sh` step 12 runs the dashboard's unit tests and production build.
 It cannot open a browser. This does.
 
 ### 10.1 Install and build from clean

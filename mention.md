@@ -1,5 +1,7 @@
 # mention.md — project reference (data from merged plans)
 
+> **Superseded.** Now `docs/REFERENCE.md`. Kept for history; not maintained.
+
 Factual record of what each merged plan added to `nexuscore-core-v2` and how to
 build, run, test, regenerate, and develop it. This is reference data, not
 advice. The other documents, so you land in the right one:
@@ -8,14 +10,15 @@ advice. The other documents, so you land in the right one:
 | --- | --- |
 | `mention.md` (this file) | what each merged plan added, and how to build/run/test it |
 | `RUNBOOK.md` | how the running system behaves, breaks, and is fixed or replaced |
-| `PLAN_BDEFG_MERGE.md` | what the *next* plan should act on in the module/gRPC lineage (Plans B + D + E + F + G) |
+| `PLAN_BDEFGH_MERGE.md` | what the *next* plan should act on in the module/gRPC lineage (Plans B + D + E + F + G + H) |
 | `PLAN_C_MERGE.md` | the same, for the web dashboard (Plan C) |
 | `AUDIT.md` | known defects, duplication and design findings, with reproductions |
 | `TESTING.md` | how to test everything — the automated suite and the manual guide |
 
 Merged so far: Plan A (core admin essentials), Plan B (gRPC module contract +
 proxy), Plan C (web admin dashboard), Plan D (Discord module), Plan E (Telegram
-module), Plan F (AI module), Plan G (Obsidian module).
+module), Plan F (AI module), Plan G (Obsidian module), Plan H (Notepad++
+module).
 
 ---
 
@@ -444,7 +447,7 @@ and pulls in no new transitive packages anywhere else in the workspace.
   forward-looking notes now cover B + D + E in one file, for the same reason B
   and D were merged. `PLAN_C_MERGE.md` and this file's index were repointed.
   (Plans F and G folded themselves in again the same way: the file is now
-  `PLAN_BDEFG_MERGE.md`.)
+  `PLAN_BDEFGH_MERGE.md`.)
 
 **Deliberately untouched:** `proto/*` (the contract needed no change — Plan E is
 its *second* real consumer, unchanged again), `core/` apart from the new check
@@ -693,7 +696,7 @@ module's context — which ends the subscription and aborts every in-flight
 provider call — waits for in-flight results to be published, and only then
 closes the connection back to Core, in that order because a completion still
 publishing needs Core reachable to finish. `runState` and `scrub` are the same
-code the Discord and Telegram modules carry; see `PLAN_BDEFG_MERGE.md` on the
+code the Discord and Telegram modules carry; see `PLAN_BDEFGH_MERGE.md` on the
 shared package that should absorb them.
 
 **Health.** `HealthCheck` reports `subscribed && reachable`: the subscription
@@ -710,7 +713,7 @@ noticed, because nothing publishes to them the instant they start; `aicheck`
 publishes a completion request immediately after `StartAll` and hit it
 intermittently. The harness republishes to work around it (matching results on
 `event_id`, so a duplicate is skipped rather than mistaken for the next phase's
-answer). `PLAN_BDEFG_MERGE.md` records the two additive Core-side fixes.
+answer). `PLAN_BDEFGH_MERGE.md` records the two additive Core-side fixes.
 
 **Build / run / test.**
 
@@ -868,7 +871,7 @@ authority):
   Both required; `content` may be the empty string, because creating an empty
   note is a legitimate request. It is a **whole-file write**, not an append or a
   patch. There is no result topic and no `note_changed` for it, so a write is not
-  acknowledged — see `PLAN_BDEFG_MERGE.md`.
+  acknowledged — see `PLAN_BDEFGH_MERGE.md`.
 
 **Paths on the bus are vault-relative and always forward-slash**, whatever the
 host OS, so a Windows Core and a Linux Core watching the same vault publish the
@@ -933,7 +936,7 @@ module's context, closes the watcher, waits for a change already being published
 and only then closes the connection back to Core — in that order because a
 publish in flight needs Core reachable to finish. `runState` and the teardown
 ordering are the same code the Discord, Telegram and AI modules carry; see
-`PLAN_BDEFG_MERGE.md` on the shared package that should absorb them, which now
+`PLAN_BDEFGH_MERGE.md` on the shared package that should absorb them, which now
 costs five copies.
 
 **Build / run / test.**
@@ -1004,11 +1007,268 @@ the module's `Stop` over the wire and then `Proxy.teardown`, which waits for the
 process and kills it after 3s — and that is how `discordcheck`, `telegramcheck`
 and `aicheck` assert it too.
 
-Not run here: anything manual against real Obsidian (see `PLAN_BDEFG_MERGE.md`;
+Not run here: anything manual against real Obsidian (see `PLAN_BDEFGH_MERGE.md`;
 it is worth ten minutes with a real vault). Step 11's `npm run build` fails **in
 this Linux sandbox only**, for the pre-existing reason recorded under Plans D, E
 and F: `web/node_modules` was installed on Windows, so Vite cannot find
 `@rollup/rollup-linux-x64-gnu`. Unrelated to Plan G; `rm -rf web/node_modules &&
 npm install` fixes it on any host.
+
+Reproduce everything with `./autotest.sh`.
+
+---
+
+## Plan H — Notepad++ module
+
+**What it adds.** `modules/notepadpp/` — the fifth real module, and the first
+that is a deliberate second copy of an existing one: an out-of-process Go module
+that watches a configured folder of files edited in Notepad++ and publishes
+every change inside it onto Core's event bus, and writes files into that folder
+in response to requests published on the same bus. It talks to Core only through
+the Part B gRPC contract, imports `nexuscore/proto`, gRPC and `fsnotify`, and
+never `core/internal/*`. Core needed no change to host it — the Plan D
+registration seam working as designed for the fourth time running.
+
+**It is `modules/obsidian` with different nouns.** Plan H's own text said to use
+the same approach as Part G, so it does: the same watcher, the same coalescing,
+the same self-write guard, the same path validation, the same atomic write, the
+same lifecycle. What differs is the module id, the two topic names, the env-var
+name, one type name (`folder` rather than `vault`) and the prose. This is the
+sixth copy of the module boilerplate and the second copy of the folder-watcher
+machinery; `PLAN_BDEFGH_MERGE.md` opens with why that must not happen a third
+time.
+
+**Windows is the target; the code is portable anyway.** Notepad++ only runs
+natively on Windows, so unlike the Obsidian module this one has no Linux
+counterpart and none is expected. But at the v1 tier the module is deliberately
+a plain folder watcher — Plan H says so explicitly — so nothing in it is
+Windows-specific, it compiles and its unit tests and check harness run on any
+host, and `autotest.sh` claims only the `GOOS=windows` cross-compile for it. The
+build matrix is expressed as two variables, `XC_LINUX` and `XC_WINDOWS`, which
+differ by exactly this one module.
+
+**It knows nothing about Notepad++, on purpose.** Notepad++ has no inbound
+network control API: its plugin system is DLLs communicating over Win32
+`SendMessage`/`WM_NOTIFY`, not something reachable over a socket. So this module
+sees what Notepad++ *saves*, not what it has open — no tab list, no unsaved
+edits, no cursor position. A plugin DLL for live-buffer awareness (writable in
+Go via `go build -buildmode=c-shared`) and external Win32 control without a
+plugin are both explicitly deferred; `modules/notepadpp/README.md` has an
+*Out of scope* section so neither is attempted by accident.
+
+**It reads no secret.** A folder path is configuration, not a credential — the
+second NexusCore module with no credential at all. `notepadppcheck` wraps Core's
+secrets store in a read counter and requires zero reads, so it stays that way.
+
+**Dependencies.** One: `github.com/fsnotify/fsnotify v1.9.0`, plus the
+`golang.org/x/sys` the workspace already carries — byte-identical `go.sum` to
+`modules/obsidian`. v1.9.0 rather than the newest for the same reason: v1.10
+declares `go 1.23` and this workspace is Go 1.22.
+
+**Files — new (additive):**
+
+- `modules/notepadpp/` — `go.mod` + `go.sum` (own module, `replace
+  nexuscore/proto => ../../proto`), `main.go` (process wiring: env → listen →
+  serve `ModuleService`), `module.go` (Start/Stop/HealthCheck, the watch loop
+  and the write-request loop), `folder.go` (the watched-folder type:
+  configuration, accessibility, path validation and containment, the atomic
+  write, hashing), `watch.go` (the fsnotify wrapper: recursive watching and
+  burst coalescing), `guard.go` (the self-write guard), `payload.go` (the two
+  event payload shapes and the op-merge rule), `README.md`, and unit tests for
+  every non-`main` file (`module_test.go`, `folder_test.go`, `watch_test.go`,
+  `guard_test.go`, `payload_test.go`).
+- `core/cmd/notepadppcheck/main.go` — the end-to-end verification harness. Fully
+  offline, with **no live half to opt into**, exactly like `obsidiancheck`.
+
+**Files — changed:**
+
+- `go.work` — adds `./modules/notepadpp`. `go work sync` and a per-module
+  `go mod tidy` produced no change to `go.work.sum`, because the dependency set
+  is already the Obsidian module's.
+- `autotest.sh` — notepadpp added to `PKGS`; the two cross-compile lists split
+  into `XC_LINUX` / `XC_WINDOWS` with a comment saying why they differ; new step
+  10 (`notepadppcheck`); old steps 10 and 11 renumbered to 11 and 12.
+- `TESTING.md` — documents step 10 and what it proves, adds the module's
+  unit-test coverage to §0, and repoints the dashboard step number.
+- `PLAN_BDEFG_MERGE.md` → `PLAN_BDEFGH_MERGE.md` — the module lineage's
+  forward-looking notes now cover B + D + E + F + G + H in one file, the same
+  way Plan G folded itself in, plus a new table of the live `RUNBOOK.md` /
+  `AUDIT.md` defects this lineage keeps stepping around, each with its real fix
+  and the workaround to refuse. `PLAN_C_MERGE.md`, `RUNBOOK.md`,
+  `modules/ai/README.md`, `modules/obsidian/README.md` and this file's index
+  were repointed. Two stale `PLAN_BDEF_MERGE.md` references in `aicheck` and
+  `obsidiancheck` (a file that has not existed since Plan G) were fixed at the
+  same time.
+
+**Deliberately untouched:** `proto/*` (the contract needed no change — Plan H is
+its *fifth* real consumer), `core/` apart from the new check harness and that
+one comment fix, every other module, every store, and `web/` (`PLAN_C_MERGE.md`
+says not to special-case modules in the UI; notepadpp appears in the module rail
+and its events in the stream with no dashboard change at all).
+
+**Wiring.** The Plan D seam, plus this module's one setting:
+
+```powershell
+$env:NEXUSCORE_MODULES = "echo,notepadpp"
+$env:NEXUSCORE_MODULE_NOTEPADPP_COMMAND = ".\bin\notepadpp.exe"  # Core spawns it
+$env:NEXUSCORE_MODULE_NOTEPADPP_ADDR = "127.0.0.1:9104"          # …or dials one already running
+
+$env:NEXUSCORE_NOTEPADPP_FOLDER_PATH = "C:\Users\you\Documents\notes"  # required, no default
+```
+
+`NEXUSCORE_NOTEPADPP_FOLDER_PATH` is the third use of the contract's "non-secret
+configuration goes over the environment at spawn time, not over gRPC" rule, and
+the third user of the `NEXUSCORE_<MODULE_ID>_<SETTING>` shape the AI module
+chose. No plumbing was needed: `grpcmodule` spawns with `os.Environ()`. There is
+no default on purpose — guessing at a folder and watching the wrong one is worse
+than refusing to start. A missing path, a path that does not exist, and a path
+that is not a directory are each a `Start` failure before anything else happens.
+Changing it needs a Core restart, because it is read at spawn time.
+
+**Event payload shapes** (also in `modules/notepadpp/README.md`, which is the
+authority):
+
+- `module.notepadpp.file_changed`, published by this module —
+  `{path, op, size?, hash?}`. `op` is `created`, `modified`, `deleted` or
+  `renamed`. `size` and `hash` (SHA-256, hex) are omitted for a deletion, for a
+  file that could not be read when the event was published, and above
+  `maxHashBytes` (8 MiB). A rename is reported against the path the file *left*;
+  its arrival elsewhere is a separate `created`, because that is all the OS says.
+- `module.notepadpp.write_request`, consumed by this module — `{path, content}`.
+  Both required; `content` may be the empty string. It is a **whole-file write**,
+  not an append or a patch. There is no result topic and no `file_changed` for
+  it, so a write is not acknowledged — see `PLAN_BDEFGH_MERGE.md`.
+
+Note the payload is byte-identical to Obsidian's and the topic noun is not:
+`file_changed` here, `note_changed` there. Plan H named `file_changed`, so that
+is what it is; `PLAN_BDEFGH_MERGE.md` records that a consumer wanting "any
+watched file changed" now has two spellings to subscribe to.
+
+**Paths on the bus are folder-relative and always forward-slash**, even though
+this module targets Windows and a backslash would read naturally there. That is
+the point: one spelling on the bus for every module, so a `path` from a
+`file_changed` can be fed straight back into a `write_request`, and a consumer
+written against the Obsidian module works here unchanged.
+
+**What a write request is refused for**, before anything touches the disk: an
+absolute path, a Windows drive letter (`C:/…`) or a UNC share (`//host/…`); any
+`..` component at any depth; a backslash; a NUL byte; and any hidden component.
+Hidden entries (`.git`, `.vscode`, anything dot-prefixed) are excluded in
+**both** directions — not watched, not writable — because they are machine state
+rather than files anyone is editing, and a dot-prefixed name is the one rule
+that catches all of them, including this module's own temp files, without it
+having to know which tools are in use.
+
+**Writing is temp-file-plus-rename, never in place.** Content goes to
+`.nexuscore-notepadpp-*.tmp` in the *same folder* (a rename is only atomic
+within one filesystem, and on Windows only within one volume), is flushed to the
+device, takes the mode the existing file had, and is then renamed over the
+target — `MoveFileEx` with `MOVEFILE_REPLACE_EXISTING` on Windows. Notepad++ may
+have the file open: a direct write truncates first, so a reader in that instant
+sees a half-written file and a crash in that instant loses it. If another
+program holds the target open without `FILE_SHARE_DELETE` the rename fails and
+is logged — it cannot corrupt the file, because a failed rename leaves the old
+one exactly as it was. A missing parent folder is created; nothing is ever
+deleted. Writes are served one at a time.
+
+**The self-write guard** is Plan G's verbatim: a 5s window *and* a content
+fingerprint, the entry recorded *before* the rename so it cannot lose the race
+against the event it exists to suppress, and dropped as soon as a change arrives
+whose SHA-256 is not ours. Same consequence worth knowing: an external write of
+byte-identical content within those 5 seconds is also suppressed.
+
+**Watching.** `fsnotify` calls `ReadDirectoryChangesW` without `bWatchSubtree`,
+so it watches one directory at a time; the tree is walked once at `Start` and
+folders are added as they appear. Changes to a path are coalesced until it has
+been quiet for `debounceInterval` (300ms), and no longer than `maxDebounce` (2s)
+in total. This matters more than tidiness here: Notepad++ with **simple backup**
+enabled renames the old file aside before writing the new one, so one save is a
+rename plus a create plus writes — which is exactly the sequence `mergeOp` folds
+into a single `created`. A `chmod` is not a change. A directory's own creation
+or removal is never published as a file.
+
+**Health.** `HealthCheck` reports `watching && folder.accessible()`: the watch
+loop is running *and* the folder is still there, the second half checked **live**
+with one `stat` rather than remembered — a folder on a removable drive or a
+mapped network drive can go away underneath a running module. Nothing in Core
+consumes it yet.
+
+**Shutdown.** `Stop` sets `runState.stopping` (refusing new work), cancels the
+module's context, closes the watcher, waits for a change already being
+published, and only then closes the connection back to Core — in that order
+because a publish in flight needs Core reachable to finish.
+
+**Build / run / test.**
+
+```bash
+go build -o bin/notepadpp ./modules/notepadpp          # add .exe on Windows
+go test ./modules/notepadpp/...
+go run ./core/cmd/notepadppcheck -notepadpp bin/notepadpp   # offline, whole loop
+GOOS=windows go build -o bin/notepadpp.exe ./modules/notepadpp
+```
+
+`notepadppcheck` stands up real Core infrastructure (event bus, memstore, and a
+real file-backed `secrets.Store` in a temp dir, wrapped in a read counter),
+registers the module through `grpcmodule.New` via `Manager`, and drives both
+directions against a **real folder it creates in the OS temp directory**. It
+asserts: `HealthCheck` is unhealthy before `Start`; a missing and an unusable
+`NEXUSCORE_NOTEPADPP_FOLDER_PATH` are each clean `Start` failures naming what is
+wrong, with the module marked `failed` and the bus and store still working; an
+external edit becomes a `file_changed` on Core's real bus **and** in the store,
+with the right path, size and hash and `source` assigned by Core; so does a file
+in a folder created *after* `Start`; a `write_request` writes the file
+atomically with no temp file left behind and publishes **nothing** back, while a
+later external edit of that same file *is* published; a request naming
+`../notepadppcheck-escaped.txt` writes nothing anywhere and the module keeps
+serving what follows it; `HealthCheck` goes unhealthy when the folder is removed
+underneath the running module; and `Stop` is clean with no secret ever read.
+Nothing in it self-skips.
+
+**Verification performed** (offline, Go 1.22.12, whole workspace): `gofmt -l`
+clean; `go vet` clean for the host and for `GOOS=windows`; `go build` for core,
+proto and all six modules; `GOOS=linux` and `GOOS=windows` cross-compiles as
+`autotest.sh` now defines them; `go test` across the workspace, and
+`go test -race -count=2` on `modules/notepadpp`; `notepadppcheck` end to end,
+run repeatedly, all passing:
+
+```
+no-start:    HealthCheck unhealthy before Start, Stop is a clean no-op
+no-config:   Start failed cleanly for a missing and an unusable NEXUSCORE_NOTEPADPP_FOLDER_PATH, module status=failed
+watch:       an external edit became module.notepadpp.file_changed on the bus and in the store (op=modified)
+subfolder:   a folder created after Start is watched too
+write:       a write_request wrote the file atomically and published nothing back
+no-echo:     the guard suppressed our own write, not the file
+containment: a request naming a path outside the folder wrote nothing, module still serving
+folder-gone: HealthCheck went unhealthy when the watched folder disappeared
+clean-stop:  Stop left no module process behind, and no secret was ever read
+PASS: notepadpp module honours the contract (health before start, watch loop, atomic writes, no self-echo, clean stop)
+```
+
+`./autotest.sh` steps 1–11 all passed in this session (`gofmt`, `vet`, build +
+both cross-compiles, `go test`, `pingcheck`, `discordcheck`, `telegramcheck`,
+`aicheck`, `obsidiancheck`, `notepadppcheck`, and 17/17 on `smoke-test.sh`).
+They were run in groups rather than in one scripted pass, for the sandbox reason
+recorded under Plan G — this Linux sandbox will not keep a long-running script
+alive across a single invocation window. On an ordinary machine run
+`./autotest.sh` once and expect steps 1–11 to pass together. Step 12
+(`npm run build`) still fails **in this Linux sandbox only**, for the
+pre-existing reason recorded under Plans D, E, F and G: `web/node_modules` was
+installed on Windows, so Vite cannot find `@rollup/rollup-linux-x64-gnu`.
+Unrelated to Plan H; `rm -rf web/node_modules && npm install` fixes it on any
+host.
+
+**Not run here: Notepad++ itself.** The harness proves the filesystem contract,
+which is the part that can be automated. Worth ten minutes with a real install
+before anything depends on this, and specifically **with simple backup enabled
+and disabled**, because that setting changes how Notepad++ writes a file. See
+`PLAN_BDEFGH_MERGE.md`.
+
+**One footgun this module introduces**, recorded here because it is a fact about
+the deployed system rather than advice: `modules/obsidian` and
+`modules/notepadpp` are the same watcher under two names, and nothing stops both
+being pointed at the same folder. If they are, every save produces two events on
+two topics, and each module announces the other's writes — the self-write guard
+is per-process and knows nothing about its twin. `PLAN_BDEFGH_MERGE.md` has the
+fix.
 
 Reproduce everything with `./autotest.sh`.

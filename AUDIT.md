@@ -1,5 +1,7 @@
 # NexusCore design audit — duplication and design principles
 
+> **Superseded.** Its findings now live in `docs/KNOWN_BUGS.md`, with current counts and reproductions. Kept for history; not maintained — this file is explicitly scoped "as of the Plan D merge".
+
 Report only. **No code was changed for anything in this document**; two
 defects found while testing were fixed separately and are listed at the end
 for the record, not as part of the audit's recommendations.
