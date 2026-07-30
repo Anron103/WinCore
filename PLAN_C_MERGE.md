@@ -6,20 +6,20 @@ SSE details, verification performed — lives in `mention.md`. This file is only
 the things worth acting on in a later plan.
 
 Plan C is independent of the module/gRPC lineage; that one's notes are in
-`PLAN_BDEF_MERGE.md`.
+`PLAN_BDEFG_MERGE.md`.
 
 - **The dashboard is built against the API contract, not against any module.**
-  Plans D, E and F all confirmed this: none of the Discord, Telegram or AI
-  modules needed a dashboard change at all — each appears in the module rail and
-  its events in the stream, unmodified. Keep it that way for Parts G–H; don't
-  special-case modules in the UI.
+  Plans D, E, F and G all confirmed this: none of the Discord, Telegram, AI or
+  Obsidian modules needed a dashboard change at all — each appears in the module
+  rail and its events in the stream, unmodified. Keep it that way for Part H;
+  don't special-case modules in the UI.
 
 - **The module rail is ready for a status the Core doesn't yet report.** It
   already handles all four statuses, but `failed` was effectively unreachable
   until Plan D's review made Core survive a module that fails to start. If a
   later plan adds health polling and a fifth "unhealthy" status
-  (`PLAN_BDEF_MERGE.md` argues it should, now that three modules answer it and
-  the AI module's answer visibly flips while it is still running), the rail is
+  (`PLAN_BDEFG_MERGE.md` argues it should, now that four modules answer it and
+  two of them — AI and Obsidian — visibly flip while still running), the rail is
   where it surfaces — check `ModuleRail` renders an unknown status legibly
   rather than blank.
 

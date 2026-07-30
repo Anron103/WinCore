@@ -16,8 +16,8 @@ It runs, and reports PASS/FAIL for, every automated check: `gofmt`, `go vet`,
 `go build` (host + `linux` + `windows` cross-compile), `go test ./...` (unit +
 integration), the gRPC end-to-end loop (`pingcheck` — spawns the out-of-process
 `ping` module and confirms its event reaches the real bus and store), the
-Discord, Telegram and AI module end-to-end checks (`discordcheck`,
-`telegramcheck` and `aicheck` — below), the HTTP smoke test
+Discord, Telegram, AI and Obsidian module end-to-end checks (`discordcheck`,
+`telegramcheck`, `aicheck` and `obsidiancheck` — below), the HTTP smoke test
 below, and the web dashboard's own tests + build. Exit code is 0 only if
 everything passed. Needs Go 1.22+; `curl` + `openssl` are only needed for the
 HTTP smoke step and `npm` for the dashboard step (both auto-skipped if absent).
@@ -34,8 +34,13 @@ per-chat throttle, `retry_after` backoff, poll-backed health and token
 scrubbing; the AI module's request/result payload shapes and correlation rule,
 its provider configuration and endpoint derivation, the HTTP provider against a
 local test server (success, provider errors, timeouts, key redaction), its
-bounded request concurrency and its provider-backed health; and `pgstore`
-events + records against a real database when one is configured.
+bounded request concurrency and its provider-backed health; the Obsidian
+module's path validation and containment rules, its atomic temp-file-plus-rename
+write (including mode preservation and leaving no litter), its self-write guard,
+and its watcher against a **real folder** — creates, edits, deletes, folders
+appearing after `Start`, hidden entries ignored, and a burst of writes coalesced
+into one change; and `pgstore` events + records against a real database when one
+is configured.
 
 ### The Discord module check (`discordcheck`)
 
@@ -124,6 +129,45 @@ export NEXUSCORE_AI_TEST_API_KEY='<api key>'
 
 Without them the live part self-skips. See `modules/ai/README.md` for the event
 payload shapes and how to run the module under Core.
+
+### The Obsidian module check (`obsidiancheck`)
+
+Step 9 is the same idea for `modules/obsidian`, with one difference worth
+knowing: **there is nothing to opt into and nothing self-skips.** This module's
+outside dependency is the filesystem, so the harness creates a real vault folder
+in the OS temp directory and the entire loop — both directions — runs offline by
+construction. Obsidian itself is never needed: a vault *is* a folder of Markdown
+files.
+
+- `HealthCheck` reports **unhealthy before `Start`**, as for Telegram and AI;
+- a missing `NEXUSCORE_OBSIDIAN_VAULT_PATH`, and one pointing at something that
+  is not a folder, are each clean `Start` failures naming what is wrong, which
+  Core survives with the module marked `failed`;
+- a change made in the vault **by anything else** becomes a
+  `module.obsidian.note_changed` event on Core's real bus **and** in the store,
+  carrying the vault-relative path, the size and the SHA-256 of the file, with
+  `source` assigned by Core;
+- so does a change in a folder created *after* `Start` — the watch is
+  maintained, not established once, because `fsnotify` watches one directory at
+  a time;
+- a `module.obsidian.write_request` writes the note, atomically, and leaves no
+  temp file behind;
+- and publishes **nothing** back for it, while a later external edit of that
+  same note *is* published. This is the loop the module must not close:
+  announcing its own write would make any rule that answers a `note_changed`
+  with a `write_request` run forever;
+- a request naming a path outside the vault (`../escape.md`) writes nothing,
+  anywhere, and the module keeps serving the requests after it;
+- `HealthCheck` goes **unhealthy when the vault folder disappears** underneath
+  the running module — the loop is still running and there is nothing left to
+  watch;
+- `Stop` leaves no module process behind, and no secret was ever read: a vault
+  path is configuration, not a credential, and this is the first NexusCore
+  module with no credential at all (the harness counts the reads).
+
+See `modules/obsidian/README.md` for the event payload shapes, what is refused
+from a `write_request` and why, and how to run the module under Core against a
+real vault.
 
 ## Plan A admin surface (manual)
 
@@ -515,7 +559,7 @@ module's `runState` exists to prevent.
 
 ## 10. Web dashboard verification
 
-`./autotest.sh` step 8 runs the dashboard's unit tests and production build.
+`./autotest.sh` step 11 runs the dashboard's unit tests and production build.
 It cannot open a browser. This does.
 
 ### 10.1 Install and build from clean

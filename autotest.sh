@@ -15,8 +15,10 @@
 #   7. telegram e2e — build telegram, run telegramcheck (Plan E module contract)
 #   8. ai e2e       — build ai, run aicheck (Plan F module contract + the full
 #                     completion_request -> completion_result loop, offline)
-#   9. http smoke   — smoke-test.sh (admin API + CORS preflight), if curl + openssl
-#  10. web dash     — Plan C dashboard: npm unit tests + production build, if npm
+#   9. obsidian e2e — build obsidian, run obsidiancheck (Plan G module contract +
+#                     the full watch/write loop against a real folder, offline)
+#  10. http smoke   — smoke-test.sh (admin API + CORS preflight), if curl + openssl
+#  11. web dash     — Plan C dashboard: npm unit tests + production build, if npm
 #
 # Optional: set NEXUSCORE_DATABASE_URL (with 0001_init.sql and
 # 0002_module_records.sql applied) to also run the pgstore integration test in
@@ -30,14 +32,18 @@
 # NEXUSCORE_AI_TEST_BASE_URL + NEXUSCORE_AI_TEST_MODEL +
 # NEXUSCORE_AI_TEST_API_KEY for step 8's live provider check.
 #
-# Needs: go 1.22+. curl + openssl are only needed for step 9.
+# Step 9 has no live half to opt into and never skips: the Obsidian module's
+# outside dependency is the filesystem, so the harness creates a real vault
+# folder and the whole loop runs offline by construction.
+#
+# Needs: go 1.22+. curl + openssl are only needed for step 10.
 # Exit code is 0 only if every check passed.
 set -u
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 
-PKGS="nexuscore/core/... nexuscore/proto/... nexuscore/modules/ping/... nexuscore/modules/discord/... nexuscore/modules/telegram/... nexuscore/modules/ai/..."
+PKGS="nexuscore/core/... nexuscore/proto/... nexuscore/modules/ping/... nexuscore/modules/discord/... nexuscore/modules/telegram/... nexuscore/modules/ai/... nexuscore/modules/obsidian/..."
 FMT_DIRS="core proto modules"
 
 pass=0; fail=0
@@ -59,8 +65,8 @@ run "go vet $PKGS" go vet $PKGS
 
 step "3. go build (host + cross-compile)"
 run "build host"             go build $PKGS
-run "cross-compile linux"    env GOOS=linux   go build nexuscore/core/... nexuscore/modules/ping/... nexuscore/modules/discord/... nexuscore/modules/telegram/... nexuscore/modules/ai/...
-run "cross-compile windows"  env GOOS=windows go build nexuscore/core/... nexuscore/modules/ping/... nexuscore/modules/discord/... nexuscore/modules/telegram/... nexuscore/modules/ai/...
+run "cross-compile linux"    env GOOS=linux   go build nexuscore/core/... nexuscore/modules/ping/... nexuscore/modules/discord/... nexuscore/modules/telegram/... nexuscore/modules/ai/... nexuscore/modules/obsidian/...
+run "cross-compile windows"  env GOOS=windows go build nexuscore/core/... nexuscore/modules/ping/... nexuscore/modules/discord/... nexuscore/modules/telegram/... nexuscore/modules/ai/... nexuscore/modules/obsidian/...
 
 step "4. go test"
 run "go test $PKGS" go test $PKGS
@@ -154,7 +160,36 @@ else
 fi
 rm -rf "$BINDIR"
 
-step "9. http smoke test"
+step "9. obsidian module end-to-end (obsidiancheck)"
+# Plan G's module, driven through grpcmodule and a real module.Manager. Unlike
+# steps 6-8 there is nothing to opt into: this module's outside dependency is
+# the filesystem, so obsidiancheck creates a real vault folder in the OS temp
+# directory and drives the whole loop against it. It asserts HealthCheck is
+# unhealthy before Start; that a missing and an unusable
+# NEXUSCORE_OBSIDIAN_VAULT_PATH are each clean Start failures Core survives;
+# that a change made in the vault by anything else becomes a
+# module.obsidian.note_changed event on Core's real bus and in the store,
+# including in a folder created after Start; that a module.obsidian.write_request
+# writes the note atomically and publishes nothing back (the self-write guard,
+# without which any note-driven rule loops forever) while a later external edit
+# of that same note is published; that a request naming a path outside the vault
+# writes nothing; that HealthCheck goes unhealthy when the vault disappears; and
+# that Stop leaves no module process behind.
+BINDIR="$(mktemp -d)"
+EXE="$(go env GOEXE)"
+if go build -o "$BINDIR/obsidian$EXE" nexuscore/modules/obsidian >/tmp/autotest.out 2>&1 \
+   && go build -o "$BINDIR/obsidiancheck$EXE" nexuscore/core/cmd/obsidiancheck >>/tmp/autotest.out 2>&1; then
+  if "$BINDIR/obsidiancheck$EXE" -obsidian "$BINDIR/obsidian$EXE" >/tmp/autotest.out 2>&1; then
+    ok "obsidiancheck end-to-end"; grep -E '^(no-start|no-config|watch|subfolder|write|no-echo|containment|vault-gone|clean-stop|PASS)' /tmp/autotest.out | sed 's/^/      /'
+  else
+    bad "obsidiancheck end-to-end"; sed 's/^/      /' /tmp/autotest.out
+  fi
+else
+  bad "obsidiancheck build"; sed 's/^/      /' /tmp/autotest.out
+fi
+rm -rf "$BINDIR"
+
+step "10. http smoke test"
 if command -v curl >/dev/null && command -v openssl >/dev/null; then
   if ./smoke-test.sh >/tmp/autotest.out 2>&1; then
     ok "smoke-test.sh"; grep -E '^(PASS|FAIL|== )' /tmp/autotest.out | sed 's/^/      /'
@@ -165,11 +200,11 @@ else
   echo "SKIP  smoke-test.sh (needs curl + openssl)"
 fi
 
-step "10. web dashboard (Plan C)"
+step "11. web dashboard (Plan C)"
 # The web/ dashboard is a standalone Vite + React app that talks to the Core
 # only over HTTP/SSE. Verify its own unit tests (SSE frame parser + payload
 # formatting) and that it builds to a static bundle. Self-skips without npm or
-# without web/, exactly like step 9 self-skips without curl/openssl.
+# without web/, exactly like step 10 self-skips without curl/openssl.
 if ! command -v npm >/dev/null 2>&1; then
   echo "SKIP  web dashboard (needs npm)"
 elif [ ! -d web ]; then

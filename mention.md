@@ -7,14 +7,15 @@ advice. The other documents, so you land in the right one:
 | Document | Holds |
 | --- | --- |
 | `mention.md` (this file) | what each merged plan added, and how to build/run/test it |
-| `PLAN_BDEF_MERGE.md` | what the *next* plan should act on in the module/gRPC lineage (Plans B + D + E + F) |
+| `RUNBOOK.md` | how the running system behaves, breaks, and is fixed or replaced |
+| `PLAN_BDEFG_MERGE.md` | what the *next* plan should act on in the module/gRPC lineage (Plans B + D + E + F + G) |
 | `PLAN_C_MERGE.md` | the same, for the web dashboard (Plan C) |
 | `AUDIT.md` | known defects, duplication and design findings, with reproductions |
 | `TESTING.md` | how to test everything — the automated suite and the manual guide |
 
 Merged so far: Plan A (core admin essentials), Plan B (gRPC module contract +
 proxy), Plan C (web admin dashboard), Plan D (Discord module), Plan E (Telegram
-module), Plan F (AI module).
+module), Plan F (AI module), Plan G (Obsidian module).
 
 ---
 
@@ -442,8 +443,8 @@ and pulls in no new transitive packages anywhere else in the workspace.
 - `PLAN_BD_MERGE.md` → `PLAN_BDE_MERGE.md` — the module lineage's
   forward-looking notes now cover B + D + E in one file, for the same reason B
   and D were merged. `PLAN_C_MERGE.md` and this file's index were repointed.
-  (Plan F folded itself in again the same way: the file is now
-  `PLAN_BDEF_MERGE.md`.)
+  (Plans F and G folded themselves in again the same way: the file is now
+  `PLAN_BDEFG_MERGE.md`.)
 
 **Deliberately untouched:** `proto/*` (the contract needed no change — Plan E is
 its *second* real consumer, unchanged again), `core/` apart from the new check
@@ -692,7 +693,7 @@ module's context — which ends the subscription and aborts every in-flight
 provider call — waits for in-flight results to be published, and only then
 closes the connection back to Core, in that order because a completion still
 publishing needs Core reachable to finish. `runState` and `scrub` are the same
-code the Discord and Telegram modules carry; see `PLAN_BDEF_MERGE.md` on the
+code the Discord and Telegram modules carry; see `PLAN_BDEFG_MERGE.md` on the
 shared package that should absorb them.
 
 **Health.** `HealthCheck` reports `subscribed && reachable`: the subscription
@@ -709,7 +710,7 @@ noticed, because nothing publishes to them the instant they start; `aicheck`
 publishes a completion request immediately after `StartAll` and hit it
 intermittently. The harness republishes to work around it (matching results on
 `event_id`, so a duplicate is skipped rather than mistaken for the next phase's
-answer). `PLAN_BDEF_MERGE.md` records the two additive Core-side fixes.
+answer). `PLAN_BDEFG_MERGE.md` records the two additive Core-side fixes.
 
 **Build / run / test.**
 
@@ -771,5 +772,243 @@ for the pre-existing reason recorded under Plans D and E: `web/node_modules` was
 installed on Windows, so Vite cannot find `@rollup/rollup-linux-x64-gnu`.
 Unrelated to Plan F; `rm -rf web/node_modules && npm install` fixes it on any
 host.
+
+Reproduce everything with `./autotest.sh`.
+
+---
+
+## Plan G — Obsidian module
+
+**What it adds.** `modules/obsidian/` — the fourth real module, and the first
+whose outside dependency is not a network service: an out-of-process Go module
+that watches an Obsidian vault folder and publishes every change inside it onto
+Core's event bus, and writes notes into that vault in response to requests
+published on the same bus. It talks to Core only through the Part B gRPC
+contract, imports `nexuscore/proto`, gRPC and `fsnotify`, and never
+`core/internal/*`. Core needed no change to host it — the Plan D registration
+seam working as designed for the third time running.
+
+**It knows nothing about Obsidian.** A vault *is* a folder of Markdown files, so
+this module is a folder watcher: no API, no plugin, no file format. That is also
+what makes it **cross-platform by construction** — the same code runs under
+Windows Core and Linux Core.
+
+**It reads no secret.** A vault path is configuration, not a credential, so this
+is the first NexusCore module that never calls `CoreService.GetSecret`.
+`obsidiancheck` wraps Core's secrets store in a read counter and requires zero
+reads, so it stays that way.
+
+**Dependencies.** One: `github.com/fsnotify/fsnotify v1.9.0`, plus the
+`golang.org/x/sys` the workspace already carries. It is unavoidable — filesystem
+change notification is an OS API (inotify on Linux, ReadDirectoryChangesW on
+Windows) with no standard-library equivalent. **v1.9.0 rather than the newest**:
+v1.10 declares `go 1.23` and this workspace is Go 1.22, so taking it would have
+raised the floor for six modules to get a release this one does not need.
+
+**Files — new (additive):**
+
+- `modules/obsidian/` — `go.mod` + `go.sum` (own module, `replace
+  nexuscore/proto => ../../proto`), `main.go` (process wiring: env → listen →
+  serve `ModuleService`), `module.go` (Start/Stop/HealthCheck, the watch loop
+  and the write-request loop), `vault.go` (the vault type: configuration,
+  accessibility, path validation and containment, the atomic write, hashing),
+  `watch.go` (the fsnotify wrapper: recursive watching and burst coalescing),
+  `guard.go` (the self-write guard), `payload.go` (the two event payload shapes
+  and the op-merge rule), `README.md`, and unit tests for every non-`main` file
+  (`module_test.go`, `vault_test.go`, `watch_test.go`, `guard_test.go`,
+  `payload_test.go`).
+- `core/cmd/obsidiancheck/main.go` — the end-to-end verification harness. Fully
+  offline, with **no live half to opt into** — the outside service is the
+  filesystem, so a temp folder is the real thing rather than a stand-in.
+
+**Files — changed:**
+
+- `go.work` — adds `./modules/obsidian`; `go.work.sum` updated by `go work sync`.
+- `autotest.sh` — obsidian added to `PKGS` and to both cross-compiles; new step 9
+  (`obsidiancheck`); old steps 9 and 10 renumbered to 10 and 11.
+- `TESTING.md` — documents step 9 and what it proves, adds the module's unit-test
+  coverage to §0, and repoints the dashboard step number.
+- `PLAN_BDEF_MERGE.md` → `PLAN_BDEFG_MERGE.md` — the module lineage's
+  forward-looking notes now cover B + D + E + F + G in one file, the same way
+  Plan F folded itself in. `PLAN_C_MERGE.md`, `modules/ai/README.md` and this
+  file's index were repointed.
+
+**Deliberately untouched:** `proto/*` (the contract needed no change — Plan G is
+its *fourth* real consumer and its first non-network one), `core/` apart from the
+new check harness, every other module, every store, and `web/`.
+
+**Wiring.** The Plan D seam, plus this module's one setting:
+
+```bash
+NEXUSCORE_MODULES=echo,obsidian
+NEXUSCORE_MODULE_OBSIDIAN_COMMAND=./bin/obsidian   # Core spawns it
+NEXUSCORE_MODULE_OBSIDIAN_ADDR=127.0.0.1:9103      # …or dials one already running
+
+NEXUSCORE_OBSIDIAN_VAULT_PATH=/home/you/Obsidian/MyVault   # required, no default
+```
+
+`NEXUSCORE_OBSIDIAN_VAULT_PATH` is the second use of the contract's "non-secret
+configuration goes over the environment at spawn time, not over gRPC" rule, and
+it follows the `NEXUSCORE_<MODULE_ID>_<SETTING>` shape the AI module chose. No
+plumbing was needed: `grpcmodule` spawns with `os.Environ()`. There is no default
+on purpose — guessing at a vault folder and watching the wrong one is worse than
+refusing to start. A missing path, a path that does not exist, and a path that is
+not a directory are each a `Start` failure before anything else happens.
+
+**Event payload shapes** (also in `modules/obsidian/README.md`, which is the
+authority):
+
+- `module.obsidian.note_changed`, published by this module —
+  `{path, op, size?, hash?}`. `op` is `created`, `modified`, `deleted` or
+  `renamed`. `size` and `hash` (SHA-256, hex) are omitted for a deletion, for a
+  file that could not be read when the event was published, and above
+  `maxHashBytes` (8 MiB). A rename is reported against the path the file *left*;
+  its arrival elsewhere is a separate `created`, because that is all the OS says.
+- `module.obsidian.write_request`, consumed by this module — `{path, content}`.
+  Both required; `content` may be the empty string, because creating an empty
+  note is a legitimate request. It is a **whole-file write**, not an append or a
+  patch. There is no result topic and no `note_changed` for it, so a write is not
+  acknowledged — see `PLAN_BDEFG_MERGE.md`.
+
+**Paths on the bus are vault-relative and always forward-slash**, whatever the
+host OS, so a Windows Core and a Linux Core watching the same vault publish the
+same string and a `path` from a `note_changed` can be fed straight back into a
+`write_request`.
+
+**What a write request is refused for**, before anything touches the disk: an
+absolute path, a Windows drive letter (`C:/…`) or a UNC share (`//host/…`); any
+`..` component at any depth; a backslash (a separator on Windows, a legal
+filename character on Linux — accepting it would make one payload mean two
+different files); a NUL byte; and any hidden component. Hidden entries
+(`.obsidian`, `.trash`, `.git`, anything dot-prefixed) are excluded in **both**
+directions — not watched, not writable — because `.obsidian` is machine state
+Obsidian rewrites constantly, and one rule in both directions beats two half
+rules.
+
+**Writing is temp-file-plus-rename, never in place.** Content goes to
+`.nexuscore-obsidian-*.tmp` in the *same folder* (a rename is only atomic within
+one filesystem), is flushed to the device, takes the mode the existing note had
+(a temp file is created `0600`, and silently locking other users out of a shared
+vault would be a surprising thing for a write to do), and is then renamed over
+the target — one atomic operation on Linux and Windows alike. Obsidian very
+likely has the vault, and possibly the file, open: a direct write truncates
+first, so a reader in that instant sees a half-written note and a crash in that
+instant loses it. The leading dot on the temp name is load-bearing twice: this
+module ignores hidden entries, so the temp file produces no event, and Obsidian
+ignores dot-files, so a crash mid-write leaves nothing the vault shows as a note.
+A missing parent folder is created; nothing is ever deleted. Writes are served
+one at a time, so two requests for one path cannot interleave.
+
+**The self-write guard.** Without it the loop is immediate: a write request
+writes a note, the watcher sees the file change, the module publishes
+`note_changed`, and any rule answering a `note_changed` with a `write_request`
+runs forever. The module uses **both** available defences, because each covers
+the other's gap — a short window (`selfWriteTTL`, 5s, three orders of magnitude
+more than the gap between the rename and the event it causes) *and* a content
+fingerprint (a change whose SHA-256 is not what we wrote is somebody else's,
+however soon it arrives, and the entry is dropped so everything after it is
+published too). The entry is recorded *before* the rename, so it cannot lose the
+race against the event it exists to suppress. Consequence worth knowing: an
+external write of byte-identical content within those 5 seconds is also
+suppressed — a change that changed nothing.
+
+**Watching.** `fsnotify` watches one directory at a time on both target
+platforms, so the tree is walked once at `Start` and folders are added as they
+appear. Changes to a path are coalesced until it has been quiet for
+`debounceInterval` (300ms), and no longer than `maxDebounce` (2s) in total:
+saving a note is not one filesystem event — an editor truncates, writes in
+chunks and may create-and-rename, and Obsidian saves while you type — and Core's
+bus buffers only 64 events per subscriber. A `chmod` is not a change. A
+directory's own creation or removal is never published as a note.
+
+**Health.** `HealthCheck` reports `watching && vault.accessible()`: the watch
+loop is running *and* the vault folder is still there. The second half is checked
+**live**, with one `stat`, rather than remembered — a vault on a removable drive
+or a network share can go away underneath a running module, and that is exactly
+what a health probe is for. (Discord, Telegram and AI cache the equivalent
+because for them it is a network round trip.) Nothing in Core consumes it yet.
+
+**Shutdown.** `Stop` sets `runState.stopping` (refusing new work), cancels the
+module's context, closes the watcher, waits for a change already being published,
+and only then closes the connection back to Core — in that order because a
+publish in flight needs Core reachable to finish. `runState` and the teardown
+ordering are the same code the Discord, Telegram and AI modules carry; see
+`PLAN_BDEFG_MERGE.md` on the shared package that should absorb them, which now
+costs five copies.
+
+**Build / run / test.**
+
+```bash
+go build -o bin/obsidian ./modules/obsidian
+
+NEXUSCORE_MODULES=echo,obsidian \
+NEXUSCORE_MODULE_OBSIDIAN_COMMAND=./bin/obsidian \
+NEXUSCORE_OBSIDIAN_VAULT_PATH="$HOME/Obsidian/MyVault" \
+go run ./core/cmd/nexuscore
+
+go test ./modules/obsidian/...
+go run ./core/cmd/obsidiancheck -obsidian bin/obsidian   # offline, whole loop
+```
+
+`obsidiancheck` stands up real Core infrastructure (event bus, memstore, and a
+real file-backed `secrets.Store` in a temp dir, wrapped in a read counter),
+registers the module through `grpcmodule.New` via `Manager`, and drives both
+directions against a **real vault folder it creates in the OS temp directory**.
+It asserts: `HealthCheck` is unhealthy before `Start`; a missing and an unusable
+`NEXUSCORE_OBSIDIAN_VAULT_PATH` are each clean `Start` failures naming what is
+wrong, with the module marked `failed` and the bus and store still working; an
+external edit becomes a `note_changed` on Core's real bus **and** in the store,
+with the right path, size and hash and `source` assigned by Core; so does a note
+in a folder created *after* `Start`; a `write_request` writes the note atomically
+with no temp file left behind and publishes **nothing** back, while a later
+external edit of that same note *is* published; a request naming `../escape.md`
+writes nothing anywhere and the module keeps serving what follows it;
+`HealthCheck` goes unhealthy when the vault folder is removed underneath the
+running module; and `Stop` is clean with no secret ever read. Nothing in it
+self-skips.
+
+**Verification performed** (offline, Go 1.22.12, whole workspace): `gofmt -l`
+clean; `go vet` clean; `go build` for core, proto, ping, discord, telegram, ai
+and obsidian, plus `GOOS=linux` **and** `GOOS=windows` cross-compiles; `go test`
+across the workspace, and `go test -race -count=2` on `modules/obsidian`;
+`obsidiancheck` end to end, run repeatedly, all passing:
+
+```
+no-start:    HealthCheck unhealthy before Start, Stop is a clean no-op
+no-config:   Start failed cleanly for a missing and an unusable NEXUSCORE_OBSIDIAN_VAULT_PATH, module status=failed
+watch:       an external edit became module.obsidian.note_changed on the bus and in the store (op=modified)
+subfolder:   a folder created after Start is watched too
+write:       a write_request wrote the note atomically and published nothing back
+no-echo:     the guard suppressed our own write, not the note
+containment: a request naming a path outside the vault wrote nothing, module still serving
+vault-gone:  HealthCheck went unhealthy when the vault disappeared
+clean-stop:  Stop left no module process behind, and no secret was ever read
+PASS: obsidian module honours the contract (health before start, watch loop, atomic writes, no self-echo, clean stop)
+```
+
+`./autotest.sh`: steps 1–7 and 9 passed in one scripted pass (`gofmt`, `vet`,
+build + both cross-compiles, `go test`, `pingcheck`, `discordcheck`,
+`telegramcheck`, `obsidiancheck`); steps 8 and 10 (`aicheck`, 17/17 on
+`smoke-test.sh`) passed run directly in the same session. They were split
+because **this Linux sandbox intermittently stalls a gRPC dial to a loopback
+address when several harnesses are competing for its two cores** — `aicheck`
+hung before printing its first line in one scripted pass and passed on its own
+minutes later, unchanged. Nothing about it is Plan G's; on an ordinary machine
+run `./autotest.sh` once and expect steps 1–10 to pass together.
+
+One harness assertion was written and then removed on purpose: dialling the
+module's own address after `StopAll` to show nothing answers there any more. It
+stalls in a sandboxed network stack, where a connect to a closed loopback port
+neither completes nor refuses. `StopAll` already carries that claim — it calls
+the module's `Stop` over the wire and then `Proxy.teardown`, which waits for the
+process and kills it after 3s — and that is how `discordcheck`, `telegramcheck`
+and `aicheck` assert it too.
+
+Not run here: anything manual against real Obsidian (see `PLAN_BDEFG_MERGE.md`;
+it is worth ten minutes with a real vault). Step 11's `npm run build` fails **in
+this Linux sandbox only**, for the pre-existing reason recorded under Plans D, E
+and F: `web/node_modules` was installed on Windows, so Vite cannot find
+`@rollup/rollup-linux-x64-gnu`. Unrelated to Plan G; `rm -rf web/node_modules &&
+npm install` fixes it on any host.
 
 Reproduce everything with `./autotest.sh`.

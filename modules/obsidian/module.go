@@ -1,0 +1,383 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+
+	modulev1 "nexuscore/proto/gen/go/modulev1"
+)
+
+// moduleID must match the Name the Core-side Proxy was configured with: Core
+// scopes this module's events and records to it, and derives the Source of
+// everything published from it rather than from anything sent over the wire.
+const moduleID = "obsidian"
+
+// publishTimeout bounds publishing one change back to Core. Stop waits for the
+// watch loop, so this is also the longest a single stuck publish can hold
+// shutdown up.
+const publishTimeout = 10 * time.Second
+
+// server implements modulev1.ModuleServiceServer for the Obsidian module.
+//
+// Everything Start acquires is held here and released by Stop: the connection
+// back to Core, the filesystem watcher, the subscription, and the two
+// goroutines they feed. Nothing here panics — a Start failure is returned as an
+// error, which Manager isolates from the rest of Core (see core module.go
+// StartAll), and a failure while running is logged and skipped rather than
+// taken out on the vault.
+type server struct {
+	modulev1.UnimplementedModuleServiceServer
+
+	coreAddr string
+
+	// getenv reads the non-secret configuration. A field so tests can set it
+	// without mutating the process environment.
+	getenv func(string) string
+
+	// guard is what keeps this module from announcing its own writes. It
+	// belongs to the process rather than to one Start, so it is created with
+	// the server and is never nil.
+	guard *writeGuard
+
+	// mu guards the lifecycle fields below; only Start and Stop take it. The
+	// goroutines Start launches deliberately capture what they need as locals,
+	// so they never contend with Stop and cannot deadlock it.
+	mu      sync.Mutex
+	conn    *grpc.ClientConn
+	watcher *vaultWatcher
+	cancel  context.CancelFunc
+	run     runState
+
+	// watching and vault are the two halves of "can this module still do its
+	// job", which is what HealthCheck reports: the watch loop is running, and
+	// the vault folder is still there. Neither alone is the truth — a loop
+	// watching a folder that has been unmounted is running and will never see
+	// anything again.
+	//
+	// vault is a pointer rather than a flag because accessibility is checked
+	// live, at the moment HealthCheck is asked. It is one stat: unlike the
+	// modules whose outside dependency is a network service, this one can
+	// afford to look rather than remember.
+	watching atomic.Bool
+	vault    atomic.Pointer[vault]
+}
+
+func newServer(coreAddr string) *server {
+	return &server{
+		coreAddr: coreAddr,
+		getenv:   os.Getenv,
+		guard:    newWriteGuard(selfWriteTTL),
+	}
+}
+
+// runState tracks the in-flight work Stop has to wait for. The loops below run
+// on their own goroutines, so a plain WaitGroup would race with Stop's Wait;
+// enter reports false once stopping has begun, which both prevents the
+// Add-after-Wait race and stops new work from starting during shutdown.
+type runState struct {
+	mu       sync.Mutex
+	stopping bool
+	wg       sync.WaitGroup
+}
+
+func (r *runState) enter() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopping {
+		return false
+	}
+	r.wg.Add(1)
+	return true
+}
+
+func (r *runState) leave() { r.wg.Done() }
+
+func (r *runState) beginStop() {
+	r.mu.Lock()
+	r.stopping = true
+	r.mu.Unlock()
+}
+
+// reset re-arms the state for another Start after a Stop.
+func (r *runState) reset() {
+	r.mu.Lock()
+	r.stopping = false
+	r.mu.Unlock()
+}
+
+// Start brings the module up: find the vault, begin watching it, and begin
+// serving write requests. It returns once all of that is in place — the
+// long-running work is on this module's own goroutines, per the contract.
+//
+// A missing or unusable vault path is an ordinary failure, not an exceptional
+// one: Start returns a clear error and does not retry. Whatever it had already
+// brought up is torn down first, so a failed Start leaves nothing running.
+func (s *server) Start(_ context.Context, _ *modulev1.StartRequest) (_ *modulev1.StartResponse, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.conn != nil {
+		return nil, errors.New("obsidian: already started")
+	}
+	s.run.reset()
+
+	defer func() {
+		if err != nil {
+			s.teardownLocked(context.Background())
+		}
+	}()
+
+	// 1. The vault, first: it needs no network, so a misconfigured module fails
+	//    before it costs anyone a round trip.
+	v, err := openVault(s.getenv)
+	if err != nil {
+		return nil, err
+	}
+
+	// 2. Core: nowhere to publish without it, and no write requests to serve.
+	conn, err := grpc.NewClient(s.coreAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return nil, fmt.Errorf("obsidian: dial core: %w", err)
+	}
+	s.conn = conn
+	core := modulev1.NewCoreServiceClient(conn)
+
+	// This module reads no secret. A vault path is configuration, not a
+	// credential, so there is deliberately no GetSecret call here.
+
+	// 3. The watch itself, opened here rather than on the goroutine below, so
+	//    that failing to watch is a Start error rather than a module that comes
+	//    up and quietly reports nothing.
+	watcher, err := newVaultWatcher(v)
+	if err != nil {
+		return nil, fmt.Errorf("obsidian: watch %q: %w", v.root, err)
+	}
+	s.watcher = watcher
+
+	// The context this module's long-running work derives from is the module's
+	// lifetime, not this RPC's — the RPC's is done as soon as Start returns.
+	runCtx, cancel := context.WithCancel(context.Background())
+	s.cancel = cancel
+
+	// 4. The inbound half. Opened synchronously for the same reason as the
+	//    watch.
+	//
+	//    What this does *not* buy: SubscribeEvents returns a stream as soon as
+	//    the RPC is sent, so Core's handler may not have taken out the bus
+	//    subscription yet when Start returns, and a write request published in
+	//    that window reaches nobody. There is no readiness signal in the
+	//    contract to wait for. It is microseconds in practice, and a publisher
+	//    that cares can republish (obsidiancheck does).
+	stream, err := core.SubscribeEvents(runCtx, &modulev1.SubscribeEventsRequest{Pattern: topicWriteRequest})
+	if err != nil {
+		return nil, fmt.Errorf("obsidian: subscribe %s: %w", topicWriteRequest, err)
+	}
+	if !s.run.enter() {
+		return nil, errors.New("obsidian: stopping")
+	}
+	go func() {
+		defer s.run.leave()
+		s.watchWriteRequests(runCtx, stream, v)
+	}()
+
+	// 5. The outbound half: the watch loop.
+	if !s.run.enter() {
+		return nil, errors.New("obsidian: stopping")
+	}
+	s.vault.Store(v)
+	s.watching.Store(true)
+	go func() {
+		defer s.run.leave()
+		defer s.watching.Store(false)
+		s.watchVault(runCtx, watcher, core, v)
+	}()
+
+	log.Printf("obsidian: started; watching %s (%d folders), publishing %s, serving %s",
+		v.root, len(watcher.dirs), topicNoteChanged, topicWriteRequest)
+	return &modulev1.StartResponse{}, nil
+}
+
+// watchVault is the outbound half: raw filesystem events in, one coalesced
+// note_changed event per changed path out.
+//
+// Nothing in here is fatal. A watcher error, an unreadable file and a failed
+// publish are all logged and stepped over, because the alternative — stopping —
+// would leave a running module that reports nothing.
+func (s *server) watchVault(ctx context.Context, vw *vaultWatcher, core modulev1.CoreServiceClient, v *vault) {
+	ticker := time.NewTicker(flushInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case evt, ok := <-vw.w.Events:
+			if !ok {
+				return // the watcher was closed: Stop is running.
+			}
+			vw.handle(evt, time.Now())
+		case err, ok := <-vw.w.Errors:
+			if !ok {
+				return
+			}
+			// An overflow is the one worth naming: it means changes happened
+			// that we will never hear about, so a consumer's view of the vault
+			// is incomplete until the next change to the same file.
+			log.Printf("obsidian: watcher: %v", err)
+		case now := <-ticker.C:
+			s.publishChanges(ctx, core, v, vw.due(now))
+			s.guard.sweep()
+		}
+	}
+}
+
+// publishChanges turns coalesced changes into events on Core's bus, skipping
+// the ones this module caused itself.
+func (s *server) publishChanges(ctx context.Context, core modulev1.CoreServiceClient, v *vault, changes []noteChange) {
+	for _, c := range changes {
+		if ctx.Err() != nil {
+			return // Stop is running.
+		}
+		payload := noteChanged{Path: c.Path, Op: c.Op}
+		if c.Op != opDeleted && c.Op != opRenamed {
+			// The fingerprint is both a fact worth publishing and the thing the
+			// guard compares against, so it is read once and used twice.
+			if hash, size, ok := v.hashFile(c.Path); ok {
+				payload.Hash, payload.Size = hash, size
+			}
+			if s.guard.isOwnWrite(c.Path, payload.Hash) {
+				// We wrote this. Publishing it would announce our own write,
+				// and any rule that answers note_changed with a write_request
+				// would then run forever.
+				continue
+			}
+		}
+		s.publishChange(core, payload)
+	}
+}
+
+// publishChange puts one change on Core's bus. The publish deliberately does
+// not use the module's run context: a change observed just before Stop is still
+// worth reporting, and Stop waits for it (the connection back to Core is closed
+// last, after the drain, for exactly this reason).
+func (s *server) publishChange(core modulev1.CoreServiceClient, change noteChanged) {
+	payload, err := json.Marshal(change)
+	if err != nil {
+		log.Printf("obsidian: encode change for %q: %v", change.Path, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), publishTimeout)
+	defer cancel()
+	if _, err := core.PublishEvent(ctx, &modulev1.PublishEventRequest{
+		Event: &modulev1.Event{Topic: topicNoteChanged, Payload: payload},
+	}); err != nil {
+		log.Printf("obsidian: publish %s for %q: %v", topicNoteChanged, change.Path, err)
+	}
+}
+
+// watchWriteRequests is the inbound half: it consumes the subscription until
+// the module stops or Core closes the stream.
+//
+// One malformed or failed request is logged and dropped, and the loop goes on:
+// a bad publisher must not take the vault watch down with it. Writes are
+// serial, so two requests for the same path cannot interleave and produce a
+// half-and-half note.
+func (s *server) watchWriteRequests(ctx context.Context, stream modulev1.CoreService_SubscribeEventsClient, v *vault) {
+	for {
+		evt, err := stream.Recv()
+		if err != nil {
+			// A cancelled context is this module stopping, not a fault.
+			if ctx.Err() == nil {
+				log.Printf("obsidian: %s subscription ended: %v", topicWriteRequest, err)
+			}
+			return
+		}
+		req, err := parseWriteRequest(evt.GetPayload())
+		if err != nil {
+			log.Printf("obsidian: dropping event %s: %v", evt.GetId(), err)
+			continue
+		}
+		if err := s.writeNote(v, req); err != nil {
+			log.Printf("obsidian: %v", err)
+		}
+		if ctx.Err() != nil {
+			return // Stop is running; the write above was allowed to finish.
+		}
+	}
+}
+
+// writeNote serves one write request: the note goes in, and the change it
+// causes does not come back out as an event.
+//
+// The guard entry is recorded before the write, not after, so it cannot lose
+// the race against the change event the write is about to produce. A write that
+// then fails leaves a harmless entry behind, which expires on its own.
+func (s *server) writeNote(v *vault, req writeRequest) error {
+	s.guard.record(req.Path, hashBytes([]byte(req.Content)))
+	if _, err := v.writeNote(req.Path, req.Content); err != nil {
+		return fmt.Errorf("write request for %q: %w", req.Path, err)
+	}
+	log.Printf("obsidian: wrote %q (%d bytes)", req.Path, len(req.Content))
+	return nil
+}
+
+// Stop releases everything Start acquired and returns only once the module is
+// fully stopped: no watch, no subscription, and no goroutine of this module's
+// still running.
+func (s *server) Stop(ctx context.Context, _ *modulev1.StopRequest) (*modulev1.StopResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.teardownLocked(ctx)
+	return &modulev1.StopResponse{}, nil
+}
+
+// teardownLocked is the single unwind path, shared by Stop and by Start's
+// failure cleanup. It is safe with only some fields set, and safe to call
+// twice. Caller holds s.mu.
+func (s *server) teardownLocked(context.Context) {
+	// Refuse new work first, so nothing can be added while we drain.
+	s.run.beginStop()
+
+	// Cancelling the run context ends both loops; closing the watcher releases
+	// the OS handles they were reading from.
+	if s.cancel != nil {
+		s.cancel()
+		s.cancel = nil
+	}
+	if s.watcher != nil {
+		if err := s.watcher.close(); err != nil {
+			log.Printf("obsidian: close watcher: %v", err)
+		}
+		s.watcher = nil
+	}
+	s.watching.Store(false)
+	s.vault.Store(nil)
+
+	// Only now wait: a change observed just before the cancel is still
+	// publishing, and it needs the Core connection to still be open to finish.
+	s.run.wg.Wait()
+
+	if s.conn != nil {
+		_ = s.conn.Close()
+		s.conn = nil
+	}
+}
+
+// HealthCheck reports whether this module can currently do its job — the watch
+// loop is running *and* the vault folder is still reachable — which is its
+// actual ability to notice a note changing, not merely whether the process is
+// alive.
+func (s *server) HealthCheck(context.Context, *modulev1.HealthCheckRequest) (*modulev1.HealthCheckResponse, error) {
+	v := s.vault.Load()
+	return &modulev1.HealthCheckResponse{Healthy: s.watching.Load() && v != nil && v.accessible()}, nil
+}

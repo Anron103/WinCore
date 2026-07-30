@@ -5,6 +5,7 @@ use (
 	./core/internal/store/pgstore
 	./modules/ai
 	./modules/discord
+	./modules/obsidian
 	./modules/ping
 	./modules/telegram
 	./proto
