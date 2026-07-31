@@ -24,15 +24,18 @@
 #  12. scheduler e2e— run schedulercheck (Plan J scheduler: firing on a cron
 #                     entry, the topic convention, targeted reload, a firing
 #                     that fails without stopping the rest, and clean Stop)
-#  13. defects     — run defectcheck (docs/KNOWN_BUGS.md, executed: every fixed
+#  13. tasks e2e   — run taskcheck (Plan K task manager: a module opening and
+#                     advancing a task over the real gRPC contract, task
+#                     scoping, and a silent module being unaffected)
+#  14. defects     — run defectcheck (docs/KNOWN_BUGS.md, executed: every fixed
 #                     defect stays fixed, every open one is still real)
-#  14. http smoke   — smoke-test.sh (admin API + CORS preflight), if curl + openssl
-#  15. web dash     — Plan C dashboard: npm unit tests + production build, if npm
+#  15. http smoke   — smoke-test.sh (admin API + CORS preflight), if curl + openssl
+#  16. web dash     — Plan C dashboard: npm unit tests + production build, if npm
 #
 # Optional: set NEXUSCORE_DATABASE_URL (with 0001_init.sql,
-# 0002_module_records.sql, 0003_rules.sql and 0004_schedules.sql applied) to
-# also run the pgstore integration tests in step 4 — events, module records,
-# rules and schedules — otherwise they self-skip.
+# 0002_module_records.sql, 0003_rules.sql, 0004_schedules.sql and 0005_tasks.sql
+# applied) to also run the pgstore integration tests in step 4 — events, module
+# records, rules, schedules and tasks — otherwise they self-skip.
 #
 # Optional: set NEXUSCORE_DISCORD_BOT_TOKEN (and optionally
 # NEXUSCORE_DISCORD_TEST_CHANNEL_ID) to also run step 6's live Discord checks
@@ -42,13 +45,13 @@
 # NEXUSCORE_AI_TEST_BASE_URL + NEXUSCORE_AI_TEST_MODEL +
 # NEXUSCORE_AI_TEST_API_KEY for step 8's live provider check.
 #
-# Steps 9-13 have no live half to opt into and never skip: the two
+# Steps 9-14 have no live half to opt into and never skip: the two
 # folder modules' outside dependency is the filesystem, so each harness creates
-# a real folder, and the rule engine and the scheduler have no outside
-# dependency at all — the scheduler's only one is the clock. All of them run
-# offline by construction.
+# a real folder, and the rule engine, the scheduler and the task manager have no
+# outside dependency at all — the scheduler's only one is the clock, and
+# taskcheck's is a loopback port. All of them run offline by construction.
 #
-# Needs: go 1.22+. curl + openssl are only needed for step 14.
+# Needs: go 1.22+. curl + openssl are only needed for step 15.
 # Exit code is 0 only if every check passed.
 set -u
 
@@ -309,7 +312,46 @@ else
 fi
 rm -rf "$BINDIR"
 
-step "13. known defects (defectcheck)"
+step "13. task manager end-to-end (taskcheck)"
+# Plan K's task manager. It sits between the two harness shapes above: the store
+# is Core code like the rule engine's, but the feature only exists because a
+# *module* can reach it, so a check that never crossed the wire would prove the
+# store works and leave the contract untested. taskcheck therefore stands up the
+# real bus, the real memstore and a real module.Manager, registers real
+# grpcmodule.Proxy instances with no spawn command (the supported "the module
+# process is managed out of band" shape), and calls CoreService over a genuine
+# gRPC connection with the generated client stubs. Everything on Core's side is
+# the real thing; only the caller is local, which is the "fake caller" Plan K
+# sanctions building against while no module reports task status yet. Nothing to
+# opt into and nothing to skip — its only outside dependency is a loopback port.
+#
+# It asserts that a module with no task id opens a task and Core assigns the id,
+# the owner and the timestamps; that reporting against that id moves the same
+# task rather than opening a second one, pending -> running -> done, into the
+# store the Core is actually using; that a failed report carries its reason and
+# any later status clears it, so a task can never read "running" while holding
+# the previous attempt's error; that a module cannot move another module's task
+# and is told NotFound rather than PermissionDenied, so nothing leaks about
+# tasks it does not own; that the proto3 zero-value status is refused rather
+# than defaulted to "pending" and writes nothing; that ListTasks narrows by
+# module and by status, newest first; and the plan's one hard constraint — that
+# a module which never reports task status starts, publishes, saves records and
+# runs with no task ever created.
+BINDIR="$(mktemp -d)"
+EXE="$(go env GOEXE)"
+if go build -o "$BINDIR/taskcheck$EXE" nexuscore/core/cmd/taskcheck >/tmp/autotest.out 2>&1; then
+  if "$BINDIR/taskcheck$EXE" >/tmp/autotest.out 2>&1; then
+    ok "taskcheck end-to-end"
+    grep -E '^(opens|advances|failure|scoping|status-req|filters|silent|PASS)' /tmp/autotest.out | sed 's/^/      /'
+  else
+    bad "taskcheck end-to-end"; sed 's/^/      /' /tmp/autotest.out
+  fi
+else
+  bad "taskcheck build"; sed 's/^/      /' /tmp/autotest.out
+fi
+rm -rf "$BINDIR"
+
+step "14. known defects (defectcheck)"
 # docs/KNOWN_BUGS.md, executed. Every entry there makes a factual claim about
 # how this system behaves, and claims rot — some were written against an older
 # Core, some were fixed in passing, some were inherited from a superseded
@@ -336,7 +378,7 @@ else
 fi
 rm -rf "$BINDIR"
 
-step "14. http smoke test"
+step "15. http smoke test"
 if command -v curl >/dev/null && command -v openssl >/dev/null; then
   if ./smoke-test.sh >/tmp/autotest.out 2>&1; then
     ok "smoke-test.sh"; grep -E '^(PASS|FAIL|== )' /tmp/autotest.out | sed 's/^/      /'
@@ -347,11 +389,11 @@ else
   echo "SKIP  smoke-test.sh (needs curl + openssl)"
 fi
 
-step "15. web dashboard (Plan C)"
+step "16. web dashboard (Plan C)"
 # The web/ dashboard is a standalone Vite + React app that talks to the Core
 # only over HTTP/SSE. Verify its own unit tests (SSE frame parser + payload
 # formatting) and that it builds to a static bundle. Self-skips without npm or
-# without web/, exactly like step 14 self-skips without curl/openssl.
+# without web/, exactly like step 15 self-skips without curl/openssl.
 if ! command -v npm >/dev/null 2>&1; then
   echo "SKIP  web dashboard (needs npm)"
 elif [ ! -d web ]; then

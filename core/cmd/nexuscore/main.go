@@ -33,6 +33,7 @@ import (
 	"nexuscore/core/internal/store"
 	"nexuscore/core/internal/store/memstore"
 	"nexuscore/core/internal/store/pgstore"
+	"nexuscore/core/internal/tasks"
 )
 
 func main() {
@@ -174,7 +175,29 @@ func run(logger *slog.Logger) error {
 		defer sched.Stop()
 	}
 
-	modules := module.NewManager(module.Deps{Bus: bus, Store: st, Secrets: secretsStore, Logger: logger})
+	// Task reporting is the one component here with no switch, and that is a
+	// decision rather than an oversight. The rule engine is off because it can
+	// publish anywhere; the scheduler is off because enabling it against a
+	// database missing 0004_schedules.sql fails at boot. Neither argument
+	// applies to tasks: a task record causes nothing to happen, and nothing
+	// loads tasks at startup — a Core pointed at a database without
+	// 0005_tasks.sql boots and serves, and the missing table surfaces on the
+	// first module that reports, to that module only. Opt-in here is the
+	// module's, expressed by calling CoreService.ReportTaskStatus at all.
+	//
+	// A store that does not persist tasks leaves Deps.Tasks nil, which
+	// ReportTaskStatus answers as Unavailable. Both backends satisfy the
+	// interface today, so this is the belt-and-braces check the rules wiring
+	// documents, not a live branch — the difference is that here it degrades
+	// instead of refusing to start, because nothing has been switched on to
+	// disappoint.
+	taskStore, _ := st.(tasks.Store)
+	if taskStore == nil {
+		logger.Warn("nexuscore: the active store does not persist tasks; modules that report task status will get an error",
+			"database", database)
+	}
+
+	modules := module.NewManager(module.Deps{Bus: bus, Store: st, Secrets: secretsStore, Tasks: taskStore, Logger: logger})
 
 	// The module set comes from configuration, not from wiring here: each
 	// spec becomes either an in-process module or a grpcmodule.Proxy fronting

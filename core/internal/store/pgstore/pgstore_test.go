@@ -12,6 +12,7 @@ import (
 	"nexuscore/core/internal/rules"
 	"nexuscore/core/internal/scheduler"
 	"nexuscore/core/internal/store"
+	"nexuscore/core/internal/tasks"
 )
 
 // TestPgstoreRoundTrip exercises events and module records against a real
@@ -260,6 +261,111 @@ func TestPgstoreSchedulesRoundTrip(t *testing.T) {
 		if sc.ID == created.ID {
 			t.Fatalf("schedule %s survived delete", created.ID)
 		}
+	}
+}
+
+// TestPgstoreTasksRoundTrip exercises tasks.Store against a real PostgreSQL.
+// Skipped without NEXUSCORE_DATABASE_URL, like the three tests above; the
+// database it points at also needs deploy/migrations/0005_tasks.sql applied.
+func TestPgstoreTasksRoundTrip(t *testing.T) {
+	dsn := os.Getenv("NEXUSCORE_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("NEXUSCORE_DATABASE_URL not set — skipping pgstore tasks integration test")
+	}
+
+	ctx := context.Background()
+	s, err := Open(ctx, dsn)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+
+	// module_id is the per-run tag: it is what ListTasks narrows on, so this
+	// keeps repeated runs from seeing each other's rows.
+	tag := fmt.Sprintf("pgtask-%d", time.Now().UnixNano())
+
+	created, err := s.CreateTask(ctx, tasks.Task{
+		ModuleID: tag, Kind: "completion", Status: tasks.StatusPending,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	if created.ID == "" || created.CreatedAt.IsZero() || created.UpdatedAt.IsZero() {
+		t.Fatalf("expected DB-assigned id/timestamps, got %+v", created)
+	}
+
+	got, err := s.GetTask(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("GetTask: %v", err)
+	}
+	if got.ModuleID != tag || got.Kind != "completion" || got.Status != tasks.StatusPending || got.Error != "" {
+		t.Fatalf("task did not round-trip: %+v", got)
+	}
+
+	// Failing carries the reason; anything else clears it — the invariant is
+	// applied in Go, so both backends enforce exactly one rule.
+	failed, err := s.UpdateTaskStatus(ctx, created.ID, tasks.StatusFailed, "provider returned 500")
+	if err != nil {
+		t.Fatalf("UpdateTaskStatus(failed): %v", err)
+	}
+	if failed.Error != "provider returned 500" || failed.Status != tasks.StatusFailed {
+		t.Fatalf("failed task did not round-trip: %+v", failed)
+	}
+	if !failed.CreatedAt.Equal(created.CreatedAt) {
+		t.Fatalf("UpdateTaskStatus changed CreatedAt: %v -> %v", created.CreatedAt, failed.CreatedAt)
+	}
+	if !failed.UpdatedAt.After(created.UpdatedAt) {
+		t.Fatalf("UpdateTaskStatus did not move UpdatedAt forward: %v", failed.UpdatedAt)
+	}
+	if failed.ModuleID != tag || failed.Kind != "completion" {
+		t.Fatalf("UpdateTaskStatus lost the owner or kind: %+v", failed)
+	}
+
+	retried, err := s.UpdateTaskStatus(ctx, created.ID, tasks.StatusRunning, "")
+	if err != nil {
+		t.Fatalf("UpdateTaskStatus(running): %v", err)
+	}
+	if retried.Error != "" {
+		t.Fatalf("a retried task kept the previous attempt's error: %q", retried.Error)
+	}
+
+	// A second task for the same module, so the filters have something to
+	// discriminate between.
+	other, err := s.CreateTask(ctx, tasks.Task{ModuleID: tag, Kind: "ocr", Status: tasks.StatusDone})
+	if err != nil {
+		t.Fatalf("CreateTask 2: %v", err)
+	}
+
+	mine, err := s.ListTasks(ctx, tasks.Filter{ModuleID: tag})
+	if err != nil || len(mine) != 2 {
+		t.Fatalf("ListTasks{ModuleID} = %d tasks, %v; want 2", len(mine), err)
+	}
+	// Newest first, by updated_at: `other` was written last.
+	if mine[0].ID != other.ID {
+		t.Fatalf("ListTasks is not newest-first: %+v", mine)
+	}
+
+	narrowed, err := s.ListTasks(ctx, tasks.Filter{ModuleID: tag, Status: tasks.StatusRunning})
+	if err != nil || len(narrowed) != 1 || narrowed[0].ID != created.ID {
+		t.Fatalf("ListTasks{ModuleID, Status} = %+v, %v; want just the running one", narrowed, err)
+	}
+
+	limited, err := s.ListTasks(ctx, tasks.Filter{ModuleID: tag, Limit: 1})
+	if err != nil || len(limited) != 1 {
+		t.Fatalf("ListTasks{Limit: 1} = %d tasks, %v; want 1", len(limited), err)
+	}
+
+	// The CHECK constraint and the Go validator agree about the closed set.
+	if _, err := s.CreateTask(ctx, tasks.Task{ModuleID: tag, Status: "cancelled"}); err == nil {
+		t.Fatal("CreateTask accepted an unknown status")
+	}
+
+	const missing = "00000000-0000-0000-0000-000000000000"
+	if _, err := s.UpdateTaskStatus(ctx, missing, tasks.StatusDone, ""); !errors.Is(err, tasks.ErrNotFound) {
+		t.Fatalf("UpdateTaskStatus on a missing task = %v; want tasks.ErrNotFound", err)
+	}
+	if _, err := s.GetTask(ctx, missing); !errors.Is(err, tasks.ErrNotFound) {
+		t.Fatalf("GetTask on a missing task = %v; want tasks.ErrNotFound", err)
 	}
 }
 

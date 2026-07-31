@@ -196,9 +196,19 @@ consent. It is off because switching it on against a `NEXUSCORE_DATABASE_URL`
 that has not had `deploy/migrations/0004_schedules.sql` applied is a boot
 failure, and an upgrade should not break a running Core by default.
 
-The same "no API yet" caveat applies: a schedule gets into the store with SQL
-against the `schedules` table, so `memstore` can never have one. A schedule is
-a name and a cron expression —
+**Why the task manager has no switch at all,** unlike either of those: a task
+record causes nothing to happen, and nothing loads tasks at startup, so neither
+argument above applies. Opting in belongs to the *module* — a module reports by
+calling `CoreService.ReportTaskStatus`, and one that never calls it has no tasks
+and needs no configuration from you. A Core pointed at a database **without**
+`deploy/migrations/0005_tasks.sql` still boots and serves; only a module that
+reports sees an error, and only that module. Apply the migration if you want
+task reporting to work, and note that **no module reports yet** and there is no
+route to read a task back, so today that means `psql`. `TESTING.md` §16.
+
+The same "no API yet" caveat applies to schedules: one gets into the store with
+SQL against the `schedules` table, so `memstore` can never have one. A schedule
+is a name and a cron expression —
 
 ```sql
 INSERT INTO schedules (name, cron_expr, enabled)

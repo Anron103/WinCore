@@ -61,6 +61,23 @@ service CoreService {
   // Pattern matching is Core's own (one trailing ".*" wildcard segment, or
   // "*" for everything) — see core/internal/eventbus.
   rpc SubscribeEvents(SubscribeEventsRequest) returns (stream Event);
+
+  // ReportTaskStatus records the progress of one slow job this module is
+  // doing — an AI completion, an OCR pass, a long upload — so that "is it
+  // still going?" has an answer between the event that started it and the
+  // event that finishes it. See core/internal/tasks.
+  //
+  // It is entirely opt-in: a module that never calls this has no tasks and
+  // is unaffected, which is why it is here on CoreService (a capability a
+  // module may reach for) rather than on ModuleService (something Core
+  // requires of every module).
+  //
+  // Leave task_id empty to open a task; Core assigns the id and returns it,
+  // and the module passes it on every subsequent report. A task record is
+  // operational metadata only — there is no payload and no result field,
+  // because a result belongs on the bus (PublishEvent) or in the record
+  // store (SaveRecord).
+  rpc ReportTaskStatus(ReportTaskStatusRequest) returns (ReportTaskStatusResponse);
 }
 
 // ModuleService is exposed by each module and called by Core. It mirrors the
@@ -162,6 +179,72 @@ message SubscribeEventsRequest {
   // pattern uses Core's event-bus matching: an exact topic, a "<prefix>.*"
   // trailing wildcard, or "*" for every topic.
   string pattern = 1;
+}
+
+// TaskStatus is where a task is in its life. It is a closed set on purpose:
+// a module that could invent a status would make "how many jobs are stuck"
+// unanswerable without knowing every module's private vocabulary, which is
+// what a shared task record exists to prevent.
+//
+// TASK_STATUS_UNSPECIFIED is the proto3 zero value and is never a valid
+// report — Core rejects it rather than guessing, because a status field left
+// unset by accident is not the same claim as "pending".
+enum TaskStatus {
+  TASK_STATUS_UNSPECIFIED = 0;
+  // Accepted but not started — queued, or waiting on a rate limit.
+  TASK_STATUS_PENDING = 1;
+  // In flight.
+  TASK_STATUS_RUNNING = 2;
+  // Finished successfully. Terminal.
+  TASK_STATUS_DONE = 3;
+  // Finished unsuccessfully. Terminal, and the one status that expects
+  // ReportTaskStatusRequest.error to say something.
+  TASK_STATUS_FAILED = 4;
+}
+
+// Task is the wire form of a core/internal/tasks.Task row. module_id is set
+// by Core from the caller's assigned identity, never from the request.
+message Task {
+  string id = 1;
+  string module_id = 2;
+  // kind is a short module-defined label ("completion", "ocr"). Core never
+  // interprets it; it exists so a module with two sorts of slow job can tell
+  // them apart in a list.
+  string kind = 3;
+  TaskStatus status = 4;
+  // error is only meaningful with TASK_STATUS_FAILED. Core clears it on any
+  // other status, so a task can never read "running" while still carrying
+  // the previous attempt's reason.
+  string error = 5;
+  int64 created_at_unix_ms = 6;
+  int64 updated_at_unix_ms = 7;
+}
+
+message ReportTaskStatusRequest {
+  // task_id names an existing task to update. Leave it empty to open a new
+  // one — Core assigns the id and returns it on the response, which is how a
+  // module gets an id to report against later. A task_id that names another
+  // module's task is refused: a task is scoped to its owner exactly as
+  // records and secrets are.
+  string task_id = 1;
+
+  // kind is only read when opening a task; it does not change afterwards.
+  string kind = 2;
+
+  // status is required, and must not be TASK_STATUS_UNSPECIFIED.
+  TaskStatus status = 3;
+
+  // error is recorded when status is TASK_STATUS_FAILED and ignored
+  // otherwise. Long messages are truncated rather than refused: the write is
+  // a status report, and losing the status because the reason was long would
+  // be the wrong half to drop.
+  string error = 4;
+}
+
+message ReportTaskStatusResponse {
+  // The task as Core stored it, including the id Core assigned when the
+  // request opened a new one.
+  Task task = 1;
 }
 
 message StartRequest {}

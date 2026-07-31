@@ -29,6 +29,11 @@ protoc -I proto \
   proto/module.proto
 ```
 
+The generated header records protoc's version as `v5.27.3` on some builds and
+`v27.3.0` on others. Those are the same release under protobuf's two numbering
+schemes — the line moving is not a version drift, and it is the only difference
+you should expect to see in a regeneration that changed nothing else.
+
 ## Compatibility
 
 Once any of Parts D–H depends on this contract, changes are **additive only** —

@@ -14,13 +14,14 @@ advice. The other documents, so you land in the right one:
 | `PLAN_C_MERGE.md` | the same, for the web dashboard (Plan C) |
 | `PLAN_I_MERGE.md` | the same, for the rule engine (Plan I) |
 | `PLAN_J_MERGE.md` | the same, for the scheduler (Plan J) |
+| `PLAN_K_MERGE.md` | the same, for the task manager (Plan K) |
 | `AUDIT.md` | known defects, duplication and design findings, with reproductions |
 | `TESTING.md` | how to test everything — the automated suite and the manual guide |
 
 Merged so far: Plan A (core admin essentials), Plan B (gRPC module contract +
 proxy), Plan C (web admin dashboard), Plan D (Discord module), Plan E (Telegram
 module), Plan F (AI module), Plan G (Obsidian module), Plan H (Notepad++
-module), Plan I (rule engine), Plan J (scheduler).
+module), Plan I (rule engine), Plan J (scheduler), Plan K (task manager).
 
 ---
 
@@ -1727,4 +1728,282 @@ export NEXUSCORE_SCHEDULER_ENABLED=true
 - **No overlap guard.** cron does not skip a firing because the previous one is
   still running. Harmless for the Scheduler, which only publishes; the bound
   belongs on whatever does the work.
+- **No dashboard view and no smoke-test coverage.** Both need the API first.
+
+---
+
+## Plan K — task manager
+
+**What it adds.** `core/internal/tasks`, the record of async work a module
+currently has in flight, plus the one RPC that lets a module keep it up to
+date. It exists because the event bus cannot answer "is it still going?". An
+event is a fact about an instant — *a completion was requested*, *a completion
+came back* — and the interval between two of them is not represented anywhere.
+A module that dies mid-job publishes the first event and never the second, and
+nothing in the Core can tell that from a job that is merely slow. A Task is
+exactly that missing interval, with a status that moves.
+
+It is deliberately **not** general module storage. Module data is
+`module_records` (`docs/ARCHITECTURE.md` §7), typed by the
+`(module_id, record_type)` pair and opaque to Core; a Task is operational
+metadata Core itself understands, which is why it has a fixed set of statuses
+and its own table rather than being a `record_type`. Nothing here carries a
+payload, and nothing here is for anything but job status.
+
+**Files — new (additive):**
+
+- `core/internal/tasks/task.go` — the `Task` type, `Status` and its four
+  values, `Statuses`, `Status.Valid`, `Status.Terminal`, `Validate`,
+  `Normalize`.
+- `core/internal/tasks/store.go` — `tasks.Store` (`CreateTask`,
+  `UpdateTaskStatus`, `GetTask`, `ListTasks`), `tasks.Filter` and
+  `tasks.ErrNotFound`.
+- `core/internal/tasks/task_test.go` — status, validation, and the
+  error-handling invariants.
+- `core/internal/store/memstore/tasks.go`, `tasks_test.go` — the in-memory
+  `tasks.Store`, including `DefaultMaxTasks`.
+- `core/internal/store/pgstore/tasks.go` — the PostgreSQL `tasks.Store`.
+- `core/internal/module/grpcmodule/tasks_test.go` — the handler's scoping,
+  validation and wire-mapping tests.
+- `deploy/migrations/0005_tasks.sql` — the `tasks` table.
+- `core/cmd/taskcheck/main.go` — the end-to-end proof harness (seven checks).
+
+**Files — changed:**
+
+- `proto/module.proto` — **additive only**: one new RPC
+  (`CoreService.ReportTaskStatus`), one new enum (`TaskStatus`) and three new
+  messages (`Task`, `ReportTaskStatusRequest`, `ReportTaskStatusResponse`). No
+  existing field renumbered, renamed or removed, so Parts D–H keep working
+  unchanged and simply gain the ability to call it.
+- `proto/gen/go/modulev1/module.pb.go`, `module_grpc.pb.go` — regenerated.
+- `proto/README.md` — a note that protoc reports the same release as `v5.27.3`
+  or `v27.3.0` depending on the build, so that line moving is not a version
+  drift.
+- `core/internal/module/module.go` — one field, `Deps.Tasks`. This is the
+  struct extending rather than the `Module` interface growing a method, which
+  is what `Deps`' own comment asks for; every existing module keeps compiling.
+- `core/internal/module/grpcmodule/coreservice.go` — the `ReportTaskStatus`
+  handler and the wire↔Go status mapping.
+- `core/internal/module/grpcmodule/coreservice_test.go` — `newTestCore` now
+  wires `Deps.Tasks`.
+- `core/internal/store/memstore/memstore.go` — two fields (`tasks`, `taskSeq`)
+  on the existing `Store`; the doc comment now names four interfaces.
+- `core/internal/store/pgstore/pgstore_test.go` —
+  `TestPgstoreTasksRoundTrip`, self-skipping without `NEXUSCORE_DATABASE_URL`
+  like the three tests beside it.
+- `core/cmd/nexuscore/main.go` — fills `Deps.Tasks` from the active store.
+- `autotest.sh` — new step 13 (`taskcheck`); defectcheck, the smoke test and
+  the web dashboard shift to 14, 15 and 16.
+
+**Deliberately untouched:** `eventbus`, `store.Store`, `rules`, `scheduler`,
+the HTTP API, `ModuleService`. Task reporting adds nothing to what a module
+must implement.
+
+**The task shape.**
+
+```json
+{
+  "id": "…",
+  "module_id": "ai",
+  "kind": "completion",
+  "status": "running",
+  "error": "",
+  "created_at": "…", "updated_at": "…"
+}
+```
+
+- `module_id` is set by Core from the calling module's **bound identity**, never
+  from the request (`docs/ARCHITECTURE.md` §9). There is no `module_id` field on
+  the request to forge in the first place.
+- `kind` is a short module-defined label (`"completion"`, `"ocr"`). Core never
+  interprets it; it exists so a module with two sorts of slow job can tell them
+  apart in a list. Set once, at open — a later report does not change it.
+- `status` is one of exactly four values. See below.
+- `error` is only meaningful with `failed`. Any other status clears it.
+- There is **no payload, result or progress column.** A result belongs on the
+  bus (`PublishEvent`) or in the record store (`SaveRecord`); a percentage is a
+  second reporting vocabulary that only some jobs can supply.
+
+**The four statuses are a closed set.**
+
+| Status | Means | Terminal |
+| --- | --- | --- |
+| `pending` | accepted but not started — queued, or waiting on a rate limit | no |
+| `running` | in flight | no |
+| `done` | finished successfully | yes |
+| `failed` | finished unsuccessfully; expects `error` to say something | yes |
+
+Closed because a module that could invent a status would make "how many jobs
+are stuck" unanswerable without knowing every module's private vocabulary,
+which is the thing a shared task record exists to prevent. A terminal task is
+not *locked*, though: a module that retries in place and reports `running`
+again is describing something real, and refusing it would only push the module
+into inventing a second task.
+
+**One RPC, and an empty id means "open".**
+
+```protobuf
+rpc ReportTaskStatus(ReportTaskStatusRequest) returns (ReportTaskStatusResponse);
+```
+
+`task_id` empty → Core creates the task, assigns the id, the owner and the
+timestamps, and returns them; the module holds the id and passes it on every
+subsequent report. `task_id` set → that task moves to the reported status. One
+RPC is what the plan specifies, and Core assigning the id is the same call
+`rules`, `schedules` and `module_records` all make — two callers that both pick
+`"job-1"` produce one task that disagrees with itself.
+
+`TASK_STATUS_UNSPECIFIED` is proto3's zero value, so it is exactly what a caller
+sends by forgetting the field. It is **refused**, not defaulted to `pending`:
+defaulting would turn an omission into a claim about the job, and the whole
+point of the record is that its status is trustworthy.
+
+**A task belongs to the module that opened it.** The bound-identity anchor means
+there is nothing to forge on create; the check that has to exist is on the
+*update* path, where an id alone would otherwise be enough to march someone
+else's job to `failed`. `ReportTaskStatus` reads the task first and compares the
+owner. A mismatch is reported as **`NotFound`, not `PermissionDenied`** — a
+`PermissionDenied` would confirm the id exists and belongs to someone else,
+which is itself a fact about tasks outside the caller's namespace. From the
+module's side, "someone else's" and "nobody's" are the same answer.
+
+**Error messages follow the status.** `Task.Normalize` clears `error` on any
+non-`failed` status and truncates a long one to 4 KiB. Both are applied in Go,
+in one place, so the two backends cannot drift: a task that reads `running`
+while still carrying last attempt's reason is the record that gets misread at
+three in the morning, and a provider's whole HTML error page stored once per
+failed job is how an operational table becomes a content store.
+
+**There is no `NEXUSCORE_TASKS_ENABLED`, and that is a decision.** The rule
+engine is off by default because it can publish anywhere — the capability needs
+an operator's consent. The scheduler is off because enabling it against a
+database missing `0004_schedules.sql` fails at boot. Neither argument applies
+here: a task record causes nothing to happen, and nothing loads tasks at
+startup, so a Core pointed at a database without `0005_tasks.sql` boots and
+serves normally and the missing table surfaces on the first module that
+reports, to that module only. **Opt-in is the module's**, expressed by calling
+`ReportTaskStatus` at all. A module that never calls it has no tasks and is
+unaffected — which is the plan's one hard constraint, and `taskcheck`'s
+`silent` check is what keeps it true.
+
+If the active store does not persist tasks, `Deps.Tasks` is nil and
+`ReportTaskStatus` answers `Unavailable`. Both backends satisfy the interface
+today, so that is a belt-and-braces path rather than a live branch — the
+difference from the rules wiring is that it degrades instead of refusing to
+start, because nothing was switched on to disappoint.
+
+**Persistence.** `tasks.Store` is its own interface — not an extension of
+`store.Store`, not a fourth use of `rules.Store` or `scheduler.Store` —
+following the one-small-interface-per-concern pattern (`KNOWN_BUGS.md` KB-19).
+`store.Store` was not widened a fifth time. `memstore.Store` and `pgstore.Store`
+each satisfy all four interfaces; the methods are named `*Task(s)` rather than
+bare `Create/Update/Get/List` because on those types a bare `List` would sit
+beside `ListEvents`, `ListRecords`, `ListRules` and `ListSchedules`.
+
+`ListTasks` takes a `tasks.Filter` (`ModuleID`, `Status`, `Limit`) rather than
+positional arguments, because this is the first `List` here whose narrowing is
+more than one dimension and `List(ctx, "", "", 0)` is a call site nobody can
+decode. It returns **newest first, by `updated_at`** — the opposite of
+`ListRules` and `ListSchedules`, which list configuration and are read whole.
+A task changes after it is written, which is what distinguishes it from an
+event, so "what has been happening" is answered by when a row last moved.
+
+**memstore caps finished tasks and refuses to cap live ones.** Tasks are
+history, so they grow with traffic the way events do — one per AI completion on
+a Core left running for a week is the same slow leak `DefaultMaxEvents` exists
+to bound (KB-5). `DefaultMaxTasks` is 10,000, and eviction drops the oldest
+**terminal** tasks only. A bound that evicted by insertion order would
+eventually drop a task that is still running, which is the single record here
+worth keeping. A store whose cap can only be met by forgetting live work grows
+instead: 10,000 simultaneously unfinished jobs is a module that has stopped
+reporting completion, and a table that keeps growing is the honest symptom of
+it. Rules and schedules need no cap for the opposite reason — an operator
+writes those by hand and there are a handful.
+
+**Build and run.**
+
+```bash
+go build ./...                              # or: go build nexuscore/core/...
+go test nexuscore/core/internal/tasks/...
+go run nexuscore/core/cmd/taskcheck         # the end-to-end harness
+
+# Regenerating the stubs after the proto change (see proto/README.md):
+protoc -I proto \
+  --go_out=proto      --go_opt=module=nexuscore/proto \
+  --go-grpc_out=proto --go-grpc_opt=module=nexuscore/proto \
+  proto/module.proto
+
+# With Postgres, so tasks survive a restart:
+psql "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0005_tasks.sql
+psql "$NEXUSCORE_DATABASE_URL" -c "SELECT id, module_id, kind, status, error, updated_at
+                                     FROM tasks ORDER BY updated_at DESC LIMIT 20;"
+```
+
+There is no environment variable to set and no route to call: today `psql` (or
+`memstore` plus a harness) is the only way to *read* a task back. See "what
+Plan K deliberately did not build".
+
+**What a module does.** In Go, against the generated stubs:
+
+```go
+core := modulev1.NewCoreServiceClient(conn)
+
+// Open the task when the slow work starts. Core assigns the id.
+opened, err := core.ReportTaskStatus(ctx, &modulev1.ReportTaskStatusRequest{
+    Kind:   "completion",
+    Status: modulev1.TaskStatus_TASK_STATUS_RUNNING,
+})
+id := opened.GetTask().GetId()
+
+// …and again when it ends, either way.
+_, err = core.ReportTaskStatus(ctx, &modulev1.ReportTaskStatusRequest{
+    TaskId: id,
+    Status: modulev1.TaskStatus_TASK_STATUS_FAILED,
+    Error:  "provider returned 500",
+})
+```
+
+No module does this yet — see below.
+
+**Verification performed.**
+
+- `gofmt -l core proto modules` clean; `go vet` clean across the workspace;
+  `go build` host, `GOOS=linux` and `GOOS=windows` all pass.
+- `go test` across every workspace module, including
+  `nexuscore/core/internal/tasks`, the new memstore task tests and the new
+  `grpcmodule` handler tests.
+- The proto change confirmed additive: the only non-addition in the regenerated
+  stubs is gofmt realigning an existing constant block and the protoc version
+  string, and every pre-existing module harness re-runs unchanged.
+- `taskcheck`: all seven checks pass — a module opening a task over a real gRPC
+  connection with Core assigning the id, owner and timestamps; `pending →
+  running → done` moving one task rather than three, into the store the Core is
+  actually using; a failed report carrying its reason and any later status
+  clearing it; a second module refused when it reports against the first
+  module's task, and refused as `NotFound`; an unset status refused with nothing
+  written; `ListTasks` narrowing by module and status, newest first; and a
+  module that never reports task status publishing, saving records and running
+  with no task ever created.
+- Pre-existing harnesses re-run and unaffected — `autotest.sh` end to end.
+- **Not verified:** the pgstore tasks round trip (no PostgreSQL in the build
+  environment — the test self-skips, exactly like the three beside it), and a
+  real module reporting from its own process, which needs a module that
+  reports. `docs/TESTING.md` §16 is the procedure for both.
+
+**What Plan K deliberately did not build.**
+
+- **No tasks API.** The plan's step 5 calls a `GET /api/v1/tasks` route "a
+  reasonable follow-on, not required to consider this part done", and its
+  Expected result does not list one. The consequence is Plan I's and Plan J's
+  gap repeating for the third time: with `memstore` there is no way to read a
+  task at all, and with `pgstore` it is a `SELECT`. See `docs/ROADMAP.md`
+  part 5.
+- **No module reports task status yet.** `modules/ai` is the obvious first
+  caller — a completion is the slow job the plan names — but adding it is Part
+  F's work, not this one's. `taskcheck` drives the contract with a fake caller,
+  which is what the plan sanctions building against.
+- **No timeout, staleness or reaping.** A task left `running` by a module that
+  died stays `running` forever. Nothing sweeps, and nothing marks a task stale.
+- **No events on task transitions.** A task changing status puts nothing on the
+  bus, so nothing can react to one.
 - **No dashboard view and no smoke-test coverage.** Both need the API first.

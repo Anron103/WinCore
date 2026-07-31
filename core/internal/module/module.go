@@ -16,6 +16,7 @@ import (
 	"nexuscore/core/internal/eventbus"
 	"nexuscore/core/internal/secrets"
 	"nexuscore/core/internal/store"
+	"nexuscore/core/internal/tasks"
 )
 
 // Module is the interface every NexusCore module implements — both the
@@ -60,6 +61,15 @@ type Deps struct {
 	Store   store.Store
 	Secrets secrets.Store
 	Logger  *slog.Logger
+
+	// Tasks backs CoreService.ReportTaskStatus: the record of slow work a
+	// module has in flight (core/internal/tasks). It is nil when the active
+	// store does not persist tasks, and a nil here is not a failure — a module
+	// that never reports task status never touches it, and one that does gets
+	// a clean Unavailable rather than a panic. This is the field being added,
+	// rather than the Module interface growing a method, that this struct's
+	// comment above is about.
+	Tasks tasks.Store
 }
 
 // Status is a module's lifecycle state.

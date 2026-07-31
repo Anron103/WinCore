@@ -18,6 +18,7 @@ import (
 	"nexuscore/core/internal/module"
 	"nexuscore/core/internal/secrets"
 	"nexuscore/core/internal/store"
+	"nexuscore/core/internal/tasks"
 	modulev1 "nexuscore/proto/gen/go/modulev1"
 )
 
@@ -195,6 +196,78 @@ func (c *coreService) SubscribeEvents(req *modulev1.SubscribeEventsRequest, stre
 	}
 }
 
+// ReportTaskStatus records the progress of one slow job the calling module is
+// doing. An empty task_id opens a task and returns the id Core assigned; a
+// task_id that is set moves that task to the reported status.
+//
+// The scoping is the one this file applies everywhere else: the task's owner
+// comes from the bound identity, never from the request, and a task_id naming
+// another module's task is refused. That second check is what makes the first
+// meaningful — without it a module could not *create* a task under another
+// module's id but could still march one through to "failed", which is the same
+// lie told one call later.
+//
+// Reporting is opt-in by construction: a module that never calls this has no
+// tasks and is unaffected, which is why nothing in ModuleService requires it
+// and why there is no operator switch to turn it on.
+func (c *coreService) ReportTaskStatus(ctx context.Context, req *modulev1.ReportTaskStatusRequest) (*modulev1.ReportTaskStatusResponse, error) {
+	if c.deps.Tasks == nil {
+		return nil, status.Error(codes.Unavailable, "report task status: no task store configured")
+	}
+
+	st, err := taskStatusFromProto(req.GetStatus())
+	if err != nil {
+		return nil, err
+	}
+
+	// Opening a task: Core assigns the id and the owner, and the module gets
+	// the id back to report against. A caller-chosen id is refused for the
+	// reason the rules API refuses one — two callers that both pick "job-1"
+	// produce one task that disagrees with itself.
+	if req.GetTaskId() == "" {
+		opened, err := c.deps.Tasks.CreateTask(ctx, tasks.Task{
+			ModuleID: c.moduleID,
+			Kind:     req.GetKind(),
+			Status:   st,
+			Error:    req.GetError(),
+		})
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "report task status: open: %v", err)
+		}
+		return &modulev1.ReportTaskStatusResponse{Task: taskToProto(opened)}, nil
+	}
+
+	// Updating one: read it first, purely to check the owner. That is a second
+	// round trip, and it is the price of the scoping — UpdateTaskStatus takes
+	// an id and nothing else, so there is no way to make the write itself
+	// owner-scoped without widening the store interface with a parameter only
+	// this call site would use.
+	existing, err := c.deps.Tasks.GetTask(ctx, req.GetTaskId())
+	if errors.Is(err, tasks.ErrNotFound) {
+		return nil, status.Errorf(codes.NotFound, "report task status: no task %q", req.GetTaskId())
+	}
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "report task status: %v", err)
+	}
+	// Reported as NotFound rather than PermissionDenied on purpose: a
+	// PermissionDenied would confirm that the id exists and belongs to someone
+	// else, which tells a module about tasks outside its own namespace. From
+	// this module's side the two cases are the same — there is no such task of
+	// yours.
+	if existing.ModuleID != c.moduleID {
+		return nil, status.Errorf(codes.NotFound, "report task status: no task %q", req.GetTaskId())
+	}
+
+	updated, err := c.deps.Tasks.UpdateTaskStatus(ctx, req.GetTaskId(), st, req.GetError())
+	if errors.Is(err, tasks.ErrNotFound) {
+		return nil, status.Errorf(codes.NotFound, "report task status: no task %q", req.GetTaskId())
+	}
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "report task status: %v", err)
+	}
+	return &modulev1.ReportTaskStatusResponse{Task: taskToProto(updated)}, nil
+}
+
 // checkModuleID rejects any module_id that isn't the bound identity.
 func (c *coreService) checkModuleID(got string) error {
 	if got != c.moduleID {
@@ -233,6 +306,57 @@ func recordToProto(r store.Record) *modulev1.Record {
 		RecordType:      r.RecordType,
 		Payload:         r.Payload,
 		CreatedAtUnixMs: r.CreatedAt.UnixMilli(),
+	}
+}
+
+// taskStatuses maps the wire enum to the Go one. Two vocabularies for one set
+// is the price of a language-neutral contract: proto3 wants a zero value and a
+// prefixed name, Go's store wants the string that goes in the column. This
+// table is the single place they meet, so a fifth status is one entry here
+// rather than a switch somewhere nobody looks.
+var taskStatuses = map[modulev1.TaskStatus]tasks.Status{
+	modulev1.TaskStatus_TASK_STATUS_PENDING: tasks.StatusPending,
+	modulev1.TaskStatus_TASK_STATUS_RUNNING: tasks.StatusRunning,
+	modulev1.TaskStatus_TASK_STATUS_DONE:    tasks.StatusDone,
+	modulev1.TaskStatus_TASK_STATUS_FAILED:  tasks.StatusFailed,
+}
+
+// taskStatusFromProto converts a reported status, refusing the unset one.
+//
+// TASK_STATUS_UNSPECIFIED is proto3's zero value, so it is what a caller sends
+// by forgetting the field. Defaulting it to "pending" would turn that omission
+// into a claim about the job, and the whole point of the record is that its
+// status is trustworthy.
+func taskStatusFromProto(in modulev1.TaskStatus) (tasks.Status, error) {
+	if in == modulev1.TaskStatus_TASK_STATUS_UNSPECIFIED {
+		return "", status.Error(codes.InvalidArgument,
+			"report task status: status is required (it is the one thing a status report carries)")
+	}
+	out, ok := taskStatuses[in]
+	if !ok {
+		return "", status.Errorf(codes.InvalidArgument, "report task status: unknown status %v", in)
+	}
+	return out, nil
+}
+
+func taskStatusToProto(in tasks.Status) modulev1.TaskStatus {
+	for wire, local := range taskStatuses {
+		if local == in {
+			return wire
+		}
+	}
+	return modulev1.TaskStatus_TASK_STATUS_UNSPECIFIED
+}
+
+func taskToProto(t tasks.Task) *modulev1.Task {
+	return &modulev1.Task{
+		Id:              t.ID,
+		ModuleId:        t.ModuleID,
+		Kind:            t.Kind,
+		Status:          taskStatusToProto(t.Status),
+		Error:           t.Error,
+		CreatedAtUnixMs: t.CreatedAt.UnixMilli(),
+		UpdatedAtUnixMs: t.UpdatedAt.UnixMilli(),
 	}
 }
 

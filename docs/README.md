@@ -2,11 +2,14 @@
 
 Six documents, split by what you are trying to do. Start at the top.
 
-*Latest merge: Plan J, the in-Core scheduler — cron expressions that publish
-`scheduler.<name>.fired` on the bus, which a rule then acts on. Like the rule
-engine before it, it is **off by default** (`NEXUSCORE_SCHEDULER_ENABLED`) and
-has no CRUD API yet, so in practice it needs Postgres. See REFERENCE.md
-"Plan J" for what it added and ROADMAP.md part 4 for what to do next.*
+*Latest merge: Plan K, the task manager — a module can now tell Core that a
+slow job is `pending`, `running`, `done` or `failed`, so "is it still going?"
+has an answer between the event that started the work and the event that
+finished it. Unlike the rule engine and the scheduler it needs **no switch**:
+opting in is the module's, done by calling `CoreService.ReportTaskStatus` at
+all. Two caveats — no module reports yet, and there is no API to read a task
+back, so today that means Postgres and `psql`. See REFERENCE.md "Plan K" for
+what it added and ROADMAP.md part 5 for what to do next.*
 
 | If you want to… | Read |
 | --- | --- |
@@ -40,6 +43,16 @@ not. The rule engine is off by default (`NEXUSCORE_RULES_ENABLED`).
 scheduler has no API yet, so in practice it needs Postgres — a `memstore` Core
 starts with an empty schedule set at every boot.
 
+**And a task is how a module says a job is still going.** The three above are
+all about events — facts about an instant. A task is the interval *between* two
+of them, which is the one thing an event cannot express: a module that dies
+mid-job publishes the first event and never the second, and without a task
+record that looks exactly like a job that is merely slow. Task reporting needs
+no configuration at all, because a module opts in by calling
+`CoreService.ReportTaskStatus`; a module that never calls it has no tasks. No
+module calls it yet, and there is no route to read a task back, so today
+inspecting one means `psql` against a Postgres Core.
+
 Knowing that before you configure anything saves an afternoon of thinking you
 got the configuration wrong.
 
@@ -58,6 +71,7 @@ as history and are **not** maintained:
 | `PLAN_C_MERGE.md` | `ROADMAP.md` part 2 |
 | `PLAN_I_MERGE.md` | `ROADMAP.md` part 3 |
 | `PLAN_J_MERGE.md` | `ROADMAP.md` part 4 |
+| `PLAN_K_MERGE.md` | `ROADMAP.md` part 5 |
 
 `AUDIT.md` in particular is explicitly scoped "as of the Plan D merge" and its
 counts are stale by design. `KNOWN_BUGS.md` carries the current ones.

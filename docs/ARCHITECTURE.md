@@ -132,6 +132,44 @@ Secrets are explicitly *out* of anything synced: the whole point of the secrets
 package is that credentials never sit in a config file that might be
 replicated to a device that should not have them.
 
+## §7a — Tasks are the interval an event cannot express
+
+**[recovered]** — `core/internal/tasks`.
+
+Every other record in this system is a fact about an instant. An event says a
+completion was requested, or that one came back; a module record says what the
+result was. Neither says anything about the time *between* them — which means a
+module that dies mid-job publishes the first event and never the second, and
+nothing in the Core can tell that from a job that is merely slow.
+
+A `Task` is exactly that missing interval: an owner, a status that moves
+(`pending` → `running` → `done`/`failed`), and when it last moved.
+
+It is deliberately **not** a `record_type`. Module records are typed by the
+`(module_id, record_type)` pair and are opaque to Core by design (§7); a task is
+operational metadata Core itself interprets, which is why the four statuses are
+a closed set and why it has its own table. The boundary is load-bearing in one
+direction: a Task carries no payload, no result and no progress percentage,
+because the moment it does it is a second, weaker record store with a status
+column. A result belongs on the bus or in `module_records`.
+
+Reporting is **opt-in per module**, and the opt-in is the module's rather than
+the operator's — a module that never calls `CoreService.ReportTaskStatus` has no
+tasks and is unaffected, and there is no environment variable that changes that
+either way. This is the one component here with no enabling switch, and the
+asymmetry is deliberate: the rule engine is off because it can publish anywhere
+and that capability needs consent, and the scheduler is off because enabling it
+against a database without its migration fails at boot. Neither applies to a
+record that causes nothing to happen and is loaded at no point during startup.
+
+The scoping is §9's, applied one layer down. Because each module talks to its
+own `CoreService` bound to its own identity, there is no `module_id` on the
+request to forge — so the check that has to exist is on the *update* path, where
+a task id alone would otherwise be enough to march another module's job to
+`failed`. A mismatch is answered `NotFound` rather than `PermissionDenied`,
+because confirming that an id exists and belongs to someone else is itself a
+fact about tasks outside the caller's namespace.
+
 ## §9 — Module identity and scoping
 
 **[recovered]** — `core/internal/module/grpcmodule/coreservice.go`.
@@ -175,10 +213,17 @@ decision, not a settled design.
 
 The order the system was built in: the admin surface and storage (Plan A), the
 gRPC module contract and proxy (B), the dashboard (C), then real modules
-(D–H), then the rule engine (I), then the scheduler (J). What the citations in
-`main.go` meant by "what comes after this" is the module set and the
-orchestration layer — most of which now exists. `ROADMAP.md` is the live version
-of that list.
+(D–H), then the rule engine (I), the scheduler (J), and the task manager (K).
+What the citations in `main.go` meant by "what comes after this" is the module
+set and the orchestration layer — most of which now exists. `ROADMAP.md` is the
+live version of that list.
+
+Plan K is also the first change to `proto/module.proto` since five modules were
+built against it. It went in additive-only — one RPC, one enum, three messages,
+no existing field touched — which is the compatibility rule the contract states,
+now demonstrated rather than asserted. Note what that does *not* prove: nothing
+has yet added a field to an existing message, which is the shape where a stale
+generated stub in a module's own module graph stops being theoretical.
 
 ## About pgstore
 

@@ -51,7 +51,9 @@ func newTestCore(t *testing.T) (*coreService, *eventbus.Bus, *memstore.Store, *m
 	bus := eventbus.New(0)
 	st := memstore.New()
 	sec := newMemSecrets()
-	deps := module.Deps{Bus: bus, Store: st, Secrets: sec}
+	// memstore satisfies tasks.Store as well, which is what main.go relies on
+	// to wire Deps.Tasks without an operator switch.
+	deps := module.Deps{Bus: bus, Store: st, Secrets: sec, Tasks: st}
 	return newCoreService("ping", deps), bus, st, sec
 }
 

@@ -35,13 +35,14 @@ integration), the gRPC end-to-end loop (`pingcheck` — spawns the out-of-proces
 Discord, Telegram, AI, Obsidian and Notepad++ module end-to-end checks
 (`discordcheck`, `telegramcheck`, `aicheck`, `obsidiancheck` and
 `notepadppcheck` — below), the rule engine end-to-end check (`rulescheck` —
-below), the scheduler end-to-end check (`schedulercheck` — below), the defect
+below), the scheduler end-to-end check (`schedulercheck` — below), the task
+manager end-to-end check (`taskcheck` — below), the defect
 suite (`defectcheck`), the HTTP smoke test
 below, and the web dashboard's own tests + build. Exit code is 0 only if
 everything passed. Needs Go 1.22+; `curl` + `openssl` are only needed for the
 HTTP smoke step and `npm` for the dashboard step (both auto-skipped if absent).
 Set `NEXUSCORE_DATABASE_URL` to also run the pgstore integration tests — events,
-module records, rules and schedules (otherwise they self-skip).
+module records, rules, schedules and tasks (otherwise they self-skip).
 
 What the Go tests cover: `memstore` events + `module_records`; `grpcmodule`
 scope enforcement (topic namespace, `module_id`, secret prefix) and the full
@@ -71,9 +72,14 @@ persistence of what it publishes, reload both ways, the chain bound, and
 so an accepted expression is always a runnable one) and name validation, the
 derived topic against the bus's own matcher, `memstore`'s schedule CRUD, and the
 `Scheduler` itself against the real bus and the real store — firing, targeted
-reload, the poll, a contained panic and a clean `Stop`; and `pgstore` events,
-records, **rules and schedules** against a real database when one is
-configured.
+reload, the poll, a contained panic and a clean `Stop`; the task manager's
+status set and validation, the invariant that an error message is cleared on any
+non-`failed` status and truncated when long, `memstore`'s task CRUD and its
+finished-only eviction, and the `ReportTaskStatus` handler's scoping, its
+refusal of the proto3 zero-value status and the completeness of the wire↔Go
+status mapping (a missing entry there would be a status reporting as
+"unspecified" without any call failing); and `pgstore` events, records,
+**rules, schedules and tasks** against a real database when one is configured.
 
 ### The Discord module check (`discordcheck`)
 
@@ -336,6 +342,61 @@ demonstrates a schedule reaching the store in a *running* Core — the same gap
 `rulescheck` has, for the same reason. With `memstore` the schedule set is
 always empty at boot; with `pgstore` it is whatever someone wrote into the
 `schedules` table by hand. §15 is the manual procedure.
+
+### The task manager check (`taskcheck`)
+
+Step 13, and the harness that sits between the two shapes above. The task store
+is Core code like the rule engine's, but the feature only exists because a
+*module* can reach it — so a check that never crossed the wire would prove the
+store works and leave the contract untested.
+
+`taskcheck` therefore stands up the real event bus, the real `memstore` and a
+real `module.Manager`, registers real `grpcmodule.Proxy` instances **with no
+spawn command** (the supported "the module process is managed out of band and
+only needs to be dialed" shape), and then calls `CoreService` over a genuine
+gRPC connection using the generated client stubs. Everything on Core's side of
+that connection is the real thing; only the caller is local. That caller is the
+"fake caller" Plan K sanctions building against — no module reports task status
+yet, and adding it to one is Part F's work.
+
+It takes no `-binary` flag, has nothing to opt into and skips nothing. Its only
+outside dependency is a loopback port.
+
+```bash
+go run nexuscore/core/cmd/taskcheck
+```
+
+- a module with **no task id** opens a task, and Core assigns the id, the
+  **owner** and the timestamps — the module supplies none of them, and there is
+  no `module_id` field on the request to supply;
+- reporting against that id moves the **same** task rather than opening a second
+  one: `pending → running → done` leaves exactly one row in the store the Core
+  is actually using, and a later report does not blank the `kind` set at open;
+- a **failed** report carries its reason, and **any later status clears it** —
+  even when the caller supplies one anyway, because the invariant is Core's. A
+  task that reads `running` while still holding the previous attempt's error is
+  the record that gets misread at three in the morning;
+- a second module reporting against the first module's task is **refused**, and
+  refused as **`NotFound` rather than `PermissionDenied`**: confirming that an id
+  exists and belongs to someone else is itself a fact about tasks the caller does
+  not own. The check also confirms the task did not move;
+- an **unset status** is refused rather than defaulted, and nothing is written.
+  `TASK_STATUS_UNSPECIFIED` is proto3's zero value, so it is exactly what a
+  caller sends by forgetting the field, and defaulting it to `pending` would turn
+  that omission into a claim about the job;
+- `ListTasks` narrows by **module**, by **status**, by both and by limit, newest
+  first;
+- and the plan's one hard constraint: a module that **never reports task status**
+  starts, publishes into its namespace, saves a record and runs with **no task
+  ever created**. Task reporting is opt-in per module, and this is what keeps
+  that true rather than merely intended.
+
+**What this does not prove.** No real module reports task status from its own
+process — `taskcheck`'s caller is in-process, so what is untested is a module
+*choosing* to report, not the contract it would use. And there is no tasks API,
+so nothing demonstrates reading a task back from a running Core; with `memstore`
+there is no way to see one at all, and with `pgstore` it is a `SELECT`. §16 is
+the manual procedure.
 
 ## Plan A admin surface (manual)
 
@@ -1092,3 +1153,52 @@ that it was missed. And a schedule pointed (via a rule) at
 limits apply, but `NEXUSCORE_RULES_MAX_ACTIONS_TOTAL` is a process-lifetime
 ceiling, so a long-running Core with a daily schedule will reach it eventually
 and stop firing with only a log line to say so. `docs/ROADMAP.md` part 4.
+
+## 16. Task manager: reading tasks by hand (optional, needs Postgres)
+
+`taskcheck` proves the RPC and the store against a real gRPC connection. This
+proves the *deployment* — that a task a module reports is readable afterwards.
+It needs Postgres, because there is **no tasks API** and with `memstore` there
+is no way to see a task at all.
+
+There is a second reason this section is short: **no module reports task status
+yet**. `modules/ai` is the obvious first caller and building it is Part F's
+work, so until then the only way to create a task against a running Core is a
+client of your own speaking `CoreService`. What you can verify today is the
+schema and the read path.
+
+```bash
+# 1. The tasks table. Note that unlike 0004, a Core started without this
+#    migration boots and serves normally — nothing loads tasks at startup.
+psql "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0005_tasks.sql
+
+# 2. There is no environment variable to set. Task reporting is on for every
+#    module that chooses to use it, and invisible to every module that does not.
+./nexuscore
+
+# 3. Read the table. This is the query a GET /api/v1/tasks would answer.
+psql "$NEXUSCORE_DATABASE_URL" -c "
+SELECT id, module_id, kind, status, error, updated_at
+  FROM tasks ORDER BY updated_at DESC LIMIT 20;"
+
+# What is still running, per module — the question the feature exists for.
+psql "$NEXUSCORE_DATABASE_URL" -c "
+SELECT module_id, status, count(*)
+  FROM tasks GROUP BY module_id, status ORDER BY module_id;"
+```
+
+**To confirm the missing-table behaviour is what it claims**, start a Core
+against a database *without* `0005_tasks.sql` applied. It should boot, serve and
+pass `/healthz` exactly as before; only a module that calls `ReportTaskStatus`
+sees an error, and only that module. This is the difference from
+`NEXUSCORE_SCHEDULER_ENABLED`, which fails the whole boot against a database
+missing `0004_schedules.sql`.
+
+**Three things worth knowing before you rely on this.** Nothing reaps a task, so
+a module that dies mid-job leaves its task `running` for ever and nothing marks
+it stale. A task changing status publishes **nothing** on the bus, so no rule can
+react to a failed job. And with `memstore` the finished-task cap
+(`DefaultMaxTasks`, 10,000) evicts terminal tasks only — a Core with 10,000
+simultaneously unfinished jobs grows instead of forgetting live work, which is
+deliberate and is also the honest symptom of a module that stopped reporting
+completion. `docs/ROADMAP.md` part 5.

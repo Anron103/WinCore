@@ -17,22 +17,26 @@ import (
 	"nexuscore/core/internal/rules"
 	"nexuscore/core/internal/scheduler"
 	"nexuscore/core/internal/store"
+	"nexuscore/core/internal/tasks"
 )
 
 // Store is a goroutine-safe, in-memory implementation of store.Store — and, in
-// rules.go, of rules.Store, and in schedules.go, of scheduler.Store. Those are
-// three interfaces on one type on purpose: the interfaces stay one-per-concern
-// (so a future backend can implement any of them alone) while an operator still
-// configures exactly one place for data to live.
+// rules.go, of rules.Store, in schedules.go, of scheduler.Store, and in
+// tasks.go, of tasks.Store. Those are four interfaces on one type on purpose:
+// the interfaces stay one-per-concern (so a future backend can implement any of
+// them alone) while an operator still configures exactly one place for data to
+// live.
 type Store struct {
 	mu          sync.RWMutex
 	events      []eventbus.Event
 	records     []store.Record
 	rules       []rules.Rule
 	schedules   []scheduler.Schedule
+	tasks       []tasks.Task
 	seq         uint64
 	ruleSeq     uint64
 	scheduleSeq uint64
+	taskSeq     uint64
 	maxEvents   int
 	evicted     uint64
 }

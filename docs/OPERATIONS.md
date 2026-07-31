@@ -181,7 +181,9 @@ the module yourself, or point Core at that address. The check harnesses
 - `NEXUSCORE_DATABASE_URL` switches to `pgstore`. **`pgstore.Open` does not run
   migrations** — apply `deploy/migrations/0001_init.sql`,
   `0002_module_records.sql` *and* `0003_rules.sql` yourself first, or Core
-  exits at boot.
+  exits at boot. `0004_schedules.sql` is needed only with the scheduler on;
+  `0005_tasks.sql` is needed only once a module reports task status, and its
+  absence is not a boot failure.
 - `?limit=` that is not a positive integer means "no limit", by design.
 - `SaveRecord`/`ListRecords` are implemented and unit-tested but **no module
   uses them**. The first plan that needs durable module state is the one that
@@ -251,6 +253,42 @@ the module yourself, or point Core at that address. The check harnesses
 - A firing whose store write fails is logged (`msg="scheduler: fired and
   published but failed to persist"`) — the event still reached the bus, so
   subscribers acted and only the history is missing.
+
+**Tasks**
+
+- **There is no switch.** Unlike the rule engine and the scheduler, task
+  reporting has no `NEXUSCORE_TASKS_ENABLED`, because a task record causes
+  nothing to happen and nothing loads tasks at startup. Opting in is the
+  *module's*, done by calling `CoreService.ReportTaskStatus` at all; a module
+  that never calls it has no tasks and is unaffected.
+- Consequently a Core pointed at a database **without**
+  `deploy/migrations/0005_tasks.sql` **still boots and serves**. The missing
+  table surfaces as an error on the first module that reports, and only for that
+  module. This is the deliberate difference from `0004_schedules.sql`, which is
+  a boot failure.
+- Tasks live in the store alongside events, records, rules and schedules;
+  `tasks.Store` is its own interface on the same types, so `store.Store` did not
+  have to be widened a fifth time (**KB-19**).
+- **No module reports task status yet.** Until one does, the `tasks` table stays
+  empty on any normal deployment.
+- **There is no tasks API.** With `pgstore` a task is read with `SELECT`; with
+  `memstore` there is no way to see one at all. The query worth having is
+  `SELECT module_id, status, count(*) FROM tasks GROUP BY module_id, status`.
+- A task's `error` is only ever set on `failed`. Any other status clears it, so a
+  task that reads `running` is never carrying the previous attempt's reason —
+  and a long message is truncated to 4 KiB rather than the write being refused.
+- **Nothing reaps a task.** A module that dies mid-job leaves its task `running`
+  for ever; nothing sweeps and nothing marks it stale. If tasks matter to you,
+  alert on `status='running' AND updated_at < now() - interval '…'` rather than
+  expecting Core to notice.
+- **A task transition publishes nothing on the bus**, so no rule can react to a
+  job failing. That is intentional for now (an event per status change is four
+  events per job on a chatty module) and it is the first thing anyone will want;
+  `docs/ROADMAP.md` part 5.
+- With `memstore` the cap is `DefaultMaxTasks` (10,000) and it evicts **finished
+  tasks only**. A Core holding 10,000 simultaneously unfinished jobs grows rather
+  than dropping live work — that is deliberate, and it is also the honest symptom
+  of a module that stopped reporting completion. Nothing logs when it happens.
 
 **Secrets**
 
