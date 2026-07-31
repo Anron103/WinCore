@@ -8,11 +8,29 @@ services:
     ports:
       - "5432:5432"
     volumes:
-      # Anything here runs once, automatically, on first container init —
-      # standard behavior of the official postgres image, not something
-      # NexusCore has to do itself. That's what the README's "About
-      # pgstore" note means by "docker compose up already does this
-      # automatically."
+      # Anything here runs **once, on first container init only** — standard
+      # behavior of the official postgres image, not something NexusCore has to
+      # do itself.
+      #
+      # Read "on first init only" literally, because it is the sharp edge. The
+      # image runs this directory when its data directory is *empty*, and the
+      # named volume below survives `docker compose down`. So a migration added
+      # after you first ran compose — 0004_schedules.sql and 0005_tasks.sql are
+      # the live examples — will **never** be applied by pulling and
+      # restarting. You get a running Postgres missing its newest table, and
+      # (for tasks) no boot failure to tell you.
+      #
+      # To apply what a running database is missing:
+      #   for f in deploy/migrations/*.sql; do
+      #     psql "$NEXUSCORE_DATABASE_URL" -f "$f"
+      #   done
+      # Every file is idempotent (CREATE TABLE / CREATE INDEX IF NOT EXISTS),
+      # so re-running the whole set is safe.
+      #
+      # To start over instead: `docker compose down -v` (the -v drops the
+      # volume) and then `up`, which re-runs everything here. That destroys the
+      # data, which is fine for the dev database this file describes and is why
+      # it is only offered here. docs/KNOWN_BUGS.md KB-32.
       - ./migrations:/docker-entrypoint-initdb.d
       - nexuscore-postgres-data:/var/lib/postgresql/data
     healthcheck:

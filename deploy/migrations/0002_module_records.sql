@@ -1,7 +1,8 @@
 -- 0002_module_records.sql — the module_records table backing
 -- store.SaveRecord / store.ListRecords (and CoreService.SaveRecord /
--- ListRecords over gRPC). Run after 0001_init.sql; docker compose picks up
--- every file in this directory automatically, or by hand:
+-- ListRecords over gRPC). Run after 0001_init.sql; docker compose applies this
+-- only when it creates the database for the first time (see the note at the
+-- foot of this file), so on any database that already exists, run it by hand:
 --
 --   psql "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0002_module_records.sql
 --
@@ -26,3 +27,12 @@ CREATE INDEX IF NOT EXISTS module_records_created_at_idx ON module_records (crea
 -- Note: the Sync Manager (§7) will later add sync_scope / updated_at columns
 -- for module-scoped replication. They're intentionally omitted here — nothing
 -- in this part reads them, and they arrive with the part that actually syncs.
+
+-- Why "only when it creates the database for the first time": the compose file
+-- mounts this directory at /docker-entrypoint-initdb.d, and the official
+-- postgres image runs that directory **only when its data directory is empty**.
+-- deploy/docker-compose.dev.yml keeps the data in a named volume
+-- (nexuscore-postgres-data) that survives `docker compose down`, so the second
+-- and every later `up` skips this directory entirely. A developer who ran
+-- compose before a migration existed does not get it by pulling and restarting;
+-- they get a Core whose newest table is missing. docs/KNOWN_BUGS.md KB-32.

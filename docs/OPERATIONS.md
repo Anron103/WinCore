@@ -173,18 +173,36 @@ the module yourself, or point Core at that address. The check harnesses
 
 **Events and records**
 
-- Default is `memstore`: **nothing survives a restart**, and it is
-  **unbounded** — `SaveEvent` appends forever, with no cap and no eviction. A
-  long-running Core with a chatty module is a slow memory leak by design.
-  `ListEvents` also copies and sorts the whole history on every call, so
-  `/api/v1/events` gets slower as it grows.
+- Default is `memstore`: **nothing survives a restart**, and it holds at most
+  `DefaultMaxEvents` (10,000) events, evicting oldest-first once that is
+  reached. It is **not** unbounded — that was true before **KB-5** and this
+  paragraph described it for several plans after it stopped being true. What
+  matters operationally is the other side of the cap: a busy Core **silently
+  loses the oldest history**, and `Evicted()` is the only thing that says how
+  much. A Core that needs complete history needs `pgstore`.
+- `ListEvents` copies and sorts the whole history on every call, so
+  `/api/v1/events` costs more as the store fills — now bounded by the cap
+  rather than growing forever.
 - `NEXUSCORE_DATABASE_URL` switches to `pgstore`. **`pgstore.Open` does not run
   migrations** — apply `deploy/migrations/0001_init.sql`,
-  `0002_module_records.sql` *and* `0003_rules.sql` yourself first, or Core
-  exits at boot. `0004_schedules.sql` is needed only with the scheduler on;
-  `0005_tasks.sql` is needed only once a module reports task status, and its
-  absence is not a boot failure.
-- `?limit=` that is not a positive integer means "no limit", by design.
+  `0002_module_records.sql` and `0003_rules.sql` yourself first.
+  **Be precise about when a missing table bites, because it is not at boot.**
+  `Open` connects and pings; it touches no table. So a Core against a database
+  with *no* migrations at all still boots, still serves, and still answers
+  `/healthz` with `200` — and fails on the first `GET /api/v1/events`. The two
+  exceptions are the components that load at startup:
+  `NEXUSCORE_RULES_ENABLED` without `0003_rules.sql`, and
+  `NEXUSCORE_SCHEDULER_ENABLED` without `0004_schedules.sql`, each of which is a
+  real boot failure with a message naming the file. `0005_tasks.sql` is needed
+  only once a module reports task status, and its absence is neither a boot
+  failure nor visible until then.
+- **`?limit=` on `/api/v1/events` defaults to 100, and anything that is not a
+  positive integer silently becomes 100 as well** — `limit=0`, `limit=-1`,
+  `limit=abc` and an overflowing number all return 100, not the whole history.
+  This contradicts `store.Store` and `proto/module.proto`, which both define
+  `limit <= 0` as "no limit"; the HTTP layer is the one that differs, and it
+  differs *silently*. To read more than 100 events, ask for a number:
+  `?limit=10000`. **KB-31**.
 - `SaveRecord`/`ListRecords` are implemented and unit-tested but **no module
   uses them**. The first plan that needs durable module state is the one that
   will discover whatever is wrong with them.
@@ -202,9 +220,15 @@ the module yourself, or point Core at that address. The check harnesses
 - With `memstore` the rule set is **empty at every boot** — a rule is
   configuration, and `memstore` loses it with everything else. Rules in
   production means `pgstore`.
-- **There is no rules API.** Rules are written with SQL against the `rules`
-  table, and picked up when Core restarts, when something calls `Reload()`
-  (nothing does yet), or on `NEXUSCORE_RULES_RELOAD_INTERVAL` if it is set.
+- **There is a rules API**, and it is the normal way to write one:
+  `GET/POST/PUT/DELETE /api/v1/rules` plus `GET /api/v1/rules/budget`, all
+  behind the admin token. Every write calls `Engine.Reload()` before it
+  answers, so a rule takes effect at a known moment rather than within a
+  polling window. This paragraph used to say the opposite — it was written
+  before Plan I closed **KB-1** and was not revisited; `smoke-test.sh` has
+  exercised these routes since. SQL against the `rules` table still works and
+  is picked up on restart or on `NEXUSCORE_RULES_RELOAD_INTERVAL`, which is
+  what a deployment writing rules straight into Postgres needs.
 - The startup log line says how many loaded:
   `msg="rules: engine started" rules=1 max_chain_depth=3 reload_interval=30s`.
   A rule the store holds but that fails validation is logged and skipped, not

@@ -34,6 +34,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -75,6 +76,10 @@ func main() {
 		{"KB-21", "FIXED", "a config error is not prefixed twice", checkSinglePrefix},
 		{"KB-9", "OPEN", "nothing stops two watchers being pointed at one folder", checkOverlapUnchecked},
 		{"KB-12", "OPEN", "the webhook route still requires the admin token", checkWebhookNeedsToken},
+		{"KB-29", "FIXED", "autotest.sh gives each run its own output file", checkAutotestOutputPerRun},
+		{"KB-30", "FIXED", "the rules API exists, so OPERATIONS.md may not say otherwise", checkRulesAPIDocumented},
+		{"KB-30", "FIXED", "pgstore.Open touches no table, so a missing one is not a boot failure", checkOpenTouchesNoTable},
+		{"KB-31", "OPEN", "a non-positive ?limit= silently becomes 100, not 'no limit'", checkLimitSilentlyDefaults},
 	}
 
 	var failed int
@@ -112,6 +117,187 @@ var notChecked = []struct{ ref, why string }{
 	{"KB-16", "needs a real PostgreSQL"},
 	{"KB-17", "losing the secrets key is a property, not a defect"},
 	{"KB-20", "duplication is a design finding, not a runtime behaviour"},
+	{"KB-32", "needs Docker and a pre-existing postgres volume; the mechanism is the image's, and the fix was to the documentation and the compose file"},
+}
+
+// ------------------------------------------------------------ KB-29, KB-30
+
+// checkAutotestOutputPerRun asserts that autotest.sh no longer sends every
+// step's output to one fixed path.
+//
+// It is a grep rather than a run of the suite, because the defect is a property
+// of the script's text: a fixed /tmp path is unsafe whether or not this
+// particular machine happens to trip over it, and reproducing the trip needs a
+// second user or a stale root-owned file. What can be asserted here is that the
+// shared name is gone and that a per-run one replaced it.
+func checkAutotestOutputPerRun() error {
+	src, err := os.ReadFile(repoFile("autotest.sh"))
+	if err != nil {
+		return fmt.Errorf("read autotest.sh: %w", err)
+	}
+	body := string(src)
+
+	// The old fixed path, anywhere outside the comment explaining its removal.
+	for i, line := range strings.Split(body, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
+		}
+		if strings.Contains(line, "/tmp/autotest.out") {
+			return fmt.Errorf("autotest.sh:%d still redirects to the shared /tmp/autotest.out: %s",
+				i+1, strings.TrimSpace(line))
+		}
+	}
+	if !strings.Contains(body, `OUT="$(mktemp`) {
+		return errors.New("autotest.sh no longer uses /tmp/autotest.out but does not create a per-run mktemp file either")
+	}
+	if !strings.Contains(body, `trap 'rm -f "$OUT"'`) {
+		return errors.New("autotest.sh creates a per-run output file but never removes it")
+	}
+	return nil
+}
+
+// checkRulesAPIDocumented is KB-30's mechanism rather than one of its
+// instances: OPERATIONS.md said "there is no rules API" for three plans after
+// there was one. Nothing tests prose, which is why it rotted, so this asserts
+// the two halves against each other — the routes exist, and the document does
+// not deny it.
+func checkRulesAPIDocumented() error {
+	server := repoFile("core/internal/api/server.go")
+	src, err := os.ReadFile(server)
+	if err != nil {
+		return fmt.Errorf("read server.go: %w", err)
+	}
+	if !strings.Contains(string(src), `mux.HandleFunc("POST /api/v1/rules"`) {
+		// The claim would be true again; the register should say so.
+		return errors.New("the rules API routes are gone, so KB-30's correction is now itself wrong")
+	}
+
+	ops, err := os.ReadFile(repoFile("docs/OPERATIONS.md"))
+	if err != nil {
+		return fmt.Errorf("read OPERATIONS.md: %w", err)
+	}
+	for _, claim := range []string{"There is no rules API", "no rules API"} {
+		if strings.Contains(string(ops), claim) {
+			return fmt.Errorf("OPERATIONS.md still claims %q while core/internal/api registers the routes", claim)
+		}
+	}
+	return nil
+}
+
+// checkOpenTouchesNoTable is the other half of KB-30 that can be checked
+// without PostgreSQL: the claim was that a missing migration means Core "exits
+// at boot", and the reason it does not is that pgstore.Open runs a connect and
+// a ping and nothing else. Reading the source is the only way to assert that
+// here — an actual boot needs a database — but it is the assertion that matters,
+// because the claim was about what Open does, not about what Postgres says.
+func checkOpenTouchesNoTable() error {
+	src, err := os.ReadFile(repoFile("core/internal/store/pgstore/pgstore.go"))
+	if err != nil {
+		return fmt.Errorf("read pgstore.go: %w", err)
+	}
+	body := string(src)
+	start := strings.Index(body, "func Open(")
+	if start < 0 {
+		return errors.New("pgstore.Open not found")
+	}
+	end := strings.Index(body[start:], "\n}\n")
+	if end < 0 {
+		return errors.New("could not delimit pgstore.Open")
+	}
+	open := body[start : start+end]
+
+	if !strings.Contains(open, "PingContext") {
+		return errors.New("pgstore.Open no longer pings, so the boot behaviour KB-30 describes has changed")
+	}
+	for _, q := range []string{"SELECT", "INSERT", "CREATE", "QueryContext", "ExecContext"} {
+		if strings.Contains(open, q) {
+			return fmt.Errorf("pgstore.Open now issues %s — a missing table may be a boot failure after all, "+
+				"and KB-30's correction needs revisiting", q)
+		}
+	}
+	return nil
+}
+
+// ------------------------------------------------------------------ KB-31
+
+// checkLimitSilentlyDefaults asserts the defect is still real: a ?limit= that
+// is not a positive integer is replaced by the default of 100 with no
+// indication, while store.Store and proto/module.proto both define limit <= 0
+// as "no limit".
+//
+// It seeds more than 100 events on purpose. Below that the two behaviours are
+// indistinguishable, which is exactly why the manual procedure in TESTING.md
+// §12.5 confirmed the wrong answer for as long as it did.
+func checkLimitSilentlyDefaults() error {
+	mgr := newManager()
+	srv, st := testServer(mgr, context.Background())
+
+	const total = 150
+	for i := 0; i < total; i++ {
+		if err := st.SaveEvent(context.Background(), eventbus.Event{
+			ID: fmt.Sprintf("kb31-%d", i), Topic: "kb31.seed", CreatedAt: time.Now().UTC(),
+		}); err != nil {
+			return fmt.Errorf("seed: %w", err)
+		}
+	}
+
+	count := func(query string) (int, error) {
+		body, code := doJSON(srv.Handler(), http.MethodGet, "/api/v1/events?"+query, "")
+		if code != http.StatusOK {
+			return 0, fmt.Errorf("GET ?%s -> %d", query, code)
+		}
+		var got []eventbus.Event
+		if err := json.Unmarshal([]byte(body), &got); err != nil {
+			return 0, fmt.Errorf("GET ?%s: %w", query, err)
+		}
+		return len(got), nil
+	}
+
+	// The defect: each of these is documented as "no limit" somewhere and
+	// answers 100.
+	for _, q := range []string{"limit=0", "limit=-1", "limit=abc", "limit=99999999999999999999"} {
+		n, err := count(q)
+		if err != nil {
+			return err
+		}
+		if n != 100 {
+			return fmt.Errorf("?%s returned %d events; KB-31 says it silently returns 100. "+
+				"If this is now %d because the limit is honoured, the defect is fixed and KB-31 needs updating",
+				q, n, total)
+		}
+	}
+
+	// And the workaround KB-31 and OPERATIONS.md tell an operator to use.
+	n, err := count("limit=10000")
+	if err != nil {
+		return err
+	}
+	if n != total {
+		return fmt.Errorf("?limit=10000 returned %d events, want %d — the documented workaround does not work", n, total)
+	}
+	return nil
+}
+
+// repoFile resolves a repo-relative path from the directory defectcheck is run
+// in. autotest.sh runs it from the repo root; `go run` from anywhere else walks
+// up until it finds go.work, so the checks that read source files work either
+// way rather than failing with a confusing "no such file".
+func repoFile(rel string) string {
+	dir, err := os.Getwd()
+	if err != nil {
+		return rel
+	}
+	for i := 0; i < 8; i++ {
+		if _, err := os.Stat(dir + "/go.work"); err == nil {
+			return dir + "/" + rel
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return rel
 }
 
 // ------------------------------------------------------------------ KB-4

@@ -1,7 +1,8 @@
 -- 0004_schedules.sql — the schedules table backing scheduler.Store
 -- (core/internal/scheduler), Plan J's time-based trigger. Run after
--- 0003_rules.sql; docker compose picks up every file in this directory
--- automatically, or by hand:
+-- 0003_rules.sql; docker compose applies this only when it creates the
+-- database for the first time (see the note at the foot of this file), so on any
+-- database that already exists, run it by hand:
 --
 --   psql "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0004_schedules.sql
 --
@@ -43,3 +44,9 @@ CREATE TABLE IF NOT EXISTS schedules (
 -- other one anybody would want. A schedules table is configuration: a handful
 -- of rows, not millions.
 CREATE INDEX IF NOT EXISTS schedules_created_at_idx ON schedules (created_at);
+
+-- On "docker compose applies this only when it creates the database for the
+-- first time": the image runs /docker-entrypoint-initdb.d only when its data
+-- directory is empty, and compose keeps the data in a named volume that
+-- survives `docker compose down`. See the foot of 0002_module_records.sql, and
+-- docs/KNOWN_BUGS.md KB-32 for the upgrade command.

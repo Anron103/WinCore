@@ -59,6 +59,10 @@ Ordered by how much they block the system doing what it was built for.
 | [KB-26](#kb-26) | The keyring secrets list only shows keys written through the API | **BY DESIGN** | n/a |
 | [KB-27](#kb-27) | Message length is not pre-validated in either chat module | **OPEN, MINOR** | costs one request |
 | [KB-28](#kb-28) | AI token usage is discarded, so no spend cap can be denominated in money | **OPEN** | blocks a real budget |
+| [KB-29](#kb-29) | `autotest.sh` failed a green tree and blamed another run's output | **FIXED** | reproduced live, then `defectcheck` |
+| [KB-30](#kb-30) | `OPERATIONS.md` described a Core that had not existed for three plans | **FIXED** | `defectcheck` ×2 |
+| [KB-31](#kb-31) | `?limit=` silently returns 100 while three other places promise "no limit" | **PARTLY FIXED** | `defectcheck` |
+| [KB-32](#kb-32) | Migrations added after the first `docker compose up` are never applied | **FIXED** (docs) | not checked — needs Docker |
 
 ---
 
@@ -1332,6 +1336,316 @@ absent. That is still far better than what exists.
 
 ---
 
+## KB-29
+### `autotest.sh` failed a green tree and printed another run's output as the reason
+
+**Status: FIXED.**
+
+**Symptom.** Every step of the suite reports `FAIL`, and the diagnostic printed
+under each failure is output from a *different* check, or from a previous run.
+The commands themselves pass when run by hand.
+
+**Reproduce.** Leave behind an `/tmp/autotest.out` this user cannot write — a
+run by another user on a shared box, a root-owned leftover from a container, or
+just:
+
+```bash
+printf 'PASS: notepadpp module honours the contract\n' > /tmp/autotest.out
+chmod 444 /tmp/autotest.out
+./autotest.sh
+```
+
+Observed, with `go vet` exiting 0 when run directly:
+
+```
+== 2. go vet ==
+/path/autotest.sh: line 81: /tmp/autotest.out: Permission denied
+FAIL  go vet nexuscore/core/...
+      PASS: notepadpp module honours the contract
+```
+
+**Why.** `autotest.sh` was careful with its build directories — every step used
+`BINDIR="$(mktemp -d)"` — and then sent all 68 output redirections to one fixed
+path, `/tmp/autotest.out`. When the redirect is refused, the shell never runs
+the command, `run()` sees a non-zero status and calls `bad`, and the `sed` that
+prints the diagnostic reads whatever is already in the file. The suite is
+reporting on a file it did not write.
+
+Two runs at once produce the same class of failure without any permission
+problem: each overwrites the other's evidence, so a real failure gets explained
+by an unrelated step's output. Nothing in the script notices, because a
+redirection failure is a property of the shell's line, not of the command.
+
+**The fix.** One `mktemp` per run, with a trap:
+
+```bash
+OUT="$(mktemp "${TMPDIR:-/tmp}/autotest.XXXXXXXX")" || exit 1
+trap 'rm -f "$OUT"' EXIT INT TERM
+```
+
+and every `/tmp/autotest.out` replaced by `"$OUT"`.
+
+**Why it works.** It removes the sharing, which is the whole defect — the file
+cannot be another user's, cannot be left over, and cannot be a concurrent run's,
+because it did not exist before this run started. `mktemp` also *fails loudly*
+if the temp directory is unusable, so the one remaining way to lose the output
+file now stops the suite with a message instead of failing sixteen steps with
+someone else's text. Honouring `TMPDIR` means a sandbox with a private temp
+directory works without a workaround.
+
+**Why it was not caught sooner.** On a single-user machine that never crashes
+mid-run, the fixed path is *indistinguishable from correct*: the file is created
+on first use, overwritten by every step, and nobody else ever touches it. The
+failure needs a second user, a stale root-owned file, or two concurrent runs —
+none of which happens on the laptop where the suite is normally run. It was
+found by running the suite as a different user against a `/tmp` that already had
+the file in it.
+
+**Where the fix fails, and the mitigation.**
+
+- **A read-only or full `TMPDIR` still stops the suite** — but now at the first
+  line, with `autotest: could not create a temporary file in …`, rather than
+  sixteen steps later. *Mitigation:* that is the intended behaviour; set
+  `TMPDIR` to somewhere writable.
+- **`trap … EXIT` does not run on `SIGKILL`**, so a `kill -9` leaks one file.
+  *Mitigation:* it is a uniquely-named zero-to-few-KB file in the temp
+  directory, which is exactly what temp directories are cleaned for — and,
+  unlike the old fixed name, a leaked one cannot poison the next run.
+- **The suite's *other* temp usage is unchanged.** Each step still does
+  `BINDIR="$(mktemp -d)"` and `rm -rf` it on the happy path only, so an
+  interrupted run leaks a build directory. *Mitigation:* separate defect, same
+  shape, and the trap is now the obvious place to fix it when someone cares.
+
+**Refuse.** Adding `rm -f /tmp/autotest.out` at the top of the script. It does
+not help — the file that cannot be written also cannot be unlinked from a sticky
+`/tmp` you do not own — and it makes two concurrent runs worse, not better, by
+having each delete the other's file mid-run.
+
+---
+
+## KB-30
+### `OPERATIONS.md` described a Core that had not existed for three plans
+
+**Status: FIXED.**
+
+**Symptom.** The document an operator is told to read for day-to-day running
+contradicted the code, the other documents, and `defectcheck`, in the same
+section.
+
+**Reproduce.** Read `docs/OPERATIONS.md` §4 against the code:
+
+| §4 claimed | Actually |
+| --- | --- |
+| `memstore` is "**unbounded** — no cap and no eviction" | `DefaultMaxEvents` = 10,000, evicts oldest-first (**KB-5**, *FIXED*, asserted by `defectcheck`) |
+| "**There is no rules API.**" | Five routes in `core/internal/api/rules.go`, registered in `server.go`, exercised by `smoke-test.sh`, and `SETUP.md` tells you to use them |
+| "when something calls `Reload()` (**nothing does yet**)" | `reloadRules` is called after every rules-API write, in three places |
+| missing `0002`/`0003` means "Core **exits at boot**" | `pgstore.Open` connects and pings and touches no table; a Core with *no* migrations boots, serves and answers `/healthz` 200, then fails on the first `GET /api/v1/events` |
+
+```bash
+grep -n 'api/v1/rules' core/internal/api/server.go   # five routes
+grep -rn 'reloadRules' core/internal/api/rules.go    # three call sites
+grep -n 'no rules API' docs/OPERATIONS.md            # the claim
+```
+
+**Why.** Every one of these was true when written. `memstore` really was
+unbounded until KB-5; there really was no rules API until Plan I closed KB-1.
+The sentences were never revisited, because a merge updates the *plan's* section
+of `REFERENCE.md` and adds a `ROADMAP.md` part — there is no step that asks
+"which existing paragraph does this make false?". `KNOWN_BUGS.md` is executable
+and stayed right; the prose around it drifted.
+
+The boot-fatality claim is a different error: an over-generalisation from the
+two components that *do* load at startup (the rule engine and the scheduler,
+which really do fail boot without `0003` and `0004`) to the store, which does
+not.
+
+**The fix.** Correct each claim against the code, and state what the operator
+actually needs to know in place of the old sentence — for `memstore` that is not
+"it is bounded now" but "it **silently drops the oldest history** at 10,000, and
+`Evicted()` is the only thing that says how much."
+
+**Why it works.** The replacement text is falsifiable in the same way the
+original was, and each entry names the KB or the file that makes it checkable,
+so the next person to read it can re-run the check rather than trust the prose.
+
+**Why it was not caught sooner.** Nothing tests prose. `defectcheck` executes
+`KNOWN_BUGS.md` and is the reason that file is trustworthy; `OPERATIONS.md`,
+`SETUP.md` and `TESTING.md` have no equivalent, and a claim there can be false
+for as long as nobody re-derives it.
+
+**Where the fix fails, and the mitigation.**
+
+- **This corrects the instances found, not the mechanism.** The next merge can
+  falsify a paragraph the same way. *Mitigation:* the real fix is a merge
+  checklist item — "grep the prose docs for the behaviour this plan changed" —
+  and, better, moving the falsifiable claims into `defectcheck` where they can
+  fail the build. Two of the four here are now checked (see KB-31 and
+  `defectcheck`'s `KB-30` case).
+- **A doc check cannot cover claims needing PostgreSQL**, which is exactly the
+  boot-fatality row. *Mitigation:* `defectcheck` reports it `NOT CHECKED` with
+  the reason, the convention this file already uses.
+
+**Refuse.** Deleting the paragraphs instead of correcting them. The operational
+facts underneath — history *is* lost, migrations *are* manual — are real and
+still need saying; it is the specifics that rotted.
+
+---
+
+## KB-31
+### `?limit=` silently returns 100 while three other places promise "no limit"
+
+**Status: PARTLY FIXED.** The documentation is corrected. The silent
+substitution is **OPEN, by decision**.
+
+**Symptom.** `GET /api/v1/events?limit=0` returns 100 events, not the full
+history. So do `limit=-1`, `limit=abc` and an overflowing number. Nothing in the
+response says it was truncated.
+
+**Reproduce.** Against a store holding more than 100 events:
+
+```
+limit=-1                         status=200 -> 100 events
+limit=0                          status=200 -> 100 events
+limit=abc                        status=200 -> 100 events
+limit=99999999999999999999       status=200 -> 100 events
+limit=5&limit=9                  status=200 ->   5 events
+limit=10000                      status=200 -> 150 events
+```
+
+**Why.** `handleListEvents` sets `limit := 100` and only overwrites it when
+`strconv.Atoi` succeeds *and* returns a positive number. Everything else falls
+through to the default. Meanwhile `store.Store.ListEvents`, `ListRecords` and
+`proto/module.proto` all document `limit <= 0` as "no limit", and both
+`OPERATIONS.md` and `TESTING.md` §12.5 restated the store's contract as though
+it were the HTTP one. The layers disagree, and the HTTP layer disagrees
+*silently* — a caller that asks for everything is given 100 with a `200`.
+
+**Why it survived.** The manual procedure that was supposed to catch it could
+not. `TESTING.md` §12.5 ran those queries against a freshly started Core, and
+below 100 events the two behaviours are identical — `limit=0` returns every
+event there is, and the wrong claim looks confirmed. Demonstrated:
+
+```
+store has  50 events; ?limit=0 returned  50 -> doc LOOKS true
+store has 250 events; ?limit=0 returned 100 -> doc IS FALSE
+```
+
+§12.5 now seeds 150 events before asking.
+
+**The fix, in two halves.**
+
+*Done:* both documents now state the real behaviour, and `defectcheck` asserts
+it, so the prose cannot drift back.
+
+*Not done:* rejecting a malformed `limit` with `400` instead of substituting
+100. A client that sends `limit=abc` has a bug, and answering `200` with a
+plausible-looking body hides it.
+
+**Why the second half would work, and why it is not implemented.** It would work
+because silently discarding a caller's explicit parameter is the actual defect —
+the value 100 is a fine default, but it should not be the answer to input that
+was *meant* to say something else. It is not implemented because it is a
+breaking change to a shipped API contract, and this is a defect sweep rather
+than a versioning decision. `limit=0` is the sharp case: the store layer defines
+it as "no limit", so a caller could reasonably be sending it *deliberately*, and
+turning it into a `400` would break a caller that is arguably right while
+"fixing" one that is arguably wrong. Making `limit=0` mean "no limit" instead is
+worse — an unbounded response is a footgun, which is presumably why the default
+exists.
+
+**Where that fix will fail, and the mitigation.**
+
+- **`limit=0` is ambiguous between the two contracts.** *Mitigation:* pick one
+  and write it into `store.Store` as well, so there is one meaning; the
+  defensible choice is that HTTP has a maximum page size and `limit=0` means
+  "the default", stated rather than implied.
+- **A `400` can break a client that currently works.** *Mitigation:* the only
+  in-repo client (`web/src/api/client.js`) always sends a positive integer, and
+  `smoke-test.sh` sends none — so the blast radius inside this repo is zero, and
+  the change belongs in whatever release note covers the next API change.
+- **Correcting the docs does not stop the truncation.** *Mitigation:* that is
+  the point of leaving this PARTLY FIXED; an operator who now knows to write
+  `?limit=10000` gets what they wanted today.
+
+**Refuse.** Raising the default to something large so the problem "goes away".
+That trades a visible cap for an unbounded response and does nothing about the
+silence, which is the part that matters.
+
+---
+
+## KB-32
+### Migrations added after your first `docker compose up` are never applied, and the files said they were
+
+**Status: FIXED** (documentation and the compose file). The mechanism is
+Postgres's and is not ours to change.
+
+**Symptom.** A developer using `deploy/docker-compose.dev.yml` pulls a branch
+that adds a migration, restarts, and the new table is not there. With
+`0004_schedules.sql` this is a boot failure naming the file; with
+`0005_tasks.sql` it is silent until a module reports a task.
+
+**Reproduce.**
+
+```bash
+docker compose -f deploy/docker-compose.dev.yml up -d   # creates the volume, runs 0001..0003
+git pull                                                # 0004, 0005 arrive
+docker compose -f deploy/docker-compose.dev.yml down
+docker compose -f deploy/docker-compose.dev.yml up -d
+psql "$NEXUSCORE_DATABASE_URL" -c '\dt'                 # no schedules, no tasks
+```
+
+**Why.** The compose file mounts `./migrations` at
+`/docker-entrypoint-initdb.d`, and the official `postgres` image runs that
+directory **only when its data directory is empty**. The data lives in the named
+volume `nexuscore-postgres-data`, which survives `docker compose down`. So the
+directory is read exactly once, on the very first `up`, and every migration
+added afterwards is skipped forever.
+
+What made this a defect rather than a property of Postgres is that four
+migration files told the reader the opposite — *"docker compose picks up every
+file in this directory automatically"* — with no qualifier. That sentence was
+written when `0002` was the newest file and there was no "afterwards" yet, and
+it was copied forward into `0003`, `0004` and `0005`.
+
+**The fix.** Say when it applies, and give the command for when it does not.
+Every migration file's header now reads "docker compose applies this only when
+it creates the database for the first time"; `0002_module_records.sql` carries
+the full explanation and the others point at it; and the compose file itself
+carries the upgrade recipe at the mount point where someone will actually see
+it:
+
+```bash
+for f in deploy/migrations/*.sql; do psql "$NEXUSCORE_DATABASE_URL" -f "$f"; done
+```
+
+**Why it works.** Every migration in this repo is idempotent — `CREATE TABLE IF
+NOT EXISTS`, `CREATE INDEX IF NOT EXISTS` — so re-running the whole directory is
+safe and needs no bookkeeping about which have run. That makes the recipe a
+single copyable line rather than a procedure, which is what gets used.
+
+**Why it was not caught sooner.** Whoever added `0004` and `0005` ran them by
+hand with `psql`, because that is what the second half of the same sentence
+tells you to do. The automatic path is only exercised by someone bringing a
+database up from nothing, and for them it works perfectly.
+
+**Where the fix fails, and the mitigation.**
+
+- **It is still a manual step, which is KB-16.** *Mitigation:* none here; this
+  entry makes the documentation honest, and KB-16 is the entry for making the
+  step unnecessary. When a migration runner exists this whole class disappears.
+- **`docker compose down -v` re-runs everything and destroys the data.**
+  *Mitigation:* offered only for the dev database this compose file describes,
+  and labelled as destructive at the point it is offered.
+- **A non-idempotent migration would break the loop.** *Mitigation:* all five
+  are idempotent today; the convention is now stated at the foot of
+  `0002_module_records.sql`, and it is cheap to keep.
+
+**Refuse.** Removing the `/docker-entrypoint-initdb.d` mount because it is
+"misleading". It is the thing that makes a first-time setup work with one
+command, and the problem was the sentence describing it, not the mount.
+
+---
+
 ## Where these came from
 
 | Source | What it contributed |
@@ -1343,6 +1657,7 @@ absent. That is still far better than what exists.
 | Module READMEs | KB-22 through KB-28 — the *Known limits* sections, which were never in this register |
 | `web/README.md` | KB-26 |
 | This sweep | Fixes and regression checks for KB-1..KB-8, KB-13, KB-14, KB-18, KB-19, KB-21; `defectcheck` |
+| The Plan K sweep | KB-29 through KB-32 — the test harness, the compose migrations, and two documents that had drifted away from the code they describe |
 
 The originals are kept at the repo root as history. `AUDIT.md` in particular is
 explicitly scoped "as of the Plan D merge" and its counts are stale by design —

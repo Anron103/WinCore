@@ -58,6 +58,24 @@ set -u
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 
+# Every step captures its command's output here, and the file is per-run.
+#
+# It used to be one fixed path under /tmp, which fails in a way that is
+# worse than failing: on a shared machine, or with a leftover from a run by
+# another user (or by root, or by a container), the redirect is refused, the
+# command never runs, the step is reported FAIL — and the diagnostic printed
+# underneath it is *the previous run's output*. A green tree reads as broken and
+# then lies about why. Two runs at once produce the same thing non-
+# deterministically, each overwriting the other's evidence.
+#
+# mktemp makes the name unique per run and the trap removes it on any exit path,
+# including Ctrl+C. docs/KNOWN_BUGS.md KB-29.
+OUT="$(mktemp "${TMPDIR:-/tmp}/autotest.XXXXXXXX")" || {
+  echo "autotest: could not create a temporary file in ${TMPDIR:-/tmp}" >&2
+  exit 1
+}
+trap 'rm -f "$OUT"' EXIT INT TERM
+
 PKGS="nexuscore/core/... nexuscore/proto/... nexuscore/modules/ping/... nexuscore/modules/discord/... nexuscore/modules/telegram/... nexuscore/modules/ai/... nexuscore/modules/obsidian/... nexuscore/modules/notepadpp/..."
 FMT_DIRS="core proto modules"
 
@@ -78,7 +96,7 @@ step() { echo; echo "== $1 =="; }
 
 run() { # run "name" cmd...
   local name="$1"; shift
-  if "$@" >/tmp/autotest.out 2>&1; then ok "$name"; else bad "$name"; sed 's/^/      /' /tmp/autotest.out; fi
+  if "$@" >"$OUT" 2>&1; then ok "$name"; else bad "$name"; sed 's/^/      /' "$OUT"; fi
 }
 
 step "1. gofmt"
@@ -99,15 +117,15 @@ run "go test $PKGS" go test $PKGS
 step "5. grpc end-to-end (pingcheck)"
 BINDIR="$(mktemp -d)"
 EXE="$(go env GOEXE)"   # ".exe" on Windows, "" elsewhere — Go's spawner needs it
-if go build -o "$BINDIR/ping$EXE" nexuscore/modules/ping >/tmp/autotest.out 2>&1 \
-   && go build -o "$BINDIR/pingcheck$EXE" nexuscore/core/cmd/pingcheck >>/tmp/autotest.out 2>&1; then
-  if "$BINDIR/pingcheck$EXE" -ping "$BINDIR/ping$EXE" >/tmp/autotest.out 2>&1; then
-    ok "pingcheck end-to-end"; grep -E '^(bus|store|module|PASS)' /tmp/autotest.out | sed 's/^/      /'
+if go build -o "$BINDIR/ping$EXE" nexuscore/modules/ping >"$OUT" 2>&1 \
+   && go build -o "$BINDIR/pingcheck$EXE" nexuscore/core/cmd/pingcheck >>"$OUT" 2>&1; then
+  if "$BINDIR/pingcheck$EXE" -ping "$BINDIR/ping$EXE" >"$OUT" 2>&1; then
+    ok "pingcheck end-to-end"; grep -E '^(bus|store|module|PASS)' "$OUT" | sed 's/^/      /'
   else
-    bad "pingcheck end-to-end"; sed 's/^/      /' /tmp/autotest.out
+    bad "pingcheck end-to-end"; sed 's/^/      /' "$OUT"
   fi
 else
-  bad "pingcheck build"; sed 's/^/      /' /tmp/autotest.out
+  bad "pingcheck build"; sed 's/^/      /' "$OUT"
 fi
 rm -rf "$BINDIR"
 
@@ -122,15 +140,15 @@ step "6. discord module end-to-end (discordcheck)"
 # without NEXUSCORE_DATABASE_URL.
 BINDIR="$(mktemp -d)"
 EXE="$(go env GOEXE)"
-if go build -o "$BINDIR/discord$EXE" nexuscore/modules/discord >/tmp/autotest.out 2>&1 \
-   && go build -o "$BINDIR/discordcheck$EXE" nexuscore/core/cmd/discordcheck >>/tmp/autotest.out 2>&1; then
-  if "$BINDIR/discordcheck$EXE" -discord "$BINDIR/discord$EXE" >/tmp/autotest.out 2>&1; then
-    ok "discordcheck end-to-end"; grep -E '^(no-token|bogus-token|live|PASS)' /tmp/autotest.out | sed 's/^/      /'
+if go build -o "$BINDIR/discord$EXE" nexuscore/modules/discord >"$OUT" 2>&1 \
+   && go build -o "$BINDIR/discordcheck$EXE" nexuscore/core/cmd/discordcheck >>"$OUT" 2>&1; then
+  if "$BINDIR/discordcheck$EXE" -discord "$BINDIR/discord$EXE" >"$OUT" 2>&1; then
+    ok "discordcheck end-to-end"; grep -E '^(no-token|bogus-token|live|PASS)' "$OUT" | sed 's/^/      /'
   else
-    bad "discordcheck end-to-end"; sed 's/^/      /' /tmp/autotest.out
+    bad "discordcheck end-to-end"; sed 's/^/      /' "$OUT"
   fi
 else
-  bad "discordcheck build"; sed 's/^/      /' /tmp/autotest.out
+  bad "discordcheck build"; sed 's/^/      /' "$OUT"
 fi
 rm -rf "$BINDIR"
 
@@ -146,15 +164,15 @@ step "7. telegram module end-to-end (telegramcheck)"
 # that part otherwise, like step 6 does for Discord.
 BINDIR="$(mktemp -d)"
 EXE="$(go env GOEXE)"
-if go build -o "$BINDIR/telegram$EXE" nexuscore/modules/telegram >/tmp/autotest.out 2>&1 \
-   && go build -o "$BINDIR/telegramcheck$EXE" nexuscore/core/cmd/telegramcheck >>/tmp/autotest.out 2>&1; then
-  if "$BINDIR/telegramcheck$EXE" -telegram "$BINDIR/telegram$EXE" >/tmp/autotest.out 2>&1; then
-    ok "telegramcheck end-to-end"; grep -E '^(no-start|no-token|bogus-token|live|PASS)' /tmp/autotest.out | sed 's/^/      /'
+if go build -o "$BINDIR/telegram$EXE" nexuscore/modules/telegram >"$OUT" 2>&1 \
+   && go build -o "$BINDIR/telegramcheck$EXE" nexuscore/core/cmd/telegramcheck >>"$OUT" 2>&1; then
+  if "$BINDIR/telegramcheck$EXE" -telegram "$BINDIR/telegram$EXE" >"$OUT" 2>&1; then
+    ok "telegramcheck end-to-end"; grep -E '^(no-start|no-token|bogus-token|live|PASS)' "$OUT" | sed 's/^/      /'
   else
-    bad "telegramcheck end-to-end"; sed 's/^/      /' /tmp/autotest.out
+    bad "telegramcheck end-to-end"; sed 's/^/      /' "$OUT"
   fi
 else
-  bad "telegramcheck build"; sed 's/^/      /' /tmp/autotest.out
+  bad "telegramcheck build"; sed 's/^/      /' "$OUT"
 fi
 rm -rf "$BINDIR"
 
@@ -173,15 +191,15 @@ step "8. ai module end-to-end (aicheck)"
 # self-skips that part otherwise, like steps 6 and 7 do.
 BINDIR="$(mktemp -d)"
 EXE="$(go env GOEXE)"
-if go build -o "$BINDIR/ai$EXE" nexuscore/modules/ai >/tmp/autotest.out 2>&1 \
-   && go build -o "$BINDIR/aicheck$EXE" nexuscore/core/cmd/aicheck >>/tmp/autotest.out 2>&1; then
-  if "$BINDIR/aicheck$EXE" -ai "$BINDIR/ai$EXE" >/tmp/autotest.out 2>&1; then
-    ok "aicheck end-to-end"; grep -E '^(no-start|no-config|no-key|round-trip|failure|live|PASS)' /tmp/autotest.out | sed 's/^/      /'
+if go build -o "$BINDIR/ai$EXE" nexuscore/modules/ai >"$OUT" 2>&1 \
+   && go build -o "$BINDIR/aicheck$EXE" nexuscore/core/cmd/aicheck >>"$OUT" 2>&1; then
+  if "$BINDIR/aicheck$EXE" -ai "$BINDIR/ai$EXE" >"$OUT" 2>&1; then
+    ok "aicheck end-to-end"; grep -E '^(no-start|no-config|no-key|round-trip|failure|live|PASS)' "$OUT" | sed 's/^/      /'
   else
-    bad "aicheck end-to-end"; sed 's/^/      /' /tmp/autotest.out
+    bad "aicheck end-to-end"; sed 's/^/      /' "$OUT"
   fi
 else
-  bad "aicheck build"; sed 's/^/      /' /tmp/autotest.out
+  bad "aicheck build"; sed 's/^/      /' "$OUT"
 fi
 rm -rf "$BINDIR"
 
@@ -202,15 +220,15 @@ step "9. obsidian module end-to-end (obsidiancheck)"
 # that Stop leaves no module process behind.
 BINDIR="$(mktemp -d)"
 EXE="$(go env GOEXE)"
-if go build -o "$BINDIR/obsidian$EXE" nexuscore/modules/obsidian >/tmp/autotest.out 2>&1 \
-   && go build -o "$BINDIR/obsidiancheck$EXE" nexuscore/core/cmd/obsidiancheck >>/tmp/autotest.out 2>&1; then
-  if "$BINDIR/obsidiancheck$EXE" -obsidian "$BINDIR/obsidian$EXE" >/tmp/autotest.out 2>&1; then
-    ok "obsidiancheck end-to-end"; grep -E '^(no-start|no-config|watch|subfolder|write|no-echo|containment|vault-gone|clean-stop|PASS)' /tmp/autotest.out | sed 's/^/      /'
+if go build -o "$BINDIR/obsidian$EXE" nexuscore/modules/obsidian >"$OUT" 2>&1 \
+   && go build -o "$BINDIR/obsidiancheck$EXE" nexuscore/core/cmd/obsidiancheck >>"$OUT" 2>&1; then
+  if "$BINDIR/obsidiancheck$EXE" -obsidian "$BINDIR/obsidian$EXE" >"$OUT" 2>&1; then
+    ok "obsidiancheck end-to-end"; grep -E '^(no-start|no-config|watch|subfolder|write|no-echo|containment|vault-gone|clean-stop|PASS)' "$OUT" | sed 's/^/      /'
   else
-    bad "obsidiancheck end-to-end"; sed 's/^/      /' /tmp/autotest.out
+    bad "obsidiancheck end-to-end"; sed 's/^/      /' "$OUT"
   fi
 else
-  bad "obsidiancheck build"; sed 's/^/      /' /tmp/autotest.out
+  bad "obsidiancheck build"; sed 's/^/      /' "$OUT"
 fi
 rm -rf "$BINDIR"
 
@@ -234,15 +252,15 @@ step "10. notepadpp module end-to-end (notepadppcheck)"
 # module process behind.
 BINDIR="$(mktemp -d)"
 EXE="$(go env GOEXE)"
-if go build -o "$BINDIR/notepadpp$EXE" nexuscore/modules/notepadpp >/tmp/autotest.out 2>&1 \
-   && go build -o "$BINDIR/notepadppcheck$EXE" nexuscore/core/cmd/notepadppcheck >>/tmp/autotest.out 2>&1; then
-  if "$BINDIR/notepadppcheck$EXE" -notepadpp "$BINDIR/notepadpp$EXE" >/tmp/autotest.out 2>&1; then
-    ok "notepadppcheck end-to-end"; grep -E '^(no-start|no-config|watch|subfolder|write|no-echo|containment|folder-gone|clean-stop|PASS)' /tmp/autotest.out | sed 's/^/      /'
+if go build -o "$BINDIR/notepadpp$EXE" nexuscore/modules/notepadpp >"$OUT" 2>&1 \
+   && go build -o "$BINDIR/notepadppcheck$EXE" nexuscore/core/cmd/notepadppcheck >>"$OUT" 2>&1; then
+  if "$BINDIR/notepadppcheck$EXE" -notepadpp "$BINDIR/notepadpp$EXE" >"$OUT" 2>&1; then
+    ok "notepadppcheck end-to-end"; grep -E '^(no-start|no-config|watch|subfolder|write|no-echo|containment|folder-gone|clean-stop|PASS)' "$OUT" | sed 's/^/      /'
   else
-    bad "notepadppcheck end-to-end"; sed 's/^/      /' /tmp/autotest.out
+    bad "notepadppcheck end-to-end"; sed 's/^/      /' "$OUT"
   fi
 else
-  bad "notepadppcheck build"; sed 's/^/      /' /tmp/autotest.out
+  bad "notepadppcheck build"; sed 's/^/      /' "$OUT"
 fi
 rm -rf "$BINDIR"
 
@@ -263,15 +281,15 @@ step "11. rule engine end-to-end (rulescheck)"
 # notify action reaches its callback; and that Close stops evaluation.
 BINDIR="$(mktemp -d)"
 EXE="$(go env GOEXE)"
-if go build -o "$BINDIR/rulescheck$EXE" nexuscore/core/cmd/rulescheck >/tmp/autotest.out 2>&1; then
-  if "$BINDIR/rulescheck$EXE" >/tmp/autotest.out 2>&1; then
+if go build -o "$BINDIR/rulescheck$EXE" nexuscore/core/cmd/rulescheck >"$OUT" 2>&1; then
+  if "$BINDIR/rulescheck$EXE" >"$OUT" 2>&1; then
     ok "rulescheck end-to-end"
-    grep -E '^(topic-match|field-match|disabled|reload|poll|chain-depth|non-blocking|notify|clean-stop|PASS)' /tmp/autotest.out | sed 's/^/      /'
+    grep -E '^(topic-match|field-match|disabled|reload|poll|chain-depth|non-blocking|notify|clean-stop|PASS)' "$OUT" | sed 's/^/      /'
   else
-    bad "rulescheck end-to-end"; sed 's/^/      /' /tmp/autotest.out
+    bad "rulescheck end-to-end"; sed 's/^/      /' "$OUT"
   fi
 else
-  bad "rulescheck build"; sed 's/^/      /' /tmp/autotest.out
+  bad "rulescheck build"; sed 's/^/      /' "$OUT"
 fi
 rm -rf "$BINDIR"
 
@@ -300,15 +318,15 @@ step "12. scheduler end-to-end (schedulercheck)"
 # cancels every timer and the poll with nothing firing after it.
 BINDIR="$(mktemp -d)"
 EXE="$(go env GOEXE)"
-if go build -o "$BINDIR/schedulercheck$EXE" nexuscore/core/cmd/schedulercheck >/tmp/autotest.out 2>&1; then
-  if "$BINDIR/schedulercheck$EXE" >/tmp/autotest.out 2>&1; then
+if go build -o "$BINDIR/schedulercheck$EXE" nexuscore/core/cmd/schedulercheck >"$OUT" 2>&1; then
+  if "$BINDIR/schedulercheck$EXE" >"$OUT" 2>&1; then
     ok "schedulercheck end-to-end"
-    grep -E '^(fires|persisted|rule-answers|disabled|reload|poll|contained|validation|clean-stop|PASS)' /tmp/autotest.out | sed 's/^/      /'
+    grep -E '^(fires|persisted|rule-answers|disabled|reload|poll|contained|validation|clean-stop|PASS)' "$OUT" | sed 's/^/      /'
   else
-    bad "schedulercheck end-to-end"; sed 's/^/      /' /tmp/autotest.out
+    bad "schedulercheck end-to-end"; sed 's/^/      /' "$OUT"
   fi
 else
-  bad "schedulercheck build"; sed 's/^/      /' /tmp/autotest.out
+  bad "schedulercheck build"; sed 's/^/      /' "$OUT"
 fi
 rm -rf "$BINDIR"
 
@@ -339,15 +357,15 @@ step "13. task manager end-to-end (taskcheck)"
 # runs with no task ever created.
 BINDIR="$(mktemp -d)"
 EXE="$(go env GOEXE)"
-if go build -o "$BINDIR/taskcheck$EXE" nexuscore/core/cmd/taskcheck >/tmp/autotest.out 2>&1; then
-  if "$BINDIR/taskcheck$EXE" >/tmp/autotest.out 2>&1; then
+if go build -o "$BINDIR/taskcheck$EXE" nexuscore/core/cmd/taskcheck >"$OUT" 2>&1; then
+  if "$BINDIR/taskcheck$EXE" >"$OUT" 2>&1; then
     ok "taskcheck end-to-end"
-    grep -E '^(opens|advances|failure|scoping|status-req|filters|silent|PASS)' /tmp/autotest.out | sed 's/^/      /'
+    grep -E '^(opens|advances|failure|scoping|status-req|filters|silent|PASS)' "$OUT" | sed 's/^/      /'
   else
-    bad "taskcheck end-to-end"; sed 's/^/      /' /tmp/autotest.out
+    bad "taskcheck end-to-end"; sed 's/^/      /' "$OUT"
   fi
 else
-  bad "taskcheck build"; sed 's/^/      /' /tmp/autotest.out
+  bad "taskcheck build"; sed 's/^/      /' "$OUT"
 fi
 rm -rf "$BINDIR"
 
@@ -365,25 +383,30 @@ step "14. known defects (defectcheck)"
 #
 # Defects that need a real PostgreSQL, a real Windows host or a real network
 # are printed as NOT CHECKED with the reason rather than silently omitted.
+#
+# Four of the checks read repository files rather than running Core: KB-29 and
+# KB-30 are defects *in the tooling and the prose*, and the reason those two
+# rotted for as long as they did is that nothing executed them. A claim in
+# OPERATIONS.md that contradicts core/internal/api is now a failing check.
 BINDIR="$(mktemp -d)"
 EXE="$(go env GOEXE)"
-if go build -o "$BINDIR/defectcheck$EXE" nexuscore/core/cmd/defectcheck >/tmp/autotest.out 2>&1; then
-  if "$BINDIR/defectcheck$EXE" >/tmp/autotest.out 2>&1; then
-    ok "defectcheck"; grep -E '^(KB-|PASS|NOT CHECKED)' /tmp/autotest.out | sed 's/^/      /'
+if go build -o "$BINDIR/defectcheck$EXE" nexuscore/core/cmd/defectcheck >"$OUT" 2>&1; then
+  if "$BINDIR/defectcheck$EXE" >"$OUT" 2>&1; then
+    ok "defectcheck"; grep -E '^(KB-|PASS|NOT CHECKED)' "$OUT" | sed 's/^/      /'
   else
-    bad "defectcheck"; sed 's/^/      /' /tmp/autotest.out
+    bad "defectcheck"; sed 's/^/      /' "$OUT"
   fi
 else
-  bad "defectcheck build"; sed 's/^/      /' /tmp/autotest.out
+  bad "defectcheck build"; sed 's/^/      /' "$OUT"
 fi
 rm -rf "$BINDIR"
 
 step "15. http smoke test"
 if command -v curl >/dev/null && command -v openssl >/dev/null; then
-  if ./smoke-test.sh >/tmp/autotest.out 2>&1; then
-    ok "smoke-test.sh"; grep -E '^(PASS|FAIL|== )' /tmp/autotest.out | sed 's/^/      /'
+  if ./smoke-test.sh >"$OUT" 2>&1; then
+    ok "smoke-test.sh"; grep -E '^(PASS|FAIL|== )' "$OUT" | sed 's/^/      /'
   else
-    bad "smoke-test.sh"; sed 's/^/      /' /tmp/autotest.out
+    bad "smoke-test.sh"; sed 's/^/      /' "$OUT"
   fi
 else
   echo "SKIP  smoke-test.sh (needs curl + openssl)"
@@ -401,21 +424,21 @@ elif [ ! -d web ]; then
 else
   if [ ! -d web/node_modules ]; then
     echo "      installing web deps (first run only)…"
-    ( cd web && npm install --no-audit --no-fund --loglevel=error ) >/tmp/autotest.out 2>&1
+    ( cd web && npm install --no-audit --no-fund --loglevel=error ) >"$OUT" 2>&1
   fi
   if [ -d web/node_modules ]; then
-    if ( cd web && npm test ) >/tmp/autotest.out 2>&1; then
-      ok "web unit tests (npm test)"; grep -E '^# (tests|pass|fail)' /tmp/autotest.out | sed 's/^/      /'
+    if ( cd web && npm test ) >"$OUT" 2>&1; then
+      ok "web unit tests (npm test)"; grep -E '^# (tests|pass|fail)' "$OUT" | sed 's/^/      /'
     else
-      bad "web unit tests (npm test)"; sed 's/^/      /' /tmp/autotest.out
+      bad "web unit tests (npm test)"; sed 's/^/      /' "$OUT"
     fi
-    if ( cd web && npm run build ) >/tmp/autotest.out 2>&1; then
-      ok "web build (npm run build)"; grep -E 'built in|dist/' /tmp/autotest.out | sed 's/^/      /'
+    if ( cd web && npm run build ) >"$OUT" 2>&1; then
+      ok "web build (npm run build)"; grep -E 'built in|dist/' "$OUT" | sed 's/^/      /'
     else
-      bad "web build (npm run build)"; sed 's/^/      /' /tmp/autotest.out
+      bad "web build (npm run build)"; sed 's/^/      /' "$OUT"
     fi
   else
-    bad "web npm install (node_modules missing after install)"; sed 's/^/      /' /tmp/autotest.out
+    bad "web npm install (node_modules missing after install)"; sed 's/^/      /' "$OUT"
   fi
 fi
 

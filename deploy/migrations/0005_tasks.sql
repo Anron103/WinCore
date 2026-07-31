@@ -1,7 +1,8 @@
 -- 0005_tasks.sql — the tasks table backing tasks.Store
 -- (core/internal/tasks), Plan K's record of async work in progress. Run after
--- 0004_schedules.sql; docker compose picks up every file in this directory
--- automatically, or by hand:
+-- 0004_schedules.sql; docker compose applies this only when it creates the
+-- database for the first time (see the note at the foot of this file), so on any
+-- database that already exists, run it by hand:
 --
 --   psql "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0005_tasks.sql
 --
@@ -50,3 +51,9 @@ CREATE TABLE IF NOT EXISTS tasks (
 -- moved, not by when it appeared.
 CREATE INDEX IF NOT EXISTS tasks_updated_at_idx ON tasks (updated_at DESC);
 CREATE INDEX IF NOT EXISTS tasks_module_status_idx ON tasks (module_id, status);
+
+-- On "docker compose applies this only when it creates the database for the
+-- first time": the image runs /docker-entrypoint-initdb.d only when its data
+-- directory is empty, and compose keeps the data in a named volume that
+-- survives `docker compose down`. See the foot of 0002_module_records.sql, and
+-- docs/KNOWN_BUGS.md KB-32 for the upgrade command.

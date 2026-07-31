@@ -51,6 +51,19 @@ workaround-to-refuse are written out:
    KB-2's action limits into a budget denominated in money rather than in
    requests.
 
+> **The prose documents have no test, and that is now a known failure mode
+> rather than a theory.** `KNOWN_BUGS.md` is accurate because `defectcheck`
+> executes it. `OPERATIONS.md` is not executed, and by the Plan K sweep it
+> denied the existence of a rules API that had shipped three plans earlier,
+> called `memstore` unbounded after **KB-5** bounded it, and described a boot
+> failure that does not happen (**KB-30**). Nothing caught any of it, because
+> nothing could. `defectcheck` now reads `OPERATIONS.md` and
+> `core/internal/api/server.go` and fails if they disagree — that is one claim
+> of many, and the pattern is the thing worth extending: **when a plan changes
+> a behaviour a prose document asserts, the assertion belongs in
+> `defectcheck`.** A merge step that greps the prose for what the plan changed
+> is the cheap half; a check that fails the build is the half that lasts.
+
 > **And one that is not a KB entry, because it is not a defect — it is the same
 > omission three times.** Rules, schedules and tasks each ship without an admin
 > surface; rules got one in Plan I, and the other two have none. Tasks are the

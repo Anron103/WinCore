@@ -1000,15 +1000,37 @@ defect, documented rather than fixed, and it is easy to trip over here.
 
 ### 12.5 Event list parameters
 
+**Run this against a Core with more than 100 events in its store**, or it
+proves nothing — see below.
+
 ```bash
-for q in 'limit=-1' 'limit=0' 'limit=abc' 'limit=99999999999999999999' 'limit=5&limit=9'; do
+# Make sure there is history to truncate: 150 webhook events.
+for i in $(seq 1 150); do
+  BODY='{"n":'"$i"'}'
+  SIG="$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$NEXUSCORE_WEBHOOK_SECRET" -hex | sed 's/.* //')"
+  curl -s -o /dev/null -X POST "$ADDR/api/v1/webhooks/limittest" -H "$A" \
+    -H "X-NexusCore-Signature: sha256=$SIG" -H 'Content-Type: application/json' -d "$BODY"
+done
+
+for q in 'limit=-1' 'limit=0' 'limit=abc' 'limit=99999999999999999999' 'limit=5&limit=9' 'limit=10000'; do
+  printf '%-32s ' "$q"
   curl -s "$ADDR/api/v1/events?$q" -H "$A" | python3 -c 'import sys,json;print(len(json.load(sys.stdin)))'
 done
 ```
 
-**Expected:** every one returns `200` with the full list — anything that is
-not a positive integer means "no limit". Garbage is not rejected, by design.
-Only `limit=1` should return one event.
+**Expected:** every one returns `200`. The first four return **100**, not the
+full list — anything that is not a positive integer is silently replaced by the
+default of 100. `limit=5&limit=9` returns **5** (Go's `Query().Get` takes the
+first value). Only `limit=10000` returns everything.
+
+**This section used to claim the opposite** — that a non-positive integer meant
+"no limit" — and the reason the error survived so long is worth keeping, because
+it is a trap in the *procedure*, not just in the prose: run without the seeding
+loop above, on a fresh Core holding fewer than 100 events, and `limit=0` returns
+every event there is. The wrong claim and the right behaviour are
+indistinguishable until the store passes 100. **KB-31**, which also records why
+the HTTP layer's 100 disagrees with `store.Store`'s documented `limit <= 0`
+meaning "no limit".
 
 ## 13. Known limits worth knowing before you debug
 
@@ -1202,3 +1224,33 @@ react to a failed job. And with `memstore` the finished-task cap
 simultaneously unfinished jobs grows instead of forgetting live work, which is
 deliberate and is also the honest symptom of a module that stopped reporting
 completion. `docs/ROADMAP.md` part 5.
+
+
+## 16a. The defect register, executed (`defectcheck`)
+
+Step 14 runs `core/cmd/defectcheck`, which provokes each `KNOWN_BUGS.md` entry
+on purpose. Most checks drive real Core infrastructure. Four do not, and they
+are the interesting ones:
+
+- **KB-29** reads `autotest.sh` and asserts it gives each run its own output
+  file. The old fixed `/tmp/autotest.out` failed a *green* tree and printed
+  another run's output as the reason; a grep is the right assertion because the
+  shared path is unsafe whether or not this machine happens to trip over it.
+- **KB-30** reads `docs/OPERATIONS.md` against `core/internal/api/server.go` and
+  fails if the document denies that the rules API exists — which it did, for
+  three plans after Plan I built it. It also asserts `pgstore.Open` still issues
+  no query, which is why a missing migration is not a boot failure.
+- **KB-31** seeds 150 events and asserts `?limit=0` still answers 100.
+
+That third one is the pattern worth copying. **Nothing else in this repo tests
+prose**, which is precisely why `KNOWN_BUGS.md` stayed accurate (it is executed)
+while `OPERATIONS.md` drifted (it is not). A falsifiable claim in a document is
+worth a check here.
+
+```bash
+go run nexuscore/core/cmd/defectcheck
+```
+
+To confirm a check is real rather than decorative, reintroduce the defect and
+watch it fail — for KB-30, putting the sentence "There is no rules API" back
+into `OPERATIONS.md` is enough.
