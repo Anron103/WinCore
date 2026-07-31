@@ -10,6 +10,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"nexuscore/core/internal/cluster"
+	"nexuscore/core/internal/sync"
 )
 
 // Config holds everything main.go needs to wire the Core up.
@@ -107,10 +110,86 @@ type Config struct {
 	// fires in UTC.
 	SchedulerLocation *time.Location
 
+	// WorkflowsEnabled turns on the in-Core workflow engine
+	// (core/internal/workflows). It defaults to **off**, and both of the earlier
+	// reasons apply to it at once — which is why it is off rather than merely
+	// off-by-convention.
+	//
+	// It has the rule engine's capability: a workflow step publishes onto a
+	// module's inbound "*_request" topic, so an operator should switch that on
+	// knowingly. And it has the scheduler's migration problem: turning it on
+	// against a NEXUSCORE_DATABASE_URL that has not had
+	// deploy/migrations/0007_workflows.sql applied is a boot failure.
+	//
+	// Note that a workflow bypasses the rule engine's spend limits entirely —
+	// they are counters inside rules.Engine, not a property of the bus — so a
+	// workflow whose step targets a module that charges per event is bounded
+	// only by WorkflowsMaxConcurrentRuns and by the steps in the workflow.
+	// docs/KNOWN_BUGS.md has this as the honest gap in KB-2's fix.
+	WorkflowsEnabled bool
+
+	// WorkflowsReloadInterval, when > 0, makes the engine re-read its workflows
+	// from the store on that interval. The primary reload mechanism is an
+	// explicit Reload() call, which the workflows API makes after every write;
+	// this exists for deployments where workflows are written straight into
+	// Postgres with nothing in-process to call it. Ignored when
+	// WorkflowsEnabled is false.
+	WorkflowsReloadInterval time.Duration
+
+	// WorkflowsMaxConcurrentRuns bounds how many workflow runs may be in flight
+	// at once. Zero means workflows.DefaultMaxConcurrentRuns; a negative value
+	// means unlimited, which has to be asked for explicitly because each run
+	// holds a goroutine and a bus subscription for as long as its steps take.
+	WorkflowsMaxConcurrentRuns int
+
 	// HealthInterval is how often the Manager asks each module whether it is
 	// actually working. Zero means module.DefaultHealthInterval; a negative
 	// value turns polling off.
 	HealthInterval time.Duration
+
+	// Role is this node's part in a multi-node deployment — client-only (the
+	// default), server, or server+aggregate. It is resolved to a cluster.Role
+	// here rather than carried as a string for the reason SchedulerLocation is:
+	// an unrecognized value should stop the Core at boot with the variable
+	// named, not travel into the system as something nothing can interpret.
+	//
+	// Changing it takes a restart, deliberately. See core/internal/cluster.
+	Role cluster.Role
+
+	// Peers is the static list of peer addresses, already split and checked
+	// for duplicates. Empty — the default — is a single-node Core, which is
+	// not a degraded one.
+	//
+	// From Plan M on, a peer address is a **PostgreSQL connection string** for
+	// that peer's database: "postgres://user@host:5432/nexuscore", or libpq
+	// keyword form. Part L left the shape deliberately unvalidated, saying it
+	// was the transport question the Sync Manager would answer; the answer is
+	// logical replication, so the endpoint that has to be reachable is the
+	// peer's database and not its HTTP port. Core still dials none of them —
+	// the replication connection is made by the local PostgreSQL server.
+	//
+	// The shape is checked by sync.New, and only when NEXUSCORE_SYNC_ENABLED
+	// is set: a node that is not syncing has no use for the address and should
+	// not be stopped at boot over the format of something nothing reads.
+	Peers []string
+
+	// SyncEnabled turns on the Sync Manager (core/internal/sync), which
+	// replicates module_records between nodes with PostgreSQL logical
+	// replication.
+	//
+	// It defaults to **off**, for the scheduler's reason rather than the rule
+	// engine's. What needs consent here is not a capability — a replicated row
+	// causes nothing to happen — it is that switching it on issues DDL
+	// (CREATE PUBLICATION, CREATE SUBSCRIPTION) against the operator's
+	// database, and does so against a schema that needs
+	// deploy/migrations/0006_module_records_sync.sql applied first. An upgrade
+	// that started replicating by itself, on a database that was not ready for
+	// it, is exactly the kind of surprise a default should not deliver.
+	//
+	// With it on, three things must also hold or the Core refuses to start,
+	// each naming what is missing: the role must not be client-only, the store
+	// must be pgstore, and the local server must have wal_level = logical.
+	SyncEnabled bool
 }
 
 // Load reads Config from environment variables:
@@ -134,6 +213,27 @@ type Config struct {
 //	NEXUSCORE_SCHEDULER_TIMEZONE
 //	                          optional, default the host's local zone, e.g.
 //	                          "Europe/Prague" — what "0 7 * * *" means
+//	NEXUSCORE_WORKFLOWS_ENABLED
+//	                          optional, default false — the in-Core workflow
+//	                          engine. Needs deploy/migrations/0007_workflows.sql.
+//	NEXUSCORE_WORKFLOWS_RELOAD_INTERVAL
+//	                          optional, default off, e.g. "30s" — poll the
+//	                          workflow store as well as on Reload()
+//	NEXUSCORE_WORKFLOWS_MAX_CONCURRENT_RUNS
+//	                          optional, default 16; negative means unlimited
+//	NEXUSCORE_ROLE            optional, default "client-only" — this node's part
+//	                          in a multi-node deployment; also "server" or
+//	                          "server+aggregate". Changing it takes a restart.
+//	NEXUSCORE_PEERS           optional, default none — comma-separated
+//	                          PostgreSQL connection strings for the peer Cores'
+//	                          databases, e.g.
+//	                          "postgres://nexuscore@10.0.0.2:5432/nexuscore".
+//	                          Core dials none of them; the local PostgreSQL
+//	                          server does, when NEXUSCORE_SYNC_ENABLED is set.
+//	NEXUSCORE_SYNC_ENABLED    optional, default false — replicate module_records
+//	                          between nodes. Needs a role other than
+//	                          client-only, NEXUSCORE_DATABASE_URL, and
+//	                          deploy/migrations/0006_module_records_sync.sql.
 func Load() (Config, error) {
 	cfg := Config{
 		ListenAddr:    getEnv("NEXUSCORE_LISTEN_ADDR", ":8080"),
@@ -203,11 +303,90 @@ func Load() (Config, error) {
 		cfg.SchedulerLocation = loc
 	}
 
+	workflowsEnabled, err := getBool("NEXUSCORE_WORKFLOWS_ENABLED", false)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.WorkflowsEnabled = workflowsEnabled
+
+	wfReload, err := getDuration("NEXUSCORE_WORKFLOWS_RELOAD_INTERVAL", 0)
+	if err != nil {
+		return Config{}, err
+	}
+	if wfReload < 0 {
+		return Config{}, fmt.Errorf("config: NEXUSCORE_WORKFLOWS_RELOAD_INTERVAL must not be negative, got %q", wfReload)
+	}
+	cfg.WorkflowsReloadInterval = wfReload
+
+	// Not range-checked beyond the sign convention, unlike the two above: a
+	// negative value here *means* something (unlimited), exactly as it does for
+	// NEXUSCORE_RULES_MAX_ACTIONS_PER_MINUTE. Refusing it would take away the
+	// only way to say so.
+	maxRuns, err := getInt("NEXUSCORE_WORKFLOWS_MAX_CONCURRENT_RUNS", 0)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.WorkflowsMaxConcurrentRuns = maxRuns
+
 	health, err := getDuration("NEXUSCORE_HEALTH_INTERVAL", 0)
 	if err != nil {
 		return Config{}, err
 	}
 	cfg.HealthInterval = health
+
+	// Resolved here rather than in main.go so a typo stops the Core at boot
+	// with the variable named — the same reason NEXUSCORE_SCHEDULER_TIMEZONE is
+	// resolved here. The failure this avoids is quieter than a bad time zone: a
+	// misspelt role that fell back to the default would demote a server to a
+	// client, and nobody finds that out until they go looking for data the node
+	// was never keeping.
+	role, err := cluster.ParseRole(getEnv("NEXUSCORE_ROLE", string(cluster.DefaultRole)))
+	if err != nil {
+		return Config{}, fmt.Errorf("config: NEXUSCORE_ROLE: %w", err)
+	}
+	cfg.Role = role
+
+	// Split like NEXUSCORE_CORS_ORIGINS, with duplicates refused like
+	// NEXUSCORE_MODULES' — see cluster.ParsePeers for why that pair of choices
+	// is not inconsistent.
+	peers, err := cluster.ParsePeers(os.Getenv("NEXUSCORE_PEERS"))
+	if err != nil {
+		return Config{}, fmt.Errorf("config: NEXUSCORE_PEERS: %w", err)
+	}
+	cfg.Peers = peers
+
+	syncEnabled, err := getBool("NEXUSCORE_SYNC_ENABLED", false)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.SyncEnabled = syncEnabled
+
+	// The two things about sync that are answerable from configuration alone
+	// are settled here, for the reason NEXUSCORE_ROLE and
+	// NEXUSCORE_SCHEDULER_TIMEZONE are: a local mistake should stop the Core
+	// before it opens a database connection, not after. The third condition —
+	// that the store can actually replicate — needs the store, so it stays in
+	// main.go.
+	//
+	// Both are checked only when sync is on. A node that is not replicating
+	// has no use for a peer address, and refusing to boot over the format of a
+	// string nothing reads would make Part L's peer list harder to carry than
+	// it is worth.
+	if cfg.SyncEnabled {
+		if cfg.Role == cluster.RoleClientOnly {
+			return Config{}, fmt.Errorf(
+				"config: NEXUSCORE_SYNC_ENABLED is set but NEXUSCORE_ROLE is %s, which never "+
+					"publishes or subscribes: set the role to %s or %s on the machines that hold "+
+					"shared data, and leave sync off on the ones that do not",
+				cluster.RoleClientOnly, cluster.RoleServer, cluster.RoleServerAggregate)
+		}
+		for _, p := range cfg.Peers {
+			if err := sync.ValidatePeerAddr(p); err != nil {
+				return Config{}, fmt.Errorf("config: %w", err)
+			}
+		}
+	}
+
 	if cfg.WebhookSecret == "" {
 		return Config{}, fmt.Errorf("config: NEXUSCORE_WEBHOOK_SECRET is required but not set")
 	}

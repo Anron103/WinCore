@@ -1,0 +1,172 @@
+-- 0006_module_records_sync.sql — the two columns 0002_module_records.sql
+-- deliberately left out, plus the replica identity the Sync Manager's row
+-- filters need. Plan M (core/internal/sync, docs/ARCHITECTURE.md §7). Run after
+-- 0005_tasks.sql; docker compose applies this only when it creates the database
+-- for the first time (see the note at the foot of this file), so on any database
+-- that already exists, run it by hand:
+--
+--   psql "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0006_module_records_sync.sql
+--
+-- It must be applied on **every node that participates in sync, publisher and
+-- subscriber alike**. Logical replication matches by column name, so a
+-- subscriber missing sync_scope does not fail at boot — it fails in its apply
+-- worker, which is a background process whose errors only reach the Postgres log.
+-- A Core started with NEXUSCORE_SYNC_ENABLED against a database without this
+-- migration refuses to start, naming the file, precisely so that failure cannot
+-- be the one that finds it for you.
+--
+-- Core does not run migrations itself, as with the five before it.
+--
+-- Shape notes:
+--   * sync_scope is TEXT with a CHECK rather than a Postgres ENUM, for the
+--     reason tasks.status is (0005): the three values are a closed set in Go
+--     (sync.Scope) and Go is what validates them, a CHECK is the same guarantee
+--     at the same strength, and a fourth value later is an ALTER TABLE rather
+--     than the ALTER TYPE dance. What it buys is that a hand-written INSERT
+--     cannot put a scope in here that the Go side cannot read back — which
+--     matters more here than anywhere else in this schema, because an
+--     unrecognized scope is not merely unreadable: it matches no publication
+--     row filter, so the row silently never replicates.
+--   * The default is 'module-match', not 'global' and not 'local-only'. It is
+--     the scope that means "this belongs to a module, so it goes where that
+--     module is" — the behaviour the existing rows were written under the
+--     assumption of. A default of 'global' would widen every row already in the
+--     table the moment this migration ran; a default of 'local-only' would make
+--     the feature do nothing until every writer was changed. Neither is a
+--     migration an operator can reason about.
+--   * updated_at exists because a row that replicates is a row that can be
+--     updated — an event is a fact about an instant and never changes, but a
+--     module record is the current state of something. It is not maintained by
+--     a trigger: the Go side sets it (pgstore.SaveRecord), the same way
+--     tasks.updated_at is, so there is one writer of it rather than two that
+--     can disagree.
+--   * No index on sync_scope. The publication row filters are evaluated by
+--     logical decoding against a change record already in memory, never by a
+--     scan, so an index on it would be paid for on every write and read by
+--     nothing. module_records_module_type_idx already covers the module_id half
+--     for the ordinary read path.
+
+ALTER TABLE module_records
+    ADD COLUMN IF NOT EXISTS sync_scope TEXT NOT NULL DEFAULT 'module-match'
+        CHECK (sync_scope IN ('module-match', 'global', 'local-only'));
+
+ALTER TABLE module_records
+    ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
+-- The replica identity, and why it is an index rather than the default.
+--
+-- A publication row filter that names a column PostgreSQL cannot see in an
+-- UPDATE or DELETE is refused at write time, not at CREATE PUBLICATION time:
+--
+--   ERROR:  cannot update table "module_records"
+--   DETAIL: Column used in the publication WHERE expression is not part of the
+--           replica identity.
+--
+-- The filters below test sync_scope and module_id, neither of which is the
+-- primary key, so under the default replica identity every UPDATE and DELETE on
+-- module_records would start failing the moment a publication existed — an
+-- error in the application, caused by a replication setting, on a node that may
+-- not even be the one syncing.
+--
+-- REPLICA IDENTITY FULL would also fix it and is the usual advice. It is not
+-- taken here because it puts every column of the old row into WAL on every
+-- update and makes the subscriber match rows by sequential scan. A UNIQUE index
+-- carrying the filter's columns costs one small index and keeps the match on an
+-- index lookup. It is still unique because id alone already is; the other two
+-- columns are along for the ride, which is exactly what is wanted.
+--
+-- All three columns are NOT NULL, which REPLICA IDENTITY USING INDEX requires.
+CREATE UNIQUE INDEX IF NOT EXISTS module_records_sync_identity_idx
+    ON module_records (id, module_id, sync_scope);
+
+ALTER TABLE module_records
+    REPLICA IDENTITY USING INDEX module_records_sync_identity_idx;
+
+-- ---------------------------------------------------------------------------
+-- The publication and subscription DDL, written down.
+-- ---------------------------------------------------------------------------
+--
+-- This half is **not** executed by this file, and that is the point of writing
+-- it out here. Which publications a node offers depends on NEXUSCORE_MODULES,
+-- and which it subscribes to depends on NEXUSCORE_ROLE and on what the peer
+-- turns out to be offering — none of which a static migration can know. Core
+-- issues these itself at startup when NEXUSCORE_SYNC_ENABLED is set
+-- (core/internal/sync builds them; pgstore executes them). They are recorded
+-- here so that what a running Core did to your database is reproducible by
+-- hand, reviewable before it happens, and undoable after.
+--
+-- What every participating node publishes (server and server+aggregate alike;
+-- client-only publishes nothing and subscribes to nothing):
+--
+--   CREATE PUBLICATION "nexuscore_sync_global"
+--       FOR TABLE module_records WHERE (sync_scope = 'global');
+--
+--   CREATE PUBLICATION "nexuscore_sync_all"
+--       FOR TABLE module_records WHERE (sync_scope <> 'local-only');
+--
+--   -- one per entry in NEXUSCORE_MODULES:
+--   CREATE PUBLICATION "nexuscore_sync_module_<module_id>"
+--       FOR TABLE module_records
+--       WHERE (sync_scope = 'module-match' AND module_id = '<module_id>');
+--
+-- Note what is in none of them: sync_scope = 'local-only'. That is the hard
+-- opt-out. It is not a filter a subscriber applies and could get wrong — a
+-- local-only row is not in the WAL stream any subscriber can ask for, including
+-- the aggregate one, so no role and no misconfiguration can carry it off the
+-- node that wrote it.
+--
+-- What a subscriber creates, once per peer:
+--
+--   CREATE SUBSCRIPTION "nexuscore_from_<12 hex of sha256(peer conninfo)>"
+--       CONNECTION '<the NEXUSCORE_PEERS entry, verbatim>'
+--       PUBLICATION <the list below>
+--       WITH (copy_data = false);
+--
+--   role = server           ->  "nexuscore_sync_global",
+--                               "nexuscore_sync_module_<m>" for each m in this
+--                               node's own NEXUSCORE_MODULES that the peer
+--                               actually publishes
+--   role = server+aggregate ->  "nexuscore_sync_all"
+--
+-- Three things about that are load-bearing:
+--
+--   * The name is derived from a hash of the peer's connection string rather
+--     than from its position in NEXUSCORE_PEERS, so reordering the list does
+--     not rename every subscription, and rather than from a node id, because
+--     there is no handshake yet and a peer's address is still the only identity
+--     it has.
+--
+--   * "that the peer actually publishes" is not caution, it is required.
+--     CREATE SUBSCRIPTION naming a publication the publisher does not have
+--     succeeds with only a WARNING, and then the apply worker dies on its first
+--     START_REPLICATION with "publication ... does not exist" and retries
+--     forever. One module the peer does not run would stop that peer's entire
+--     stream, including the modules it does run. So the subscriber reads
+--     pg_publication on the peer first and names only the intersection.
+--
+--   * copy_data = false, so a new subscription replicates from now on and does
+--     not copy the table's history. With no conflict resolution — which this
+--     part deliberately does not have — a copy into a table that already holds
+--     the same primary keys ends as a duplicate-key error that stops the apply
+--     worker for good. Forward-only is the honest behaviour, and back-filling a
+--     node is an operator's explicit act (docs/OPERATIONS.md), not a side
+--     effect of restarting one.
+--
+-- To undo everything Core created, on the subscriber first and then the
+-- publisher:
+--
+--   DROP SUBSCRIPTION "nexuscore_from_<hash>";     -- drops the peer's slot too
+--   DROP PUBLICATION  "nexuscore_sync_global";
+--   DROP PUBLICATION  "nexuscore_sync_all";
+--   DROP PUBLICATION  "nexuscore_sync_module_<module_id>";
+--
+-- Both nodes also need wal_level = logical, which is a postgresql.conf change
+-- and a restart. deploy/docker-compose.dev.yml sets it; a hand-built server
+-- does not have it by default, and Core says so at startup rather than leaving
+-- CREATE PUBLICATION to succeed against a server that will never stream.
+
+-- On "docker compose applies this only when it creates the database for the
+-- first time": the image runs /docker-entrypoint-initdb.d only when its data
+-- directory is empty, and compose keeps the data in a named volume that
+-- survives `docker compose down`. See the foot of 0002_module_records.sql, and
+-- docs/KNOWN_BUGS.md KB-32 for the upgrade command.

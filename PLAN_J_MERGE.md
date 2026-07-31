@@ -1,5 +1,7 @@
 # Plan J — guidance for the next plan
 
+> **Superseded.** Now `docs/ROADMAP.md` part 4. Kept for history; not maintained.
+
 Forward-looking notes from merging Plan J (the scheduler). The factual record —
 what it added, the files, the schedule shape, the env vars, how to run and
 verify it — lives in `mention.md` / `docs/REFERENCE.md`. Defects live in

@@ -2,14 +2,24 @@
 
 Six documents, split by what you are trying to do. Start at the top.
 
-*Latest merge: Plan K, the task manager — a module can now tell Core that a
-slow job is `pending`, `running`, `done` or `failed`, so "is it still going?"
-has an answer between the event that started the work and the event that
-finished it. Unlike the rule engine and the scheduler it needs **no switch**:
-opting in is the module's, done by calling `CoreService.ReportTaskStatus` at
-all. Two caveats — no module reports yet, and there is no API to read a task
-back, so today that means Postgres and `psql`. See REFERENCE.md "Plan K" for
-what it added and ROADMAP.md part 5 for what to do next.*
+*Latest merge: Plan N, the Workflow Engine — a stored `Workflow` turns one
+triggering event into an ordered, branching sequence of module requests, where
+each step's condition decides whether to proceed based on how the last one went.
+Steps go out on the module request topics that already exist
+(`module.<id>.<action>_request`), so there is no second control path; a step
+that names a result topic waits for the *correlated* answer, with a per-step
+timeout, and one that does not is fire-and-forget. Off by default
+(`NEXUSCORE_WORKFLOWS_ENABLED`), needs migration `0007_workflows.sql`, and it
+shipped with its own API — `GET/POST/PUT/DELETE /api/v1/workflows` plus
+read-only `/runs` and `/stats`.
+
+Two things to know before you use it. **A step against Discord, Telegram,
+Obsidian or Notepad++ always reports success**, because those four publish no
+result event (KB-34) — only the AI module gives a real answer today. And
+**workflow steps are not counted by the rule engine's spend limits** (KB-33).
+A run interrupted by a restart is **abandoned as failed**, not resumed, with the
+step it reached preserved. See REFERENCE.md "Plan N" for what it added and
+ROADMAP.md part 8 for what to do next.*
 
 | If you want to… | Read |
 | --- | --- |
@@ -43,6 +53,17 @@ not. The rule engine is off by default (`NEXUSCORE_RULES_ENABLED`).
 scheduler has no API yet, so in practice it needs Postgres — a `memstore` Core
 starts with an empty schedule set at every boot.
 
+**And a workflow is what chains several of those together.** A rule is one
+condition and one action, evaluated and forgotten; there is no memory between
+two rules and no way to say "…and only if that worked". With
+`NEXUSCORE_WORKFLOWS_ENABLED`, a stored workflow does exactly that — steps in
+order, each with a condition on the previous step's outcome, dispatched on the
+same module request topics a rule would publish to. It is the first component
+that *waits*, which is why every step has a timeout and why a run interrupted by
+a restart is abandoned rather than resumed. Read
+[`KNOWN_BUGS.md` KB-34](KNOWN_BUGS.md#kb-34) before trusting a run that says
+`done`.
+
 **And a task is how a module says a job is still going.** The three above are
 all about events — facts about an instant. A task is the interval *between* two
 of them, which is the one thing an event cannot express: a module that dies
@@ -72,6 +93,9 @@ as history and are **not** maintained:
 | `PLAN_I_MERGE.md` | `ROADMAP.md` part 3 |
 | `PLAN_J_MERGE.md` | `ROADMAP.md` part 4 |
 | `PLAN_K_MERGE.md` | `ROADMAP.md` part 5 |
+| `PLAN_L_MERGE.md` | `ROADMAP.md` part 6 |
+| `PLAN_M_MERGE.md` | `ROADMAP.md` part 7 |
+| `PLAN_N_MERGE.md` | `ROADMAP.md` part 8 |
 
 `AUDIT.md` in particular is explicitly scoped "as of the Plan D merge" and its
 counts are stale by design. `KNOWN_BUGS.md` carries the current ones.

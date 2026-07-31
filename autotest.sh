@@ -27,15 +27,36 @@
 #  13. tasks e2e   — run taskcheck (Plan K task manager: a module opening and
 #                     advancing a task over the real gRPC contract, task
 #                     scoping, and a silent module being unaffected)
-#  14. defects     — run defectcheck (docs/KNOWN_BUGS.md, executed: every fixed
+#  14. cluster e2e — build nexuscore, run clustercheck (Plan L cluster manager:
+#                     role and peers from configuration, a bad role refused at
+#                     boot, the Manager read-only, and a started Core dialling
+#                     none of its configured peers)
+#  15. sync e2e    — build nexuscore, run synccheck (Plan M sync manager: the
+#                     replication decision, three configurations that must be
+#                     refused at boot, and — given two databases — what actually
+#                     crosses between two live nodes and what does not)
+#  16. workflows e2e— run workflowcheck (Plan N workflow engine: steps dispatched
+#                     on the existing module request topics, a confirmed step
+#                     gating the next, correlation, per-step timeouts, branching,
+#                     in-progress run state, and a restart abandoning what was
+#                     in flight)
+#  17. defects     — run defectcheck (docs/KNOWN_BUGS.md, executed: every fixed
 #                     defect stays fixed, every open one is still real)
-#  15. http smoke   — smoke-test.sh (admin API + CORS preflight), if curl + openssl
-#  16. web dash     — Plan C dashboard: npm unit tests + production build, if npm
+#  18. http smoke   — smoke-test.sh (admin API + CORS preflight), if curl + openssl
+#  19. web dash     — Plan C dashboard: npm unit tests + production build, if npm
 #
-# Optional: set NEXUSCORE_DATABASE_URL (with 0001_init.sql,
-# 0002_module_records.sql, 0003_rules.sql, 0004_schedules.sql and 0005_tasks.sql
-# applied) to also run the pgstore integration tests in step 4 — events, module
-# records, rules, schedules and tasks — otherwise they self-skip.
+# Optional: set NEXUSCORE_DATABASE_URL (with every file in deploy/migrations
+# applied — 0001_init.sql through 0007_workflows.sql) to also run the pgstore
+# integration tests in step 4: events, module records, rules, schedules, tasks,
+# workflows and their runs, and the Sync Manager's publications. Otherwise they
+# self-skip.
+#
+# Optional: set NEXUSCORE_SYNC_TEST_DB_A and NEXUSCORE_SYNC_TEST_DB_B to two
+# **separate** databases, both migrated and both running wal_level = logical, to
+# run step 15's two-node half — the only thing in this suite that proves
+# replication rather than the decision behind it. Without them step 15 runs its
+# offline half and says what it skipped. Two local clusters are enough; they do
+# not have to be two machines.
 #
 # Optional: set NEXUSCORE_DISCORD_BOT_TOKEN (and optionally
 # NEXUSCORE_DISCORD_TEST_CHANNEL_ID) to also run step 6's live Discord checks
@@ -45,13 +66,20 @@
 # NEXUSCORE_AI_TEST_BASE_URL + NEXUSCORE_AI_TEST_MODEL +
 # NEXUSCORE_AI_TEST_API_KEY for step 8's live provider check.
 #
-# Steps 9-14 have no live half to opt into and never skip: the two
+# Steps 9-14, 16 and 17 have no live half to opt into and never skip: the two
 # folder modules' outside dependency is the filesystem, so each harness creates
-# a real folder, and the rule engine, the scheduler and the task manager have no
-# outside dependency at all — the scheduler's only one is the clock, and
-# taskcheck's is a loopback port. All of them run offline by construction.
+# a real folder, and the rule engine, the scheduler, the task manager and the
+# workflow engine have no outside dependency at all — the scheduler's only one
+# is the clock, and taskcheck's is a loopback port. workflowcheck plays the
+# module half itself, on the real bus, so it needs no module binary either.
+# clustercheck spawns a real Core and owns the one address it watches. All of
+# them run offline by construction.
 #
-# Needs: go 1.22+. curl + openssl are only needed for step 15.
+# Step 15 is the exception, and it is the plan's own: a Sync Manager cannot be
+# verified with one node any more than pgstore could be verified without a
+# PostgreSQL. Its offline half still never skips.
+#
+# Needs: go 1.22+. curl + openssl are only needed for step 18.
 # Exit code is 0 only if every check passed.
 set -u
 
@@ -369,7 +397,136 @@ else
 fi
 rm -rf "$BINDIR"
 
-step "14. known defects (defectcheck)"
+step "14. cluster manager end-to-end (clustercheck)"
+# Plan L's cluster manager. It is the first part here with no second process on
+# the other side of anything — the networking is explicitly Part M's — so the
+# harness is shaped around what can still be proved with one node: the parsing
+# is driven in process, and the two claims that need the wired-up program are
+# driven against a real Core binary this step builds and spawns.
+#
+# It asserts that an unset NEXUSCORE_ROLE is client-only with no peers, so a
+# single-node Core needs no configuration to be correct; that all three roles
+# load with case and spacing tolerated and no synonym accepted, because a second
+# name for a role is a second vocabulary; that an unrecognized role stops the
+# Core at boot with the variable and the three valid values named and the
+# listener never opened, since a typo that silently demoted a server to a client
+# would surface only as data nobody kept; that NEXUSCORE_PEERS splits like the
+# CORS allowlist but refuses a repeated address, and that each peer arrives with
+# its role and last-seen unknown rather than guessed; that the Manager hands out
+# a copy of its peer list and carries no mutator at all, which is "changing role
+# requires a restart" written where it cannot rot; that the running Core logs
+# its role and its peers before it serves; and the part's hard constraint — that
+# a fully started Core with two peers configured, one of them a listener this
+# harness owns and watches, connects to neither.
+BINDIR="$(mktemp -d)"
+EXE="$(go env GOEXE)"
+if go build -o "$BINDIR/nexuscore$EXE" nexuscore/core/cmd/nexuscore >"$OUT" 2>&1 \
+   && go build -o "$BINDIR/clustercheck$EXE" nexuscore/core/cmd/clustercheck >>"$OUT" 2>&1; then
+  if "$BINDIR/clustercheck$EXE" -core "$BINDIR/nexuscore$EXE" >"$OUT" 2>&1; then
+    ok "clustercheck end-to-end"
+    grep -E '^(default|roles|rejects|peers|read-only|startup|no-dial|boot-refused|PASS)' "$OUT" | sed 's/^/      /'
+  else
+    bad "clustercheck end-to-end"; sed 's/^/      /' "$OUT"
+  fi
+else
+  bad "clustercheck build"; sed 's/^/      /' "$OUT"
+fi
+rm -rf "$BINDIR"
+
+step "15. sync manager end-to-end (synccheck)"
+# Plan M's Sync Manager, and the first check here that cannot prove its subject
+# on its own — the plan says so rather than this discovering it. Replication
+# needs a second node the way pgstore needed a real PostgreSQL, so the harness
+# is in two halves and only the first always runs.
+#
+# The offline half needs nothing but the Core binary this step builds. It
+# asserts the decision the whole part exists to make — that a server+aggregate
+# node keeps a row for a module it does not run, which a server node does not,
+# so the third role has behaviour rather than a second spelling — and that no
+# publication is even capable of selecting a local-only row. Then it starts
+# three Cores that must refuse to start: a client-only node asked to sync, a
+# memstore node asked to sync, and a node whose peer address is the "host:port"
+# form Part L's own documentation used, now that a peer address is a database.
+# Each must name what is wrong and never open its listener, because a node told
+# to replicate that quietly did not is one whose missing data nobody notices.
+#
+# The two-node half runs when NEXUSCORE_SYNC_TEST_DB_A and
+# NEXUSCORE_SYNC_TEST_DB_B are both set to *separate* PostgreSQL 15+ databases
+# with deploy/migrations applied and wal_level = logical. It starts two real
+# Core processes, one against each, with one module in common and one each that
+# the other does not run, and lets them build their own publications and
+# subscriptions. Then it writes rows on A and watches B: the shared module's row
+# arrives, the publisher-only module's does not, a global row arrives whatever B
+# runs, and neither local-only row arrives at all. It restarts B and requires
+# the subscription to be reported unchanged — one re-created on every boot would
+# silently lose whatever happened in the gap — restarts it again as
+# server+aggregate and requires the module it does not run to start arriving,
+# and finally runs the same node with sync switched off and requires that it
+# creates nothing. It also plants a password in an unreachable peer, which
+# proves two things at once: one peer being down does not stop the others, and
+# no peer's credential reaches the log.
+#
+# Without those two variables the harness prints SKIP and says what went
+# unchecked, rather than passing quietly.
+BINDIR="$(mktemp -d)"
+EXE="$(go env GOEXE)"
+if go build -o "$BINDIR/nexuscore$EXE" nexuscore/core/cmd/nexuscore >"$OUT" 2>&1 \
+   && go build -o "$BINDIR/synccheck$EXE" nexuscore/core/cmd/synccheck >>"$OUT" 2>&1; then
+  if "$BINDIR/synccheck$EXE" -core "$BINDIR/nexuscore$EXE" >"$OUT" 2>&1; then
+    ok "synccheck end-to-end"
+    grep -E '^(decision|refuses-|publishes|peer-secret|subscribes|replicates|filtered|local-only|idempotent|aggregate|sync-off|SKIP|PASS| )' "$OUT" | sed 's/^/      /'
+  else
+    bad "synccheck end-to-end"; sed 's/^/      /' "$OUT"
+  fi
+else
+  bad "synccheck build"; sed 's/^/      /' "$OUT"
+fi
+rm -rf "$BINDIR"
+
+step "16. workflow engine end-to-end (workflowcheck)"
+# Plan N's workflow engine. Like steps 11 and 12 there is no module and no
+# process boundary — the engine is Core code — but unlike them a step is a
+# *conversation*, so workflowcheck plays the module half itself: it subscribes
+# to a module's request topic on the real bus and answers on the result topic
+# using the correlation convention modules/ai/payload.go implements (event_id
+# echoes the request event's id). That is the only way to prove the thing the
+# plan is actually about, which is that a step waits for the right answer and
+# the next step depends on it. Nothing to opt into and nothing to skip.
+#
+# It asserts that a trigger match starts a run and dispatches its steps on
+# "module.<id>.<action>_request" — the topics modules already implement, which
+# is the plan's first constraint and the reason no second control path exists;
+# that the triggering payload is carried through byte-for-byte, the same bargain
+# a rule action makes; that a confirmed step gates the next one, with ok:false
+# stopping the chain and ok:true continuing it; that a result answering a
+# *different* request does not end the wait, so two runs asking one module
+# cannot take each other's answers; that a module nothing is listening for is a
+# failed step within its timeout rather than a hang, which is the plan's fourth
+# constraint; that an on_failure branch and an "always" step both run while the
+# run still reads failed, because compensation happening does not mean the
+# failure did not; that the run record says "step 2 of 3" *while* it is on step
+# 2, which is what makes plan N step 5 mean anything after a crash; that a run
+# left in flight by a previous process is abandoned as failed with the step it
+# reached preserved — the documented policy, not resumed and not forgotten;
+# that a wedged run blocks neither Publish nor another workflow and that Close
+# cancels it rather than waiting out its timeout, which is the plan's second
+# constraint; and that the engine ignores its own events, so a workflow
+# triggering on "module.*" does not feed itself forever.
+BINDIR="$(mktemp -d)"
+EXE="$(go env GOEXE)"
+if go build -o "$BINDIR/workflowcheck$EXE" nexuscore/core/cmd/workflowcheck >"$OUT" 2>&1; then
+  if "$BINDIR/workflowcheck$EXE" >"$OUT" 2>&1; then
+    ok "workflowcheck end-to-end"
+    grep -E '^(fire-forget|confirmed|correlation|timeout|branching|in-progress|restart|non-blocking|clean-stop|self-trigger|PASS)' "$OUT" | sed 's/^/      /'
+  else
+    bad "workflowcheck end-to-end"; sed 's/^/      /' "$OUT"
+  fi
+else
+  bad "workflowcheck build"; sed 's/^/      /' "$OUT"
+fi
+rm -rf "$BINDIR"
+
+step "17. known defects (defectcheck)"
 # docs/KNOWN_BUGS.md, executed. Every entry there makes a factual claim about
 # how this system behaves, and claims rot — some were written against an older
 # Core, some were fixed in passing, some were inherited from a superseded
@@ -401,7 +558,7 @@ else
 fi
 rm -rf "$BINDIR"
 
-step "15. http smoke test"
+step "18. http smoke test"
 if command -v curl >/dev/null && command -v openssl >/dev/null; then
   if ./smoke-test.sh >"$OUT" 2>&1; then
     ok "smoke-test.sh"; grep -E '^(PASS|FAIL|== )' "$OUT" | sed 's/^/      /'
@@ -412,11 +569,11 @@ else
   echo "SKIP  smoke-test.sh (needs curl + openssl)"
 fi
 
-step "16. web dashboard (Plan C)"
+step "19. web dashboard (Plan C)"
 # The web/ dashboard is a standalone Vite + React app that talks to the Core
 # only over HTTP/SSE. Verify its own unit tests (SSE frame parser + payload
 # formatting) and that it builds to a static bundle. Self-skips without npm or
-# without web/, exactly like step 15 self-skips without curl/openssl.
+# without web/, exactly like step 18 self-skips without curl/openssl.
 if ! command -v npm >/dev/null 2>&1; then
   echo "SKIP  web dashboard (needs npm)"
 elif [ ! -d web ]; then

@@ -47,6 +47,7 @@ import (
 	"nexuscore/core/internal/rules"
 	"nexuscore/core/internal/secrets"
 	"nexuscore/core/internal/store/memstore"
+	"nexuscore/core/internal/workflows"
 )
 
 type check struct {
@@ -80,6 +81,8 @@ func main() {
 		{"KB-30", "FIXED", "the rules API exists, so OPERATIONS.md may not say otherwise", checkRulesAPIDocumented},
 		{"KB-30", "FIXED", "pgstore.Open touches no table, so a missing one is not a boot failure", checkOpenTouchesNoTable},
 		{"KB-31", "OPEN", "a non-positive ?limit= silently becomes 100, not 'no limit'", checkLimitSilentlyDefaults},
+		{"KB-33", "OPEN", "a workflow step is not counted by the rule engine's budget", checkWorkflowBypassesSpendLimit},
+		{"KB-34", "OPEN", "a step against a module that answers nothing still succeeds", checkFireAndForgetAlwaysSucceeds},
 	}
 
 	var failed int
@@ -1117,4 +1120,141 @@ func restoreEnv(keys ...string) func() {
 			}
 		}
 	}
+}
+
+// -------------------------------------------------------------- KB-33, KB-34
+
+// checkWorkflowBypassesSpendLimit asserts that the rule engine's budget does
+// not see a workflow step, which is KB-33 and is still true.
+//
+// Both engines run on one bus with one store, exactly as main.go wires them,
+// and the rule engine is given a limit of one action per minute. Twenty
+// triggers then produce twenty module requests through the workflow engine
+// while the rule engine's budget reports it took none — because it did take
+// none, and because nothing asked it whether anyone else could.
+func checkWorkflowBypassesSpendLimit() error {
+	bus := eventbus.New(1024)
+	st := memstore.New()
+
+	ruleEngine, err := rules.New(rules.Config{
+		Bus: bus, Store: st, Events: st, Logger: quiet(), MaxActionsPerMinute: 1,
+	})
+	if err != nil {
+		return err
+	}
+	defer ruleEngine.Close()
+
+	if _, err := st.CreateWorkflow(context.Background(), workflows.Workflow{
+		Trigger: "in.*",
+		Steps:   []workflows.Step{{ModuleID: "ai", Action: "completion"}},
+		Enabled: true,
+	}); err != nil {
+		return err
+	}
+	// Concurrency explicitly unlimited, so the only limit that could refuse
+	// anything here is the one under test. With the default of 16, a burst of
+	// 20 triggers is partly refused by the *concurrency* cap and the check
+	// would measure the wrong mechanism — which is itself the point KB-33
+	// makes: MAX_CONCURRENT_RUNS is not a spend control, and a check that let
+	// it stand in for one would be repeating the mistake in the register.
+	maxRuns := -1
+	wfEngine, err := workflows.New(workflows.Config{
+		Bus: bus, Store: st, Events: st, Logger: quiet(), MaxConcurrentRuns: maxRuns,
+	})
+	if err != nil {
+		return err
+	}
+	defer wfEngine.Close()
+
+	out := bus.Subscribe("module.ai.completion_request")
+	defer bus.Unsubscribe(out)
+
+	const triggers = 20
+	for i := 0; i < triggers; i++ {
+		bus.Publish(context.Background(), eventbus.Event{
+			ID: fmt.Sprintf("wf-%d", i), Topic: "in.thing", Source: "defectcheck",
+		})
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && wfEngine.Stats().Completed < triggers {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if s := wfEngine.Stats(); s.Refused != 0 {
+		return fmt.Errorf("the workflow engine refused %d runs with concurrency unlimited", s.Refused)
+	}
+
+	got := countBuffered(out)
+	if got != triggers {
+		return fmt.Errorf(
+			"%d requests reached the paid module's topic, want %d — if this is now fewer, "+
+				"something is limiting workflow steps and KB-33 is fixed", got, triggers)
+	}
+	if b := ruleEngine.Budget(); b.Actions != 0 || b.Refused != 0 {
+		return fmt.Errorf(
+			"the rule engine's budget reports actions=%d refused=%d; it now sees workflow "+
+				"steps, so KB-33 is fixed and this file overstates what is broken",
+			b.Actions, b.Refused)
+	}
+	return nil
+}
+
+// checkFireAndForgetAlwaysSucceeds asserts KB-34: a step against a module that
+// publishes no result is recorded as successful whether or not anything is
+// listening, so the next step runs and the run reads done.
+//
+// Nothing subscribes to the request topic here, which is what a stopped module
+// looks like from the bus's side. If this ever fails because the run came back
+// failed, a module grew a result topic or the engine learned to confirm — and
+// KB-34's entry needs rewriting rather than this check deleting.
+func checkFireAndForgetAlwaysSucceeds() error {
+	bus := eventbus.New(256)
+	st := memstore.New()
+
+	if _, err := st.CreateWorkflow(context.Background(), workflows.Workflow{
+		Trigger: "in.*",
+		Steps: []workflows.Step{
+			{ModuleID: "discord", Action: "send"},
+			{ModuleID: "obsidian", Action: "write"},
+		},
+		Enabled: true,
+	}); err != nil {
+		return err
+	}
+	engine, err := workflows.New(workflows.Config{
+		Bus: bus, Store: st, Events: st, Logger: quiet(),
+	})
+	if err != nil {
+		return err
+	}
+	defer engine.Close()
+
+	bus.Publish(context.Background(), eventbus.Event{
+		ID: "kb34", Topic: "in.thing", Source: "defectcheck",
+	})
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		done, err := st.ListRuns(context.Background(), workflows.RunFilter{Status: workflows.RunDone})
+		if err != nil {
+			return err
+		}
+		if len(done) == 1 {
+			if done[0].Step != 2 {
+				return fmt.Errorf("the run reached step %d, want 2 — the second step should have run", done[0].Step)
+			}
+			return nil
+		}
+		failed, err := st.ListRuns(context.Background(), workflows.RunFilter{Status: workflows.RunFailed})
+		if err != nil {
+			return err
+		}
+		if len(failed) > 0 {
+			return fmt.Errorf(
+				"the run failed (%q); a step against a silent module is now confirmed somehow, "+
+					"so KB-34 is fixed and this file overstates what is broken", failed[0].Error)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return fmt.Errorf("no run finished within the deadline")
 }

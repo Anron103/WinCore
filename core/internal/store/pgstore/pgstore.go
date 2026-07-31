@@ -124,6 +124,13 @@ func (s *Store) ListEvents(ctx context.Context, limit int) ([]eventbus.Event, er
 // deploy/migrations/0002_module_records.sql), matching memstore's behavior;
 // either way the stored row is returned via RETURNING so the caller sees the
 // assigned id and timestamp.
+//
+// sync_scope and updated_at (deploy/migrations/0006_module_records_sync.sql)
+// are handled the same way: an unset scope is left to the column's DEFAULT
+// rather than written as a literal here, so there is one place that decides
+// what "not stated" means. updated_at is set by this function rather than by a
+// trigger, for the reason tasks.updated_at is — one writer of a timestamp
+// cannot disagree with itself.
 func (s *Store) SaveRecord(ctx context.Context, rec store.Record) (store.Record, error) {
 	payload := rec.Payload
 	if len(payload) == 0 {
@@ -136,19 +143,28 @@ func (s *Store) SaveRecord(ctx context.Context, rec store.Record) (store.Record,
 		cols = append([]string{"id"}, cols...)
 		args = append([]any{rec.ID}, args...)
 	}
+	if rec.SyncScope != "" {
+		cols = append(cols, "sync_scope")
+		args = append(args, rec.SyncScope)
+	}
 	if !rec.CreatedAt.IsZero() {
 		cols = append(cols, "created_at")
 		args = append(args, rec.CreatedAt)
+	}
+	if !rec.UpdatedAt.IsZero() {
+		cols = append(cols, "updated_at")
+		args = append(args, rec.UpdatedAt)
 	}
 	placeholders := make([]string, len(args))
 	for i := range placeholders {
 		placeholders[i] = fmt.Sprintf("$%d", i+1)
 	}
 	query := fmt.Sprintf(
-		`INSERT INTO module_records (%s) VALUES (%s) RETURNING id, created_at`,
+		`INSERT INTO module_records (%s) VALUES (%s) RETURNING id, sync_scope, created_at, updated_at`,
 		strings.Join(cols, ", "), strings.Join(placeholders, ", "),
 	)
-	if err := s.db.QueryRowContext(ctx, query, args...).Scan(&rec.ID, &rec.CreatedAt); err != nil {
+	if err := s.db.QueryRowContext(ctx, query, args...).Scan(
+		&rec.ID, &rec.SyncScope, &rec.CreatedAt, &rec.UpdatedAt); err != nil {
 		return store.Record{}, fmt.Errorf("pgstore: save record: %w", err)
 	}
 	rec.Payload = payload
@@ -159,7 +175,7 @@ func (s *Store) SaveRecord(ctx context.Context, rec store.Record) (store.Record,
 // optionally filtered by recordType. limit <= 0 means "no limit," matching
 // store.Store and memstore exactly.
 func (s *Store) ListRecords(ctx context.Context, moduleID, recordType string, limit int) ([]store.Record, error) {
-	query := `SELECT id, module_id, record_type, payload, created_at FROM module_records WHERE module_id = $1`
+	query := `SELECT id, module_id, record_type, payload, sync_scope, created_at, updated_at FROM module_records WHERE module_id = $1`
 	args := []any{moduleID}
 	if recordType != "" {
 		query += fmt.Sprintf(" AND record_type = $%d", len(args)+1)
@@ -180,7 +196,8 @@ func (s *Store) ListRecords(ctx context.Context, moduleID, recordType string, li
 	var out []store.Record
 	for rows.Next() {
 		var rec store.Record
-		if err := rows.Scan(&rec.ID, &rec.ModuleID, &rec.RecordType, &rec.Payload, &rec.CreatedAt); err != nil {
+		if err := rows.Scan(&rec.ID, &rec.ModuleID, &rec.RecordType, &rec.Payload,
+			&rec.SyncScope, &rec.CreatedAt, &rec.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("pgstore: scan record: %w", err)
 		}
 		out = append(out, rec)

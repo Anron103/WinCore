@@ -101,15 +101,94 @@ wall-clock time — `24h` from process start means 07:00 only until the first
 restart. `@every 90m` gives the interval case back, so the choice was never
 symmetric. `core/internal/scheduler/README.md` has that decision in full.
 
+## §4c — The workflow engine is the one component that waits
+
+`core/internal/workflows`.
+
+A rule is one condition and one action, evaluated and forgotten. There is no
+memory between two rules and no way to say "…and only if that worked". A
+workflow is exactly that missing thing: a trigger matched the same way a rule's
+is, then steps that run in order, each deciding from the previous step's outcome
+whether to proceed.
+
+**It reaches a module the only way anything in Core reaches a module: by
+publishing an event.** A step names a module id and an action, and the engine
+publishes on `module.<id>.<action>_request` — composed, never stored, so a step
+cannot address something that is not a module request. There is no gRPC client
+in this package and no import of `core/internal/module`. A workflow that could
+dial would be a second control path to keep in step with the first, and §9's
+identity rules would have to be restated in it.
+
+Waiting is what makes it different from §4a and §4b, and everything unusual
+about it follows from that:
+
+- **A run executes on its own goroutine**, not on the subscription goroutine.
+  The dispatcher matches and returns. A step that waits thirty seconds would
+  otherwise stall every other workflow and, through the bus's buffer, start
+  dropping events — which is the failure §4 exists to prevent, reintroduced one
+  layer up.
+- **Every wait has a ceiling.** A module that is stopped publishes nothing, and
+  a wait without a timeout is a goroutine and a run record pinned forever. There
+  is no way to configure an unbounded one.
+- **A run is persisted before each step, not after it.** The record's whole
+  value is answering "where did this get to" after a crash, and a row written
+  afterwards is one step behind the truth at exactly the moment it is read.
+- **An interrupted run is abandoned, not resumed.** The engine cannot know
+  whether the step it was waiting on happened; no module here is idempotent and
+  nothing carries a deduplication key, so resuming would re-apply an unknowable
+  fraction of side effects that already landed. Failing the run states the only
+  true thing — nobody knows how far this got.
+
+The loop guard is one line: the engine ignores events carrying its own source.
+§4a needs a chain-depth counter because a rule's output is *meant* to feed other
+rules; a workflow step's output is meant for a module, so refusing the
+self-trigger outright costs nothing. Chaining through a module's result, a
+rule's output or a schedule firing still works.
+
+What it deliberately cannot do is **build a payload**. Every step publishes the
+triggering event's payload unchanged, which is §4a's bargain applied to a
+sequence. A step that could construct one needs an expression language, and the
+moment that exists every workflow is a program — with a syntax to version, a
+sandbox to argue about, and failure modes that belong to the language rather
+than to this system.
+
 ## §6 — Node roles
 
-**[inferred]** — from `core/internal/secrets/secrets.go`, which names a
-"server role node" with no desktop session.
+**[recovered]** — `core/internal/cluster`; previously inferred from
+`core/internal/secrets/secrets.go`, which names a "server role node" with no
+desktop session.
 
 Core is designed to run on more than one kind of machine: a Windows desktop
 with a logged-in user, and a headless Linux server. The difference that reaches
-the code is credential storage — a desktop has an OS keyring, a headless server
-does not — which is why the secrets package probes rather than assumes.
+the code first is credential storage — a desktop has an OS keyring, a headless
+server does not — which is why the secrets package probes rather than assumes.
+
+A node's role is now a declared value rather than a property of its hardware.
+`cluster.Role` has three: `client-only` (runs modules for the person at this
+machine, keeps nothing on anyone else's behalf), `server` (a Core other nodes
+are expected to reach), and `server+aggregate` (a server that also holds the
+merged view of what the others have). It is read from `NEXUSCORE_ROLE` at
+startup and defaults to `client-only` — the least privileged of the three,
+because a node that silently believed it was a server would be one whose
+absence is noticed much later, as data nobody kept. An unrecognized value stops
+the Core at boot with the variable named.
+
+**Membership is configuration, not negotiation.** Changing a role means
+restarting the node, and so does changing the peer list (`NEXUSCORE_PEERS`, a
+comma-separated list of addresses). That is the deliberate shape of this
+system's multi-node design: there is no live renegotiation to race with, no
+split brain to resolve, and no state machine that can disagree with the person
+who configured it. `cluster.Manager` is immutable after construction and has no
+mutator, which is that decision written where it cannot rot.
+
+What the role does *not* do yet is anything. No route, no store and no module
+behaves differently for it — the role vocabulary exists so that the Sync
+Manager (§7) has something to be written against, and the first thing that
+consumes a role must also be the first thing that enforces one, at the point of
+service rather than at startup. Peers are likewise inert: nothing dials them,
+so a peer's role and last-seen are recorded as *unknown* rather than guessed
+from configuration, and a peer's identity is its address until a handshake
+exists to ask it for a better one.
 
 ## §7 — Typed data, and the Sync Manager
 
@@ -121,12 +200,48 @@ the `(module_id, record_type)` pair rather than by a physical table per module.
 The reason is stated plainly: it keeps a new module from needing a new table —
 or a new `Store` method — every time one ships.
 
-The **Sync Manager** is the planned component that replicates module-scoped
-data between nodes. It is not built. Two things exist because of it: the
-`sync_scope` and `updated_at` columns are deliberately *omitted* from
-`module_records` until something reads them (adding them later is an additive
-migration), and `pgstore.SaveEvent` is idempotent on event id, because a module
-and a re-sync could both try to write the same event.
+The **Sync Manager** (`core/internal/sync`, Plan M) is the component that
+replicates module-scoped data between nodes. It is built. The `sync_scope` and
+`updated_at` columns it needed arrived as the additive migration this section
+predicted (`0006_module_records_sync.sql`), and `pgstore.SaveEvent`'s
+idempotency on event id — written for exactly this — is still waiting for the
+event half, which does not exist because events have no `sync_scope` to filter
+by.
+
+**It does not move a row itself.** Replication is PostgreSQL logical
+replication, and the filtering is done by **publication row filters**
+(PostgreSQL 15+). A node publishes `nexuscore_sync_global` (rows scoped
+`global`), `nexuscore_sync_all` (everything that may leave), and one
+`nexuscore_sync_module_<id>` per module it runs; a subscriber names the ones it
+wants — global plus its own modules for a `server`, the single `all` for a
+`server+aggregate`. The module-match decision is therefore made by the
+subscriber choosing publication *names*, which is what lets the whole thing work
+with no handshake and no node identity: the two nodes never have to agree on
+anything but the naming convention.
+
+The consequence worth understanding is what `local-only` buys. A `local-only`
+row appears in no publication at all, so it is not in the WAL stream any
+subscriber can ask for. It is not filtered out on arrival by code that could be
+wrong; there is nothing to arrive. No role, no misconfiguration and no bug in
+`core/internal/sync` can carry one off the node that wrote it.
+
+`core/internal/cluster` (§6) holds the membership this reads. Two things
+changed there in the doing: a peer address is now a **PostgreSQL connection
+string**, because the endpoint that has to be reachable is the peer's database
+rather than its HTTP port — and because that string can carry a password, the
+membership log line redacts it. Core itself still dials no peer: the
+replication connection is made by the local PostgreSQL server, and Core's only
+outbound call is one catalog read at startup to find out which publications the
+peer has.
+
+There is no multi-master and no conflict resolution: one primary per table,
+explicit row filters, and forward-only replication (`copy_data = false`), so a
+new subscription starts from the moment it exists and never back-fills.
+
+A task is the one record that should **not** be replicated: `module_records`
+and events are node-scoped data with a design for syncing, but a task is a
+statement about work happening in *this* node's process right now, and a
+replicated `running` task from a node that is down is worse than no record.
 
 Secrets are explicitly *out* of anything synced: the whole point of the secrets
 package is that credentials never sit in a config file that might be
@@ -213,10 +328,15 @@ decision, not a settled design.
 
 The order the system was built in: the admin surface and storage (Plan A), the
 gRPC module contract and proxy (B), the dashboard (C), then real modules
-(D–H), then the rule engine (I), the scheduler (J), and the task manager (K).
-What the citations in `main.go` meant by "what comes after this" is the module
-set and the orchestration layer — most of which now exists. `ROADMAP.md` is the
-live version of that list.
+(D–H), then the rule engine (I), the scheduler (J), the task manager (K), and
+the cluster manager scaffolding (L). What the citations in `main.go` meant by
+"what comes after this" is the module set and the orchestration layer — most of
+which now exists. `ROADMAP.md` is the live version of that list.
+
+Plan L is the first part built for something that does not exist yet: it is the
+membership vocabulary the Sync Manager (Part M, §7) will be written against,
+merged on its own so that the types and the configuration are settled and tested
+before the first behaviour has to agree with them across a network.
 
 Plan K is also the first change to `proto/module.proto` since five modules were
 built against it. It went in additive-only — one RPC, one enum, three messages,

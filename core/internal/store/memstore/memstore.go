@@ -17,15 +17,20 @@ import (
 	"nexuscore/core/internal/rules"
 	"nexuscore/core/internal/scheduler"
 	"nexuscore/core/internal/store"
+	// Aliased because this file also uses the standard library's sync. The
+	// Core's package is the one that needs qualifying, since the standard
+	// one is what a reader expects an unqualified "sync." to mean.
+	coresync "nexuscore/core/internal/sync"
 	"nexuscore/core/internal/tasks"
+	"nexuscore/core/internal/workflows"
 )
 
 // Store is a goroutine-safe, in-memory implementation of store.Store — and, in
-// rules.go, of rules.Store, in schedules.go, of scheduler.Store, and in
-// tasks.go, of tasks.Store. Those are four interfaces on one type on purpose:
-// the interfaces stay one-per-concern (so a future backend can implement any of
-// them alone) while an operator still configures exactly one place for data to
-// live.
+// rules.go, of rules.Store, in schedules.go, of scheduler.Store, in tasks.go,
+// of tasks.Store, and in workflows.go, of workflows.Store. Those are five
+// interfaces on one type on purpose: the interfaces stay one-per-concern (so a
+// future backend can implement any of them alone) while an operator still
+// configures exactly one place for data to live.
 type Store struct {
 	mu          sync.RWMutex
 	events      []eventbus.Event
@@ -33,10 +38,14 @@ type Store struct {
 	rules       []rules.Rule
 	schedules   []scheduler.Schedule
 	tasks       []tasks.Task
+	workflows   []workflows.Workflow
+	runs        []workflows.Run
 	seq         uint64
 	ruleSeq     uint64
 	scheduleSeq uint64
 	taskSeq     uint64
+	workflowSeq uint64
+	runSeq      uint64
 	maxEvents   int
 	evicted     uint64
 }
@@ -111,8 +120,17 @@ func (s *Store) ListEvents(_ context.Context, limit int) ([]eventbus.Event, erro
 	return out, nil
 }
 
-// SaveRecord assigns an id and timestamp if unset, appends the record, and
+// SaveRecord assigns an id and timestamps if unset, appends the record, and
 // returns it as stored.
+//
+// An empty SyncScope becomes sync.DefaultScope here rather than being left
+// blank, so that a record read back from memstore and one read back from
+// pgstore carry the same value — pgstore gets the default from the column's
+// DEFAULT, and a Core that reported a scope of "" on one backend and
+// "module-match" on the other would make the two stores disagree about a row
+// they both hold. memstore never replicates anything; it agrees about the
+// vocabulary anyway, which is the whole reason the two backends are
+// interchangeable.
 func (s *Store) SaveRecord(_ context.Context, rec store.Record) (store.Record, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -123,6 +141,12 @@ func (s *Store) SaveRecord(_ context.Context, rec store.Record) (store.Record, e
 	}
 	if rec.CreatedAt.IsZero() {
 		rec.CreatedAt = time.Now().UTC()
+	}
+	if rec.SyncScope == "" {
+		rec.SyncScope = string(coresync.DefaultScope)
+	}
+	if rec.UpdatedAt.IsZero() {
+		rec.UpdatedAt = rec.CreatedAt
 	}
 	s.records = append(s.records, rec)
 	return rec, nil

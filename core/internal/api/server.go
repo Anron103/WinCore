@@ -18,6 +18,7 @@ import (
 	"nexuscore/core/internal/rules"
 	"nexuscore/core/internal/secrets"
 	"nexuscore/core/internal/store"
+	"nexuscore/core/internal/workflows"
 )
 
 // Config is what New needs beyond the shared infrastructure — kept
@@ -55,6 +56,12 @@ type Config struct {
 	// 503 with instructions rather than 404.
 	Rules      rules.Store
 	RuleEngine *rules.Engine
+
+	// Workflows and WorkflowEngine wire up /api/v1/workflows, the same way and
+	// with the same nil behaviour: without NEXUSCORE_WORKFLOWS_ENABLED those
+	// routes answer 503 saying how to switch it on.
+	Workflows      workflows.Store
+	WorkflowEngine *workflows.Engine
 }
 
 // Server holds everything the HTTP handlers need.
@@ -66,6 +73,9 @@ type Server struct {
 
 	ruleStore  rules.Store
 	ruleEngine *rules.Engine
+
+	workflowStore  workflows.Store
+	workflowEngine *workflows.Engine
 
 	baseCtx        context.Context
 	webhookSecret  string
@@ -110,6 +120,8 @@ func New(bus *eventbus.Bus, st store.Store, modules *module.Manager, secretsStor
 		secrets:        secretsStore,
 		ruleStore:      cfg.Rules,
 		ruleEngine:     cfg.RuleEngine,
+		workflowStore:  cfg.Workflows,
+		workflowEngine: cfg.WorkflowEngine,
 		baseCtx:        baseCtx,
 		webhookSecret:  cfg.WebhookSecret,
 		allowedOrigins: parseOrigins(cfg.CORSOrigins),
@@ -205,6 +217,25 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/rules/budget", s.handleRulesBudget)
 	mux.HandleFunc("PUT /api/v1/rules/{id}", s.handleUpdateRule)
 	mux.HandleFunc("DELETE /api/v1/rules/{id}", s.handleDeleteRule)
+
+	// The workflow engine's admin surface (see workflows.go). Writable for the
+	// workflows, read-only for the runs: the engine is the only thing that may
+	// say a run happened.
+	//
+	// "runs" and "stats" are literal segments under the same prefix as
+	// "{id}", so "GET /api/v1/workflows/runs" and "GET /api/v1/workflows/{id}"
+	// both match a request for .../runs. ServeMux prefers the literal, which is
+	// what makes this safe — and it is also why no workflow id can ever be the
+	// string "runs" or "stats": ids are assigned by the store, never chosen by
+	// a caller.
+	mux.HandleFunc("GET /api/v1/workflows", s.handleListWorkflows)
+	mux.HandleFunc("POST /api/v1/workflows", s.handleCreateWorkflow)
+	mux.HandleFunc("GET /api/v1/workflows/stats", s.handleWorkflowsStats)
+	mux.HandleFunc("GET /api/v1/workflows/runs", s.handleListRuns)
+	mux.HandleFunc("GET /api/v1/workflows/runs/{id}", s.handleGetRun)
+	mux.HandleFunc("GET /api/v1/workflows/{id}", s.handleGetWorkflow)
+	mux.HandleFunc("PUT /api/v1/workflows/{id}", s.handleUpdateWorkflow)
+	mux.HandleFunc("DELETE /api/v1/workflows/{id}", s.handleDeleteWorkflow)
 
 	return s.withLogging(s.withCORS(mux))
 }

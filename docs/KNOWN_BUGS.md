@@ -6,7 +6,7 @@ running Core), the module lineage's merge notes, each module's *Known limits*,
 and the design documents' own contradictions.
 
 **This file is executable.** `core/cmd/defectcheck` provokes each entry on
-purpose and asserts what actually happens now — it is step 12 of
+purpose and asserts what actually happens now — it is step 17 of
 `./autotest.sh`. Entries marked **FIXED** have a regression check there; if one
 fails, a fix was undone. Entries marked **OPEN** have a check asserting the
 defect *still happens*; if one of those fails, the defect was fixed somewhere
@@ -63,6 +63,8 @@ Ordered by how much they block the system doing what it was built for.
 | [KB-30](#kb-30) | `OPERATIONS.md` described a Core that had not existed for three plans | **FIXED** | `defectcheck` ×2 |
 | [KB-31](#kb-31) | `?limit=` silently returns 100 while three other places promise "no limit" | **PARTLY FIXED** | `defectcheck` |
 | [KB-32](#kb-32) | Migrations added after the first `docker compose up` are never applied | **FIXED** (docs) | not checked — needs Docker |
+| [KB-33](#kb-33) | A workflow step bypasses the rule engine's spend limits | **OPEN** | `defectcheck` asserts it is still open |
+| [KB-34](#kb-34) | A fire-and-forget step reports success for a stopped module | **OPEN, BY DECISION** | `defectcheck` asserts it is still open |
 
 ---
 
@@ -942,10 +944,20 @@ tested.
 **Symptom.** Setting `NEXUSCORE_DATABASE_URL` against a fresh database fails at
 boot.
 
-**Why.** The migrations in `deploy/migrations/` (`0001_init.sql`,
-`0002_module_records.sql`, `0003_rules.sql`) are an operator step. Core's error
-messages say so, which is the only thing saving this from being worse — and
-there are now two such messages, because the rule engine added a third file.
+**Why.** Every file in `deploy/migrations/` — now `0001_init.sql` through
+`0006_module_records_sync.sql` — is an operator step. Core's error messages say
+so, which is the only thing saving this from being worse, and there are now
+several of them: the rule engine, the scheduler and the Sync Manager each name
+their own file when it is missing.
+
+The Sync Manager makes this worse in one specific way worth knowing about. Its
+migration has to be applied on **every node**, subscriber as well as publisher,
+because logical replication matches columns by name. A subscriber missing
+`sync_scope` does not fail at boot — it fails in its apply worker, a background
+process whose errors reach only the PostgreSQL log, and the visible symptom is
+a table that stays empty. Core checks for the column at startup and refuses
+rather than let that happen, which converts the worst case into the ordinary
+one, and does not make the migration any less manual.
 
 **The fix.** A migration runner: a `schema_migrations` table, migrations
 embedded in the `pgstore` binary with `go:embed`, applied either by an explicit
@@ -1582,7 +1594,17 @@ Postgres's and is not ours to change.
 **Symptom.** A developer using `deploy/docker-compose.dev.yml` pulls a branch
 that adds a migration, restarts, and the new table is not there. With
 `0004_schedules.sql` this is a boot failure naming the file; with
-`0005_tasks.sql` it is silent until a module reports a task.
+`0005_tasks.sql` it is silent until a module reports a task; with
+`0006_module_records_sync.sql` it is a boot failure only if
+`NEXUSCORE_SYNC_ENABLED` is set, and otherwise nothing, because nothing reads
+the columns.
+
+The same volume mechanism now also hides a `command:` change. `wal_level=logical`
+was added to the compose service for the Sync Manager, and unlike a migration
+that one *does* take effect on the next `up` — but only after a `down` that
+recreates the container. A developer who restarts the container without
+recreating it gets a Postgres still running `wal_level = replica`, which Core
+reports at startup as a refusal to sync.
 
 **Reproduce.**
 
@@ -1658,6 +1680,155 @@ command, and the problem was the sentence describing it, not the mount.
 | `web/README.md` | KB-26 |
 | This sweep | Fixes and regression checks for KB-1..KB-8, KB-13, KB-14, KB-18, KB-19, KB-21; `defectcheck` |
 | The Plan K sweep | KB-29 through KB-32 — the test harness, the compose migrations, and two documents that had drifted away from the code they describe |
+| The Plan M merge | No new entries. It found one defect in its own harness — the startup log wrote a peer's database password, because Plan L logged peer addresses and Plan M turned a peer address into a connection string — and fixed it in the same change (`sync.RedactPeerAddr`), so it was never a shipped defect. It also widened KB-16 and KB-32 above, which is where its operational cost lands. |
+| The Plan N merge | Two entries, KB-33 and KB-34, both open and both known before the code was written. KB-33 is the one that matters: the workflow engine can publish into a module that charges per event, and KB-2's limits live inside `rules.Engine` where it cannot reach them. KB-34 is a documented compromise rather than an oversight — four of five modules publish no result, so a step against one of them cannot mean more than "the request was sent". |
+
+---
+
+## KB-33
+### A workflow step bypasses the rule engine's spend limits entirely
+
+**Status: OPEN.** Known before Plan N was written, and shipped anyway with the
+switch off by default. It is the sharpest thing Plan N leaves behind.
+
+**Symptom.** `GET /api/v1/rules/budget` reports actions well under the limit
+while a paid module is being asked for completions as fast as a trigger matches.
+Nothing refuses, nothing counts, and nothing appears in the rule engine's
+`Refused`.
+
+**Reproduce.** Needs Postgres and `0007_workflows.sql`.
+
+```bash
+export NEXUSCORE_RULES_ENABLED=true NEXUSCORE_RULES_MAX_ACTIONS_PER_MINUTE=1
+export NEXUSCORE_WORKFLOWS_ENABLED=true
+./nexuscore
+
+# A workflow whose step targets the module that costs money.
+curl -sS -X POST localhost:8080/api/v1/workflows \
+  -H "Authorization: Bearer $NEXUSCORE_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"trigger":"webhook.*","steps":[{"module_id":"ai","action":"completion"}]}'
+
+# Publish twenty webhooks. The rule engine's limit is one action per minute.
+# Twenty module.ai.completion_request events appear anyway.
+curl -sS localhost:8080/api/v1/rules/budget \
+  -H "Authorization: Bearer $NEXUSCORE_ADMIN_TOKEN"   # actions: 0
+```
+
+**Why.** KB-2's rate limit and total ceiling are fields on `rules.Engine` —
+`perMin`, `maxTotal`, `allow()` — consulted by `rules.Engine.act` and by nothing
+else. `workflows.Engine.runStep` publishes directly onto the bus. When KB-2 was
+argued, the limit was said to belong "on whatever gains the ability to publish
+requests", and at the time there was exactly one such component. There are now
+two, and the limit is on one of them.
+
+`NEXUSCORE_WORKFLOWS_MAX_CONCURRENT_RUNS` is not a substitute. It bounds how
+many runs are *in flight*, not how many requests get published: 16 concurrent
+runs of a five-step workflow is 80 requests, repeatedly, for as long as the
+trigger keeps matching. A fire-and-forget step completes in microseconds, so the
+concurrency ceiling is not even a throttle.
+
+**The fix.** Lift the limiter out of `rules.Engine` into a small type both
+engines hold — a `Limiter` with `Allow() (bool, string)` and the counters behind
+`GET /api/v1/rules/budget`, constructed once in `main.go` and passed to both.
+The engines keep their own `Refused` counts; the budget becomes one number for
+the Core rather than one per component.
+
+**Why it works.** It puts the limit where the argument always said it belonged:
+on the boundary between "something in Core decided to act" and "a module was
+asked to spend money", which is one boundary crossed by two callers. It is
+additive — neither engine's behaviour changes when it is the only publisher —
+and it makes the next publisher free instead of making it the third place to
+copy the counters into.
+
+**Why it was not done sooner.** Plan N's scope was the workflow engine, and
+refactoring the rule engine's internals is Part 3's work, not Part 8's. Doing it
+inside this plan would have meant changing a component the plan did not name in
+order to ship one it did.
+
+**Where the fix fails, and the mitigation.** A shared limiter makes one runaway
+workflow starve the rules that were behaving — which is correct for a *spend*
+ceiling and wrong for a fairness one, and this is a spend ceiling. It also still
+counts actions rather than money (KB-28). *Mitigation:* keep the per-component
+`Refused` counters so "who used the budget" is answerable, and leave
+`NEXUSCORE_WORKFLOWS_ENABLED` off by default until it exists.
+
+**Refuse.** Giving the workflow engine its own second limit with its own second
+environment variable. Two independent budgets do not add up to a budget: the
+question an operator has is "how much will this Core spend", and two numbers
+that each refuse separately cannot answer it. Equally refuse treating
+`MAX_CONCURRENT_RUNS` as the spend control and documenting it as one.
+
+---
+
+## KB-34
+### A workflow step against a module that publishes no result always "succeeds"
+
+**Status: OPEN, BY DECISION.** The alternative makes the engine unusable with
+four of five modules.
+
+**Symptom.** A workflow's Discord step is recorded as successful and the next
+step runs, when Discord is stopped, misconfigured, or failed the send. The run
+reads `done`.
+
+**Reproduce.**
+
+```bash
+# A workflow whose first step targets a module that is not running.
+curl -sS -X POST localhost:8080/api/v1/workflows \
+  -H "Authorization: Bearer $NEXUSCORE_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"trigger":"webhook.*","steps":[
+        {"module_id":"discord","action":"send"},
+        {"module_id":"obsidian","action":"write"}]}'
+
+# Trigger it with every module stopped. Both steps "succeed"; the run is done.
+curl -sS localhost:8080/api/v1/workflows/runs \
+  -H "Authorization: Bearer $NEXUSCORE_ADMIN_TOKEN"
+```
+
+**Why.** A step's outcome is decided by its result event, and `Step.ResultTopic`
+is optional because only the AI module publishes one. Discord, Telegram,
+Obsidian and Notepad++ answer a request with nothing — no result topic, and
+deliberately no change event for their own write, which would be an echo loop.
+So for those four, the only thing the engine can observe is that the request
+reached the bus, and that is exactly what it reports.
+
+This is the same gap `ROADMAP.md` part 1 has recorded since Plan H ("a
+`write_request` is still not acknowledged"). Plan N did not create it; it made
+it load-bearing, because a rule that fires into a silent module was never
+claiming the module did anything, and a workflow step is.
+
+**The fix.** Give the four modules result topics. `ROADMAP.md` part 1 already
+specifies how: add `write_result` to **both** folder modules in the same change,
+with Plan F's correlation rule verbatim — `request_id` when the publisher
+supplied one, otherwise the request event's id, and always `event_id`. Then a
+workflow step sets `result_topic` and `result_field`/`result_failure_value` and
+the outcome becomes real. No engine change: the field already exists and is
+already honoured.
+
+**Why it works.** It fixes the cause rather than the symptom. The engine's
+question — "did the module do it?" — is only answerable by the module, and every
+other design (a timeout that assumes success, a health check before the step, an
+optimistic ack from Core) answers a different question and calls it the same
+name.
+
+**Why it was not done sooner.** It is four modules' work across Parts D, E, G
+and H, and Plan N's scope was the engine. Building it inside this plan would
+have meant changing four components the plan did not name.
+
+**Where the fix fails, and the mitigation.** A result topic tells you the module
+*accepted and performed* the local action, not that Discord's API delivered the
+message to a human, and not that the file survived the disk. *Mitigation:* say
+what the result means in each module's README, and keep `StepResult`'s
+distinction between a confirmed step and a fire-and-forget one visible wherever
+runs are shown — "succeeded (unconfirmed)" is honest; "succeeded" is not.
+
+**Refuse.** Making `result_topic` required, which removes four of five modules
+from every workflow. Equally refuse having Core synthesize a result event on the
+module's behalf: Core does not know whether the module did anything, and an
+acknowledgement invented by the component that asked is not an acknowledgement.
+Also refuse treating "the module is registered and running" as confirmation —
+`module.Manager` records status, and KB-3 is the entry about how much that used
+to be worth.
 
 The originals are kept at the repo root as history. `AUDIT.md` in particular is
 explicitly scoped "as of the Plan D merge" and its counts are stale by design —

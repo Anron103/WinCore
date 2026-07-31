@@ -17,15 +17,17 @@ nothing here is a defect report, which is `KNOWN_BUGS.md`.
 Merged from `PLAN_BDEFGH_MERGE.md` (the module/gRPC lineage: Plans B, D, E, F,
 G, H), `PLAN_C_MERGE.md` (the web dashboard, which is independent of that
 lineage), `PLAN_I_MERGE.md` (the rule engine), `PLAN_J_MERGE.md` (the
-scheduler) and `PLAN_K_MERGE.md` (the task manager). All five are kept at the
-repo root as history. The lineage file's live-defect table is not repeated here
-— it is `KNOWN_BUGS.md`.
+scheduler), `PLAN_K_MERGE.md` (the task manager), `PLAN_L_MERGE.md` (the
+cluster manager scaffolding), `PLAN_M_MERGE.md` (the Sync Manager) and
+`PLAN_N_MERGE.md` (the workflow engine). All eight are kept at the repo root as
+history. The lineage file's live-defect table is
+not repeated here — it is `KNOWN_BUGS.md`.
 
 ## If you only do five things
 
 > **Four of the previous five are done.** A defect sweep closed KB-1, KB-2,
 > KB-3, KB-4, KB-5, KB-6, KB-13, KB-14, KB-18, KB-19 and KB-21, and made KB-7,
-> KB-8 and KB-11 partly better. `core/cmd/defectcheck` (autotest step 12) keeps
+> KB-8 and KB-11 partly better. `core/cmd/defectcheck` (autotest step 15) keeps
 > them closed and asserts the remaining ones are still real. The list below is
 > what is left.
 
@@ -934,3 +936,494 @@ consumers already built against it.
   replicated `running` task from a node that is down is worse than no record.
   Write this down before the Sync Manager exists, not after — it is one sentence
   now and an argument later.
+
+---
+
+# Part 6 — the cluster manager scaffolding (Plan L)
+
+Plan L blocks Part M (the Sync Manager), and Part M is the plan every line of
+this part is addressed to. Plan L depends on nothing and deliberately *does*
+nothing: no node behaves differently for having a role. That is why it merged on
+its own — the membership vocabulary exists, with tests, before the first thing
+that has to agree with it across a network.
+
+## Resolved — do not re-litigate
+
+- **Three roles, and "unknown" is not a fourth.** `client-only`, `server`,
+  `server+aggregate` are a closed set for the reason `tasks.Status` is: a node
+  that could invent a role makes "which machine holds the shared state"
+  answerable only by someone who knows every node's private vocabulary. A peer
+  whose role has not been learned carries the **zero value**, which `Valid()`
+  rejects — that is "nobody has asked", not a role. `RoleUnknown` would make the
+  not-yet-known case indistinguishable from a configured one, which is the
+  confusion the zero value avoids.
+
+- **A role changes by restart, and there is no mechanism to change one at
+  runtime — not now and not later.** This is the project's decision that
+  multi-node behaviour is config-driven rather than negotiated, and the
+  consequences are why it is worth keeping: no renegotiation to race with, no
+  split brain, no state machine that can disagree with the operator. `Manager`
+  is immutable after `New` and carries no mutator at all; `clustercheck` asserts
+  that on the method set, so a later "small" convenience cannot arrive without
+  this argument being had first.
+
+- **The default is `client-only`, the least privileged of the three.** A wrong
+  default that silently believes it is a server is one whose absence other nodes
+  notice much later, as data nobody kept. A machine that should serve says so.
+
+- **Case and surrounding whitespace are tolerated; synonyms are not.**
+  `NEXUSCORE_ROLE=" Server "` is typing, not meaning. `aggregate` and `primary`
+  are refused, because a second name for a role is a second vocabulary.
+
+- **An unrecognized role is a boot failure naming the variable and listing the
+  three values — never a fallback to the default.** The failure that prevents is
+  quieter than a bad time zone: a typo that demotes a server to a client
+  produces a Core that works perfectly and keeps nothing. The role is resolved
+  to a typed `cluster.Role` inside `config.Load`, the same place and for the
+  same reason `NEXUSCORE_SCHEDULER_TIMEZONE` is resolved to a `*time.Location`.
+
+- **`NEXUSCORE_PEERS` splits like `NEXUSCORE_CORS_ORIGINS` but refuses a
+  repeated address, like `NEXUSCORE_MODULES` does.** Not inconsistent: trimming
+  and dropping blanks makes `"a, b,"` and `"a,b"` the same list, while a
+  duplicate is always a typo or a bad paste — deduplicating hides the mistake,
+  keeping both has Part M open two connections to one node and count it twice.
+
+- **A peer address is not validated for shape.** Whether it is `host:port` for
+  gRPC, a URL, or something else is the transport question Part M answers;
+  validating now would presume that answer. What is validated is what is
+  knowable today: non-empty, unique.
+
+- **`Node.ID` exists beside `Node.Addr` although they are equal in every record
+  this part can produce, and `Node.LastSeen` exists before anything can set it.**
+  Identity comes out of a handshake and there is none yet, so the address is the
+  only identity there is — but a node that moves address is the same node, and a
+  list keyed by address cannot say so. The peer record's shape is what Part M
+  gets written against; a field that appears together with the networking is a
+  field nothing written earlier can mean.
+
+- **The peer list is static and has no reload.** Changing peers is a restart,
+  for the same reason changing a role is. The engine and the scheduler poll
+  their stores because rules and schedules are *data*; membership is
+  configuration.
+
+## Act on these
+
+- **Nothing distinguishes `server` from `server+aggregate`, and Part M must
+  either give that difference behaviour or delete the third role.** Today the
+  two differ only in spelling — the aggregate node is defined as "the one that
+  holds the merged view", and nothing merges anything. A role naming a
+  capability the system does not have is documentation pretending to be
+  configuration, and it will be quoted back as if load-bearing. The first
+  assertion in M's harness should be that a `server+aggregate` node does
+  something a `server` node does not.
+
+- **No node knows its own identity or address, and Part M needs both.**
+  `Manager` holds a role and peers, not "who am I". A peer that dials in has to
+  be told who it reached, and an aggregate node reconciling two copies has to
+  record which node each came from. The three usual sources are not equivalent:
+  configured (`NEXUSCORE_NODE_ID`) survives a rebuild, hostname-derived collides
+  on two clones of one image, generated-and-persisted needs a store that exists
+  before the first sync. Pick before writing the handshake — the id ends up in
+  every synced record.
+
+- **A node cannot tell that a peer address is its own, and the ordinary
+  deployment makes that likely.** One `NEXUSCORE_PEERS` value pasted into all
+  three nodes gives every node itself as a peer. Nothing can detect it — the
+  local listen address is `cfg.ListenAddr`, frequently `:8080`, matching no peer
+  string — so it costs nothing today and becomes a node syncing with itself the
+  moment M dials. The fix then is the handshake: a node that recognises its own
+  id hangs up. String comparison on addresses will not work and should not be
+  attempted.
+
+- **`GET /api/v1/config` should report the role and the peers, and it is now
+  about four lines.** The endpoint already reports `listen_addr`,
+  `cors_origins`, `database` and `secrets_backend` — how this Core is
+  configured, never a secret — and the role is the most useful thing on that
+  list once there is more than one node. `Manager.Role()` and `Manager.Peers()`
+  are read-only and exist for this; the plan left the wiring out because it was
+  not required, not because it is unwanted. It lands in the same plan as the
+  schedules and tasks admin surface (parts 4 and 5).
+
+- **The role gates nothing, so today it is a label.** A `client-only` Core
+  serves every route a `server` does. Correct for this part — there is no sync
+  surface to refuse — but it means the first thing M adds is also the first
+  thing that can be misconfigured into uselessness: if the sync endpoint does
+  not check the local role before answering, a client-only node serves as a
+  server and the configuration becomes advisory. Check the role at the point of
+  service, not at startup, so the answer cannot drift from the value being
+  logged.
+
+- **Decide what a role means for `module_records` before writing the first
+  replication, and write the tasks exclusion down beside it.** Part 5 already
+  argues a task must **not** be replicated. The role vocabulary now gives that a
+  place to live: `server+aggregate` holds merged `module_records` and events
+  (`ARCHITECTURE.md` §7, which also puts secrets permanently out of scope), and
+  no role holds another node's tasks.
+
+- **`clustercheck` proves a negative, and negatives rot quietly.** The
+  no-networking constraint is checked by giving a Core a peer address the
+  harness owns and asserting nothing connects within two seconds of a fully
+  started Core. It is the only thing standing between "we chose not to dial" and
+  "we forgot we said we would not". When M makes dialling correct, do not delete
+  the check — invert it: the same harness, asserting the connection now happens
+  and carries the handshake. A negative check deleted rather than replaced is
+  how a constraint becomes folklore.
+
+---
+
+# Part 7 — the sync manager (Plan M)
+
+Plan M is the first part in this repo that could not be verified alone, which
+the plan said in advance rather than this discovering. It needed two real
+Postgres-backed Cores, and it got them: `synccheck`'s two-node half starts two
+Core processes against two databases and watches what crosses. Three of the
+decisions below were **changed by that harness failing**, not by review. That
+is the argument for the harness, and it is why nothing here should be trusted
+back to a reading of the code.
+
+## Resolved — do not re-litigate
+
+- **The module-match decision is made by the subscriber, by choosing
+  publication names.** A publisher offers `nexuscore_sync_global`,
+  `nexuscore_sync_all`, and one `nexuscore_sync_module_<id>` per module it
+  runs, and knows nothing about who reads them. A subscriber names global plus
+  one per module *it* runs. That is the whole reason this works with no
+  handshake, no node identity and no negotiation — the two nodes never have to
+  agree on anything except the naming convention, and the convention is in one
+  constant.
+
+- **A subscriber must never name a publication the publisher does not have, and
+  the check that it does not is not defensive.** `CREATE SUBSCRIPTION` naming a
+  missing publication succeeds with only a **WARNING**, and then the apply
+  worker dies on its first `START_REPLICATION` with `publication ... does not
+  exist` and retries forever. One module the peer happens not to run would stop
+  that peer's *entire* stream, including the modules it does run. This is why
+  `Applier.PeerPublications` exists and why the subscriber reads the peer's
+  catalog before subscribing. The warning at creation time reads like the
+  system tolerating it; it does not.
+
+- **`server+aggregate` now has behaviour, and it is exactly one thing:** it
+  subscribes to `nexuscore_sync_all` instead of global-plus-its-own-modules, so
+  it receives rows for modules it does not run. Part 6 asked for the difference
+  to be real or for the role to be deleted. It is real, it is the first
+  assertion in `synccheck`, and it is a unit test as well.
+
+- **`local-only` is enforced by absence, not by a filter.** No publication
+  selects it — not even the aggregate one, which is written as
+  `sync_scope IN ('module-match', 'global')` rather than
+  `sync_scope <> 'local-only'`. That was a deliberate change: under the
+  negation, a scope this build does not know about is *not* local-only, so it
+  matches, and an aggregate node ships a value nothing can interpret. Enumerate,
+  so the unknown case fails closed. `synccheck` asserts no publication so much
+  as mentions `local-only`.
+
+- **A peer address is a PostgreSQL connection string.** Part L left the shape
+  unvalidated saying it was the transport question M would answer; the
+  transport is logical replication, so the endpoint that must be reachable is
+  the peer's *database*. One list, one meaning. `host:port` — the form Part L's
+  own examples used — is refused at boot, naming the variable, because
+  otherwise it fails much later inside PostgreSQL as a message about a database
+  name.
+
+- **Core still dials no peer, and Part L's `clustercheck` no-dial check was
+  therefore *not* inverted.** Part 6 said to invert it when dialling became
+  correct. Dialling did not become correct: the replication connection is made
+  by the local PostgreSQL server to the peer's, and the one connection Core
+  opens is a single catalog read at startup, on the same connection string.
+  With sync off — the default — Core opens nothing at all, which is what
+  `clustercheck` still asserts and what `synccheck`'s `sync-off` check asserts
+  from the other side. A negative check kept because it is still true is not
+  folklore.
+
+- **Sync is forward-only: `copy_data = false`, always.** A subscription
+  replicates from the moment it exists and never back-fills. With no conflict
+  resolution — which this part deliberately does not have — a copy into a table
+  already holding the same primary keys ends as a duplicate-key error that
+  stops the apply worker permanently. Widening a node's scope does not retrieve
+  what it missed; that is an operator's explicit act.
+
+- **A subscription is replaced only when its publication list actually
+  changes.** Comparison is by set, because PostgreSQL returns the list in its
+  own order and comparing sequences would re-create a correct subscription on
+  every restart — which, with `copy_data = false`, silently loses everything
+  that happened in the gap. `synccheck` restarts a node and requires
+  `action=unchanged`.
+
+- **The row filter columns are in the replica identity, via a unique index
+  rather than `REPLICA IDENTITY FULL`.** A publication row filter naming a
+  column PostgreSQL cannot see in an UPDATE is refused *at write time* —
+  `cannot update table ... Column used in the publication WHERE expression is
+  not part of the replica identity` — so without this, every UPDATE on
+  `module_records` would start failing the moment a publication existed, on a
+  node that may not even be the one syncing. `FULL` also fixes it and costs
+  full-row WAL plus a sequential scan on apply.
+
+- **`NEXUSCORE_SYNC_ENABLED` defaults to off, for the scheduler's reason rather
+  than the rule engine's.** What needs consent is not a capability — a
+  replicated row causes nothing to happen — it is that switching it on issues
+  DDL against the operator's database, and against a schema that needs
+  migration 0006 first. Every way it cannot work is a boot failure naming what
+  is wrong: client-only role, memstore, `wal_level != logical`, missing
+  `sync_scope` column, `host:port` peer.
+
+- **Peer addresses are redacted in the startup log.** They were not, and
+  `synccheck` caught it: Part L logs the peer list, which was right when a peer
+  address was a host and a port, and became a way to write a database password
+  into every collected log the moment a peer address became a connection
+  string. Anything logging a peer from here on wants `sync.RedactPeerAddr`, or
+  better, `sync.SubscriptionName`, which is derived and carries nothing.
+
+- **Tasks are not replicated and never will be**, and secrets are permanently
+  out of scope. Part 5 already argued the first: a task is a statement about
+  work in *this* node's process, and a replicated `running` task from a node
+  that is down is worse than no record. That is now written down beside the
+  code that would have to do it.
+
+## Act on these
+
+- **A module cannot choose its own `sync_scope`, so `local-only` is currently
+  reachable only by writing SQL.** `store.Record` carries the field and both
+  stores round-trip it, but `CoreService.SaveRecord` has no scope on the
+  request, so every module-written row is `module-match`. This is the obvious
+  next increment and it is additive-only — one optional field on
+  `SaveRecordRequest`, the shape Plan K demonstrated. Until it exists, the
+  feature's most important value is the one nothing can use. Decide at the same
+  time whether an *absent* field means "module-match" (agreeing with the
+  column's DEFAULT) or "whatever the module said last time"; the first is the
+  only one that survives a module being restarted by a different operator.
+
+- **Nothing reconciles two nodes that write the same primary key**, and with
+  ids being `gen_random_uuid()` nothing will collide by accident — which means
+  the failure mode is not corruption but the *absence* of a failure mode
+  anybody has thought about. Before any plan lets two nodes write the same
+  logical row, decide whether that is single-primary-per-record (a node owns
+  its module's rows, which is what the current design implies) or something
+  else. The constraint says no multi-master; what it does not say is what
+  happens when someone does it anyway.
+
+- **A subscriber only receives a module's rows if the publisher publishes that
+  module, and a publisher only publishes modules it runs.** So a node holding
+  rows for a module it does not run — an aggregate node, most obviously —
+  cannot pass them on to a plain server that does run it. `Manager.Missing`
+  reports the gap and the startup log warns about it, which is the honest
+  minimum; closing it means either publishing per-module for every module *seen
+  in the table* rather than every module configured, or deciding that an
+  aggregate node is a sink and never a source. The second is simpler and is
+  probably right, but it is currently true by accident rather than by decision.
+  `TestFiltersAgreeWithReplicates` documents the gap as the exact place where
+  the Go rule and the SQL filters are allowed to disagree.
+
+- **Nothing reports replication health.** `pg_stat_subscription` knows whether a
+  subscription is streaming, how far behind it is, and whether its worker keeps
+  dying; Core reads none of it after startup. The failure this leaves open is
+  the one this whole design is otherwise careful about: a node that looks
+  configured and is not replicating. `GET /api/v1/config` should report the
+  role, the peers and each subscription's state — part 6 already asked for the
+  first two and it is now about six lines, with `Manager.Role()`,
+  `Manager.Peers()` and one query behind it.
+
+- **An orphaned replication slot pins the publisher's WAL forever, and nothing
+  here notices.** Dropping a subscription drops its slot on the peer, which
+  needs the peer to be reachable; a node decommissioned while its publisher was
+  down leaves a slot that grows the publisher's disk until it fills.
+  `DropSubscription`'s error explains the manual recovery, which is better than
+  nothing and is not a monitor. If a later plan adds any operational surface at
+  all, this belongs on it — it is the one failure in this part that takes a
+  server down rather than making data late.
+
+- **A node still does not know its own identity, and this part did not need
+  it.** Part 6 said to pick a source before writing the handshake. There is no
+  handshake — subscription names are derived from a hash of the peer's
+  connection string, which is stable, order-independent and needs no identity —
+  so the decision is genuinely deferred rather than dodged. It comes back the
+  moment a row needs to record *which node wrote it*, which is the first thing
+  any conflict story, any audit trail, and any "why is this here" question
+  needs. `NEXUSCORE_NODE_ID` remains the right answer for the stated reason: it
+  survives a rebuild, and a hostname collides on two containers from one image,
+  which is this project's own deployment.
+
+- **Replication is between databases, so a node with a peer it cannot reach
+  fails only that peer — but a node whose *own* PostgreSQL is misconfigured
+  fails at boot.** That asymmetry is deliberate and it is worth keeping in mind
+  when adding anything: local misconfiguration is the operator's mistake and
+  should stop the process; a remote node being down is Tuesday, and PostgreSQL
+  already retries it. Do not "improve" the second into the first.
+
+- **`autotest.sh` step 15 skips its two-node half by default, and a skipped
+  check protects nothing.** It needs two databases with `wal_level = logical`;
+  bringing up two is four lines of compose and nobody has written them.
+  `deploy/docker-compose.dev.yml` defines one Postgres. A second service — and
+  the two `NEXUSCORE_SYNC_TEST_DB_*` values pointing at them — would move the
+  only real proof of this part from "possible" to "on by default", which is the
+  difference between the pgstore tests running and the pgstore tests existing.
+
+---
+
+# Part 8 — the workflow engine (Plan N)
+
+Plan N is the first component that *waits*. A rule fires and forgets; a workflow
+dispatches a request and holds a subscription open until the answer arrives or
+its timeout expires. Almost everything below follows from that one difference.
+
+It blocks nothing that is planned. What it does is turn several of Part 3's open
+items from "worth doing" into "now load-bearing".
+
+## Resolved — do not re-litigate
+
+- **A step is an event on the topic the module already listens to, and there is
+  no second control path.** `module.<id>.<action>_request`, composed by
+  `workflows.RequestTopic`, never stored. The package has no gRPC client, no
+  module handle, and does not import `core/internal/module`. This was the
+  plan's first constraint and it is what keeps a module's inbound contract one
+  contract. If a later part wants a workflow to reach a module some other way,
+  the answer is that the module should publish that capability on a topic, not
+  that this package should learn to dial.
+
+- **The result topic is optional, and the reason is a fact about this repo, not
+  a preference.** Only the AI module publishes a result; Discord, Telegram,
+  Obsidian and Notepad++ publish nothing back (part 1, "A `write_request` is
+  still not acknowledged"). A step with no `result_topic` is fire-and-forget
+  and succeeds on publish. Do not "fix" this by making the field required —
+  that removes four of five modules from every workflow. Fix it by giving those
+  modules result topics, which is part 1's item and stays part 1's item.
+
+- **"Succeeded" means two different things and the distinction is deliberate.**
+  For a confirmed step it means the module said so; for a fire-and-forget step
+  it means the request reached the bus. Anything reporting on runs must not
+  flatten those into one word without saying which it had.
+
+- **Correlation is by the request event's id, in `event_id`.** Two runs waiting
+  on one module's result topic would otherwise take each other's answers.
+  `CorrelateAny` is the opt-out and is spelled as a sentinel so the unsafe
+  choice is deliberate. Any module that grows a result topic must echo
+  `event_id` — that is now load-bearing rather than a nicety, and it is another
+  reason part 1's "write the correlation rule down in `proto/README.md`" is
+  worth doing.
+
+- **Branching is a list with per-step conditions, not a graph.** It cannot
+  cycle, which is what makes `MaxSteps` × `MaxStepTimeout` a real bound on a
+  run rather than a hope. A general graph needs node ids, edges, a cycle check
+  and a join semantics, and no workflow this exists for is anything but a line
+  with the occasional alternative.
+
+- **A skipped step is not an outcome.** `on_failure` after a skipped
+  `on_success` still sees the failure. Treating a skip as a success would
+  silently disarm every branch after the first, which is the kind of bug nobody
+  reports because the workflow simply does less than it says.
+
+- **A run that executed a failing step reads `failed`, even if a later
+  compensating step succeeded.** The compensation happened; the failure still
+  did. The stored error is the *first* one for the same reason.
+
+- **Interrupted runs are abandoned, not resumed, and this is the plan's step 5
+  decision.** The engine cannot know whether the step it was waiting on
+  happened, no module here is idempotent, and nothing carries a deduplication
+  key, so resuming would re-apply an unknowable fraction of the side effects
+  that already landed. `workflows.AbandonedReason` is a constant so the query
+  is an equality. **The way to reopen this is not to argue about it — it is to
+  give a step a declared idempotency**, at which point resume becomes reachable
+  for the steps that claim it and stays refused for the rest.
+
+- **The engine ignores its own events, and that one line is the whole loop
+  guard.** A rule needs a chain-depth counter because a rule's output is meant
+  to feed other rules; a workflow step's output is meant for a module. Chaining
+  through a module's result, a rule's output or a schedule firing still works,
+  because none of those carry this `Source`.
+
+- **A run executes on its own goroutine and `dispatch` never blocks.** The
+  plan's second constraint is therefore structural, not a promise:
+  `workflowcheck` wedges a run inside a ten-minute step and then publishes 5000
+  events in a few milliseconds. Do not "improve" this by executing steps on the
+  subscription goroutine.
+
+- **`Close` cancels in-flight runs rather than waiting them out**, and writes
+  them failed. A Core that took `MaxStepTimeout` to stop is a Core that gets
+  killed instead, and a killed Core leaves rows the next boot has to sweep.
+
+- **Persistence is two interfaces composed, not one interface widened.**
+  `Definitions` and `Runs`, joined as `Store` — the shape `store.go` argues for
+  and KB-19 asks for. This part is the first whose persistence is genuinely two
+  concerns (configuration read whole; history written constantly), which is why
+  it is the first to compose.
+
+- **The API shipped with the engine.** The rule engine shipped without one and
+  had to be retrofitted (KB-1); doing that twice would have been a decision.
+  Runs are read-only over HTTP: the engine is the only thing that may say a run
+  happened.
+
+## Act on these
+
+- **A workflow bypasses the rule engine's spend controls completely, and this
+  is the sharpest thing this part leaves open.** KB-2's rate limit and total
+  ceiling are counters inside `rules.Engine`; nothing consults them when a
+  workflow step publishes into `module.ai.completion_request`.
+  `NEXUSCORE_WORKFLOWS_MAX_CONCURRENT_RUNS` bounds *concurrency*, not spend — 16
+  runs of a 5-step workflow is 80 requests, repeatedly, for as long as the
+  trigger keeps matching. The limit was always argued to belong "on whatever
+  gains the ability to publish requests"; there are now two such components and
+  the limit is on one of them. The fix is to lift the limiter out of
+  `rules.Engine` into something both engines hold — which is a small change now
+  and a much larger one after a third publisher exists.
+
+- **`rules.ActionNotify` still has no user.** Part 3 said Part N should either
+  use it or delete it, and Part N did neither: a workflow step routes to a
+  module by name, which is exactly what `notify` was the seam for, but it does
+  so by composing a topic rather than by calling a `NotifyFunc`. That was the
+  right call for this part — the seam has no Core-configured callback and a
+  topic is what the modules actually listen to — but it means a documented
+  action kind still does nothing. Delete it, or wire it to the workflow
+  engine's dispatch and make `notify` mean "hand this to the component that
+  knows how to reach modules".
+
+- **Two rules matching one event still both fire with no ordering, and now
+  something depends on it.** Part 3 said Part N would want `Rule.Priority` and
+  a stop-after-first-match. It turned out not to need them — a workflow's steps
+  are ordered inside the workflow — but a workflow *triggered by* a rule
+  inherits the ambiguity, and two workflows matching one event both start,
+  concurrently, with no defined order. If ordering matters to anything, decide
+  it once and apply it to both engines.
+
+- **Nothing links a run to the events its steps produced, except by reading the
+  log.** The run stores `trigger_event_id`, and each step's request event is in
+  the event store with `"source":"workflows"` — but there is no `run_id`
+  anywhere on the event, so "show me what run X actually published" is a
+  timestamp-range guess. This is the same gap part 3 records for rules
+  (`rule_id` on the follow-on event) and it has the same shape: it cannot go on
+  `eventbus.Event` without widening the type every module and the HTTP API
+  share, so it is a payload-envelope decision. Settle it once, for both.
+
+- **A step's payload is the trigger's, unchanged, and the second step usually
+  wants the first step's answer.** "Summarise this, then write *the summary*"
+  cannot be expressed: the Obsidian step receives the webhook body, not the
+  completion. This is the most likely next request from anyone who uses this,
+  and it is deliberately not built, because the moment a step can construct a
+  payload there is an expression language to specify, validate and version.
+  When it is built, the smallest honest version is "the previous step's result
+  payload becomes this step's payload", as one boolean per step — not a
+  template.
+
+- **`memstore` loses workflows, and a workflow is configuration.** That is the
+  memstore bargain and should not be special-cased. But note it is *sharper*
+  here than for rules: memstore also loses the runs, which are the record plan
+  N step 5 exists to preserve, so on memstore the restart guarantee degrades to
+  "within one process's life". Say so wherever workflows get a UI.
+
+- **The concurrency limit refuses silently after the first log line.** A run
+  refused because 16 were in flight is counted in `Stats().Refused` and logged
+  once per hundred; there is no event, no run row and nothing a dashboard would
+  notice. It is the same shape as the rule engine's refused actions and should
+  get the same answer, whatever that turns out to be.
+
+- **Nothing has run a workflow against a real module process.** `workflowcheck`
+  plays the module half in-process on the real bus, which proves the engine and
+  the topic convention but not that a real module answers on the topic the step
+  composed. The pieces already exist — `aicheck` drives a real AI module over
+  gRPC — and joining them would close the one gap between "the convention is
+  implemented twice" and "the two implementations agree".
+
+- **A run holds no record of *which* steps were skipped.** `Run.Step` is the
+  last step executed, so a run that skipped steps 2 and 3 and executed step 4
+  reads "step 4 of 5" with no way to tell that from one that ran all four. For
+  a linear workflow this is fine; for a branching one it is the first question
+  anybody asks. A per-step outcome list is the answer and was deliberately left
+  out; if it is added, decide at the same time how long it is kept.

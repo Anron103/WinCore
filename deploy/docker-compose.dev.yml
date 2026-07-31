@@ -1,6 +1,20 @@
 services:
   postgres:
     image: postgres:16
+    # wal_level = logical is what the Sync Manager needs (Plan M,
+    # core/internal/sync). It is set here rather than left to the operator
+    # because the failure without it is silent: CREATE PUBLICATION succeeds on a
+    # server running the default wal_level = replica, the catalog row appears,
+    # nothing errors, and the publication then streams nothing to anybody
+    # forever. Core checks the setting at startup and refuses rather than let
+    # that happen, but a dev database that simply works is better than a dev
+    # database that explains why it does not.
+    #
+    # It costs a little more WAL on a database that is not replicating, and
+    # nothing else. Changing it on a server that is already running needs a
+    # PostgreSQL restart, not a Core restart — which is the other reason to
+    # start with it on.
+    command: ["postgres", "-c", "wal_level=logical"]
     environment:
       POSTGRES_USER: nexuscore
       POSTGRES_PASSWORD: nexuscore-dev
@@ -15,10 +29,11 @@ services:
       # Read "on first init only" literally, because it is the sharp edge. The
       # image runs this directory when its data directory is *empty*, and the
       # named volume below survives `docker compose down`. So a migration added
-      # after you first ran compose — 0004_schedules.sql and 0005_tasks.sql are
-      # the live examples — will **never** be applied by pulling and
-      # restarting. You get a running Postgres missing its newest table, and
-      # (for tasks) no boot failure to tell you.
+      # after you first ran compose — 0004_schedules.sql, 0005_tasks.sql,
+      # 0006_module_records_sync.sql and 0007_workflows.sql are the live
+      # examples — will **never** be applied by pulling and restarting. You get
+      # a running Postgres missing its newest table, and (for tasks) no boot
+      # failure to tell you.
       #
       # To apply what a running database is missing:
       #   for f in deploy/migrations/*.sql; do

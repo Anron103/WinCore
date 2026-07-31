@@ -22,6 +22,7 @@ import (
 
 	"nexuscore/core/internal/api"
 	"nexuscore/core/internal/auth"
+	"nexuscore/core/internal/cluster"
 	"nexuscore/core/internal/config"
 	"nexuscore/core/internal/eventbus"
 	"nexuscore/core/internal/module"
@@ -33,7 +34,9 @@ import (
 	"nexuscore/core/internal/store"
 	"nexuscore/core/internal/store/memstore"
 	"nexuscore/core/internal/store/pgstore"
+	"nexuscore/core/internal/sync"
 	"nexuscore/core/internal/tasks"
+	"nexuscore/core/internal/workflows"
 )
 
 func main() {
@@ -54,6 +57,34 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+
+	// Membership before anything external is touched: this is local state and
+	// a bad NEXUSCORE_ROLE should be refused before a database connection is
+	// opened, not after. Nothing here dials a peer, and that stayed true when
+	// the Sync Manager arrived: replication connects the local PostgreSQL to
+	// the peer's, never this process. The whole cost of a multi-node
+	// configuration on a single-node Core is still this log line.
+	//
+	// It is logged rather than merely held because a node's role is invisible
+	// otherwise: a machine that was meant to be a server and came up
+	// client-only looks identical from the outside until somebody goes looking
+	// for data it was never keeping. See core/internal/cluster and
+	// docs/ARCHITECTURE.md §6.
+	clusterMgr, err := cluster.New(cluster.Config{Role: cfg.Role, Peers: cfg.Peers})
+	if err != nil {
+		return err
+	}
+	// Redacted, because Plan M changed what a peer address is. Part L logged
+	// host and port; a peer address is now a PostgreSQL connection string, and
+	// those routinely carry a credential — so the log line that made a
+	// wrongly-configured node visible would also have written a database
+	// password into every collected log. The line still says how many peers
+	// there are and where they are, which is what it was for.
+	peerAddrs := sync.RedactPeerAddrs(clusterMgr.PeerAddrs())
+	logger.Info("nexuscore: cluster membership",
+		"role", clusterMgr.Role(),
+		"peers", len(peerAddrs),
+		"peer_addrs", strings.Join(peerAddrs, ","))
 
 	// memstore by default; pgstore (a separate Go module — see this
 	// repo's README, "About pgstore") when NEXUSCORE_DATABASE_URL is set.
@@ -175,6 +206,54 @@ func run(logger *slog.Logger) error {
 		defer sched.Stop()
 	}
 
+	// The workflow engine is the third component that is off unless asked for,
+	// and it is the first for which *both* earlier reasons apply at once. It
+	// has the rule engine's capability — a step publishes onto a module's
+	// inbound "*_request" topic — and the scheduler's migration problem, since
+	// turning it on against a database without 0007_workflows.sql fails at
+	// boot. See core/internal/workflows and NEXUSCORE_WORKFLOWS_ENABLED.
+	//
+	// It is constructed after the rule engine and the scheduler on purpose:
+	// both are event sources a workflow may legitimately trigger on, and an
+	// engine that subscribes before they exist would still be correct but would
+	// make the startup log read as though it could not be.
+	//
+	// It takes the store under two interfaces for the reason the two before it
+	// do: workflows.Store for the workflows and their runs, store.Store (as
+	// workflows.EventSaver) so the step requests it publishes are persisted like
+	// every other event.
+	var (
+		workflowStore  workflows.Store
+		workflowEngine *workflows.Engine
+	)
+	if cfg.WorkflowsEnabled {
+		ws, ok := st.(workflows.Store)
+		if !ok {
+			return fmt.Errorf(
+				"NEXUSCORE_WORKFLOWS_ENABLED is set but the active store (%s) does not persist workflows", database)
+		}
+		workflowStore = ws
+		workflowEngine, err = workflows.New(workflows.Config{
+			Bus:               bus,
+			Store:             ws,
+			Events:            st,
+			ReloadInterval:    cfg.WorkflowsReloadInterval,
+			MaxConcurrentRuns: cfg.WorkflowsMaxConcurrentRuns,
+			Logger:            logger,
+		})
+		if err != nil {
+			return fmt.Errorf(
+				"starting the workflow engine (with NEXUSCORE_DATABASE_URL set, did you run "+
+					"deploy/migrations/0007_workflows.sql against it?): %w", err)
+		}
+		// Deferred before the modules are started, so it stops before them: a
+		// step dispatched into a module that has already gone is a request
+		// nothing will answer, and Close failing those runs with "the Core is
+		// shutting down" is a better record than a timeout that implies the
+		// module was broken.
+		defer workflowEngine.Close()
+	}
+
 	// Task reporting is the one component here with no switch, and that is a
 	// decision rather than an oversight. The rule engine is off because it can
 	// publish anywhere; the scheduler is off because enabling it against a
@@ -195,6 +274,92 @@ func run(logger *slog.Logger) error {
 	if taskStore == nil {
 		logger.Warn("nexuscore: the active store does not persist tasks; modules that report task status will get an error",
 			"database", database)
+	}
+
+	// The Sync Manager replicates module_records between nodes
+	// (core/internal/sync, docs/ARCHITECTURE.md §7). Off unless asked for, and
+	// when asked for, every way it cannot work is a boot failure naming what
+	// is wrong — because unlike task reporting, something was switched on, and
+	// a node that was told to replicate and quietly did not is a node whose
+	// data nobody notices is missing until they go looking for it.
+	//
+	// It runs here, after the store and before the modules start, for two
+	// reasons. It needs the store, obviously; less obviously, it must run
+	// before this node starts producing rows, so that a row written in the
+	// first second of uptime is inside the publication rather than a special
+	// case nobody thought about.
+	//
+	// Note what is *not* happening: Core is not dialling a peer to replicate.
+	// It reads one catalog table on each peer to find out which publications
+	// exist — see sync.Manager.Wants for why a subscription must not name one
+	// that does not — and the replication connection itself is made by the
+	// local PostgreSQL server. Part L's constraint that Core dials no peer
+	// survives this part intact, which is why clustercheck's check of it is
+	// still a real check and was not inverted.
+	if cfg.SyncEnabled {
+		syncMgr, err := sync.New(sync.Config{
+			Role:    clusterMgr.Role(),
+			Modules: moduleNames(cfg.Modules),
+			Peers:   clusterMgr.Peers(),
+		})
+		if err != nil {
+			return err
+		}
+		// config.Load already refused a client-only node with sync on, before
+		// the database connection was opened. This is the belt to those
+		// braces, for cluster.New's stated reason: a Manager that agreed to
+		// replicate on a node that must not is a bug whose symptom appears on
+		// another machine.
+		if !syncMgr.Participates() {
+			return fmt.Errorf(
+				"NEXUSCORE_SYNC_ENABLED is set but NEXUSCORE_ROLE is %s, which never publishes "+
+					"or subscribes", clusterMgr.Role())
+		}
+		applier, ok := st.(sync.Applier)
+		if !ok {
+			return fmt.Errorf(
+				"NEXUSCORE_SYNC_ENABLED is set but the active store (%s) cannot replicate: "+
+					"set NEXUSCORE_DATABASE_URL to a PostgreSQL 15 or newer server with "+
+					"wal_level = logical", database)
+		}
+
+		syncCtx, cancelSync := context.WithTimeout(context.Background(), syncSetupTimeout)
+		report, err := syncMgr.Apply(syncCtx, applier)
+		cancelSync()
+
+		// The publications are logged whatever happened, because they are what
+		// this node offers and they are created before any peer is contacted —
+		// so on the failure path they are the half that did work.
+		logger.Info("nexuscore: sync manager",
+			"role", report.Role,
+			"publishes", strings.Join(report.PublicationsOffered, ","),
+			"created", strings.Join(report.PublicationsCreated, ","),
+			"dropped", strings.Join(report.PublicationsDropped, ","))
+		for _, p := range report.Peers {
+			// The peer's address is a connection string and can carry a
+			// password, so the subscription name is logged instead. It is what
+			// pg_stat_subscription shows, which is where an operator looks next.
+			logger.Info("nexuscore: sync peer",
+				"subscription", p.Name,
+				"action", p.Action,
+				"subscribes", strings.Join(p.Publications, ","))
+			if len(p.MissingModules) > 0 {
+				logger.Warn(
+					"nexuscore: this peer publishes nothing for some modules this node runs; "+
+						"either it does not run them, or it has not restarted since sync was enabled",
+					"subscription", p.Name, "modules", strings.Join(p.MissingModules, ","))
+			}
+		}
+
+		// A peer that could not be reached is reported, not fatal — the same
+		// call StartAll makes about a module that will not start. One node
+		// being down must not stop the others from serving, and PostgreSQL
+		// retries the replication connection on its own once a subscription
+		// exists.
+		if err != nil {
+			logger.Error("nexuscore: some peers could not be set up; Core is serving without them",
+				"error", err)
+		}
 	}
 
 	modules := module.NewManager(module.Deps{Bus: bus, Store: st, Secrets: secretsStore, Tasks: taskStore, Logger: logger})
@@ -243,6 +408,8 @@ func run(logger *slog.Logger) error {
 		BaseContext:    ctx,
 		Rules:          ruleStore,
 		RuleEngine:     ruleEngine,
+		Workflows:      workflowStore,
+		WorkflowEngine: workflowEngine,
 	}, logger)
 
 	// Every route is behind the admin bearer token except the two the
@@ -355,6 +522,31 @@ const (
 	httpShutdownTimeout = 10 * time.Second
 	moduleStopTimeout   = 10 * time.Second
 )
+
+// syncSetupTimeout bounds the whole Sync Manager startup: the readiness check,
+// the publications, and one catalog read plus one CREATE SUBSCRIPTION per peer.
+//
+// It has to be generous, because CREATE SUBSCRIPTION creates a replication slot
+// on the peer and that is a round trip to another machine, and it has to exist
+// at all, because without it an unreachable peer makes Core hang before opening
+// its listener — the failure KB-14 was about, arriving by a new route.
+const syncSetupTimeout = 30 * time.Second
+
+// moduleNames is the module id list the Sync Manager filters by: the same
+// NEXUSCORE_MODULES the Manager registers, in the same order.
+//
+// It is derived from cfg.Modules rather than from the running module.Manager on
+// purpose. A module that failed to start is still a module this node is
+// configured to run, and its records should still replicate here — otherwise a
+// module that is briefly down changes what this node keeps, and restarting it
+// would not bring back the rows that arrived while it was.
+func moduleNames(specs []config.ModuleSpec) []string {
+	out := make([]string, 0, len(specs))
+	for _, s := range specs {
+		out = append(out, s.Name)
+	}
+	return out
+}
 
 // failedModules names the modules currently in the failed state, so the
 // startup log says which ones need attention rather than only how many.

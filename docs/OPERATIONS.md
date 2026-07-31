@@ -78,10 +78,13 @@ Full request/response detail for every route is in `TESTING.md` §6.
 
 ## 2. Boot: what is fatal and what is not
 
-Order in `core/cmd/nexuscore/main.go`: config → store → bus → secrets probe →
-module *registration* → signal handler → `StartAll` → **then** the HTTP
-listener. The listener is last, which is why a slow module delays the port
-opening (`AUDIT.md` B-3).
+Order in `core/cmd/nexuscore/main.go`: config → cluster membership → store →
+bus → secrets probe → module *registration* → signal handler → **the HTTP
+listener** → `StartAll`. The listener opens *before* the modules are started, so
+a slow module no longer delays the port answering — that was `AUDIT.md` B-3 and
+it is fixed (`KNOWN_BUGS.md` **KB-14**). Membership is first because it is local
+state: a misspelt `NEXUSCORE_ROLE` should be refused before a database
+connection is opened.
 
 **Fatal — Core exits 1 and prints `nexuscore: fatal`** (all verified):
 
@@ -92,7 +95,14 @@ opening (`AUDIT.md` B-3).
 | A module in the list that is not built in and has neither `_COMMAND` nor `_ADDR` | `module "nosuch" is not built into Core: set NEXUSCORE_MODULE_NOSUCH_COMMAND …` |
 | `_COMMAND`/`_ADDR` set for `echo` (built in) | `module "echo" is built into Core, so it takes no NEXUSCORE_MODULE_ECHO_COMMAND or _ADDR` |
 | `NEXUSCORE_DATABASE_URL` set and unreachable | `connecting to NEXUSCORE_DATABASE_URL (did you run deploy/migrations/0001_init.sql …)` |
-| The listen address is taken | `http server: listen tcp 127.0.0.1:8080: bind: address already in use` |
+| `NEXUSCORE_ROLE` is not one of the three roles | `config: NEXUSCORE_ROLE: cluster: unknown role "primary" (want one of client-only, server, server+aggregate)` |
+| A peer listed twice in `NEXUSCORE_PEERS` | `config: NEXUSCORE_PEERS: cluster: peer "10.0.0.2:8080" is listed more than once` |
+| `NEXUSCORE_SYNC_ENABLED` with `NEXUSCORE_ROLE=client-only` | `config: NEXUSCORE_SYNC_ENABLED is set but NEXUSCORE_ROLE is client-only, which never publishes or subscribes …` |
+| `NEXUSCORE_SYNC_ENABLED` with a `host:port` peer | `config: sync: NEXUSCORE_PEERS entry "10.0.0.2:8080" is not a PostgreSQL connection string …` |
+| `NEXUSCORE_SYNC_ENABLED` with no database | `NEXUSCORE_SYNC_ENABLED is set but the active store (memory) cannot replicate …` |
+| `NEXUSCORE_SYNC_ENABLED` against `wal_level = replica` | `pgstore: this server has wal_level = "replica", so logical replication cannot work …` |
+| `NEXUSCORE_SYNC_ENABLED` without migration 0006 | `pgstore: module_records has no sync_scope column — run deploy/migrations/0006_module_records_sync.sql …` |
+| The listen address is taken | `listening on :8080 (is another Core already running?): listen tcp :8080: bind: address already in use` |
 
 The doubled `config: config:` prefix is cosmetic — `main.go` wraps an error the
 `config` package already labelled.
@@ -184,8 +194,9 @@ the module yourself, or point Core at that address. The check harnesses
   `/api/v1/events` costs more as the store fills — now bounded by the cap
   rather than growing forever.
 - `NEXUSCORE_DATABASE_URL` switches to `pgstore`. **`pgstore.Open` does not run
-  migrations** — apply `deploy/migrations/0001_init.sql`,
-  `0002_module_records.sql` and `0003_rules.sql` yourself first.
+  migrations** — apply everything in `deploy/migrations/` yourself first
+  (`0001_init.sql` through `0006_module_records_sync.sql`; every file is
+  idempotent, so re-running the set is safe).
   **Be precise about when a missing table bites, because it is not at boot.**
   `Open` connects and pings; it touches no table. So a Core against a database
   with *no* migrations at all still boots, still serves, and still answers
@@ -239,6 +250,61 @@ the module yourself, or point Core at that address. The check harnesses
   stops such a chain after 3 hops and logs
   `msg="rules: chain depth limit reached"`. If you see that line, a rule is
   feeding itself.
+
+**Workflows**
+
+- The workflow engine is **off unless `NEXUSCORE_WORKFLOWS_ENABLED` is set**,
+  and it is the first component for which *both* earlier reasons apply at once.
+  It has the rule engine's capability — a step publishes onto a module's inbound
+  `*_request` topic — and the scheduler's migration problem, since turning it on
+  against a database without `deploy/migrations/0007_workflows.sql` is a boot
+  failure.
+- **A workflow step is not counted by the rule engine's budget.** `GET
+  /api/v1/rules/budget` reports nothing about workflow steps, because KB-2's
+  limits are counters inside `rules.Engine` and a workflow publishes directly.
+  `NEXUSCORE_WORKFLOWS_MAX_CONCURRENT_RUNS` (default 16) bounds *concurrency*,
+  not spend: 16 concurrent runs of a five-step workflow is 80 requests,
+  repeatedly. If a workflow step targets a module that charges per event, that
+  is the number to think about. **KB-33.**
+- **There is a workflows API**, and it is the normal way to write one:
+  `GET/POST/PUT/DELETE /api/v1/workflows`, `GET /api/v1/workflows/{id}`, and the
+  read-only `GET /api/v1/workflows/runs`, `/runs/{id}` and `/stats` — all behind
+  the admin token. Every write calls `Engine.Reload()` before it answers. Runs
+  are read-only on purpose: the engine is the only thing that may say a run
+  happened. SQL against the two tables still works and is picked up on restart
+  or on `NEXUSCORE_WORKFLOWS_RELOAD_INTERVAL`.
+- **A step against Discord, Telegram, Obsidian or Notepad++ always reports
+  success**, because those four publish no result event — the step succeeds when
+  its request reaches the bus, which is not the same as the module having done
+  anything. Only `module.ai.completion_result` gives a real answer today.
+  **KB-34.**
+- A step that *does* name a result topic fails on timeout (30s by default, 10
+  minutes maximum) rather than hanging, and the failure names the topic it was
+  waiting on. A stopped module looks exactly like a slow one until then.
+- **Interrupted runs are abandoned, not resumed.** A clean shutdown fails its
+  own in-flight runs; a crash leaves them `running` and the next boot sweeps
+  them, logging `msg="workflows: runs were still in flight when this Core last
+  stopped"`. Either way the row records the step it reached and the reason. The
+  engine cannot know whether the step it was waiting on happened, and no module
+  here is idempotent, so re-running it would risk duplicating a side effect that
+  already landed. Find them with
+  `GET /api/v1/workflows/runs?status=failed`.
+- The sweep closes every `running` row in **this database**, with no notion of
+  which process wrote it. That is correct for one Core per database — runs never
+  replicate — and wrong for two Cores sharing one, which is not supported.
+- With `memstore` both the workflows *and* their runs are **empty at every
+  boot**, so the restart guarantee degrades to "within one process's life".
+  Workflows in production means `pgstore`.
+- Events the engine publishes carry `"source":"workflows"` and are persisted
+  like any other. The engine ignores events carrying that source, which is what
+  stops a workflow triggering on `module.*` from feeding itself.
+- The startup log line says how many loaded and how many runs it closed out:
+  `msg="workflows: engine started" workflows=2 abandoned_runs=0 max_concurrent_runs=16`.
+  A workflow the store holds but that fails validation is logged and skipped,
+  not fatal.
+- A run refused because the concurrency limit was reached is **dropped, not
+  queued**, counted in `GET /api/v1/workflows/stats` as `refused`, and logged
+  once and then every hundredth.
 
 **Schedules**
 
@@ -313,6 +379,100 @@ the module yourself, or point Core at that address. The check harnesses
   tasks only**. A Core holding 10,000 simultaneously unfinished jobs grows rather
   than dropping live work — that is deliberate, and it is also the honest symptom
   of a module that stopped reporting completion. Nothing logs when it happens.
+
+**Cluster membership**
+
+- The boot log says what this node thinks it is, before the port opens:
+  `msg="nexuscore: cluster membership" role=server+aggregate peers=2 peer_addrs=postgres://nexuscore:***@10.0.0.2:5432/nexuscore,…`.
+  A Core nobody configured logs `role=client-only peers=0`, which is the normal
+  single-node case and not a degraded one.
+- **Core dials no peer, with sync on or off.** With `NEXUSCORE_SYNC_ENABLED`
+  unset — the default — the peer list is inert and a peer being down, wrong or
+  imaginary has no effect on this Core at all; `autotest.sh` step 14 asserts that
+  by watching an address it owns. With sync on, the replication connection is
+  made by the **local PostgreSQL server** to the peer's, and the only thing Core
+  itself opens is one catalog read at startup.
+- **A peer address is a PostgreSQL connection string** from Plan M on, not
+  `host:port`. Older notes and older `.env` files say otherwise; a `host:port`
+  entry is now refused at boot. The membership log line **redacts** any password
+  in it, so what you see there is not literally what you configured.
+- **Changing `NEXUSCORE_ROLE` or `NEXUSCORE_PEERS` takes a restart**, by design —
+  membership here is configuration, not something the nodes negotiate. There is
+  no route and no signal that changes either at runtime.
+- A misspelt role is a **boot failure**, not a fallback to the default: the whole
+  point is that a server which quietly came up `client-only` would work perfectly
+  and keep nothing. A duplicate peer is likewise refused rather than collapsed.
+- **The role now gates one thing: replication.** `client-only` never publishes or
+  subscribes, and asked to (`NEXUSCORE_SYNC_ENABLED`) it refuses to boot.
+  `server+aggregate` receives rows for modules it does not run; `server` does
+  not. Every route is still served identically by all three.
+- `GET /api/v1/config` does **not** report the role, the peers or the
+  subscription state. Until it does, the boot log is the only place to read them
+  from a running process — and for whether replication is actually *flowing*, the
+  only place at all is `pg_stat_subscription` on the subscriber.
+
+**Replication (`NEXUSCORE_SYNC_ENABLED`)**
+
+- **Nothing here retries, and that is correct.** Once a subscription exists,
+  PostgreSQL's apply worker reconnects on its own. A peer that was unreachable at
+  startup is logged as an error and the Core serves without it — but its
+  subscription was never created, so **that peer starts flowing only after a
+  restart**. One unreachable peer never affects the others.
+- **What a running node did is in two places.** `nexuscore: sync manager` lists
+  the publications this node offers and which were created or dropped this boot;
+  one `nexuscore: sync peer` line per peer gives the subscription name, whether it
+  was `created`, `replaced`, `unchanged` or `dropped`, and what it subscribes to.
+  Peers are identified by subscription name rather than address, because an
+  address can carry a password.
+- **Is it actually replicating?** On the subscriber:
+
+  ```sql
+  SELECT subname, pid IS NOT NULL AS running, latest_end_lsn, latest_end_time
+    FROM pg_stat_subscription;
+  ```
+
+  `running = false` with a subscription that exists means the apply worker is
+  dying and restarting — the reason is in the **PostgreSQL** log, not Core's.
+  The usual causes are a missing column on this side (migration 0006 not applied
+  here) and a publication named that the publisher does not have.
+- **Rows stopped arriving for one module.** Almost always the publisher no longer
+  offers it: check `SELECT pubname FROM pg_publication` there. Core warns at
+  startup on the subscriber — *"this peer publishes nothing for some modules this
+  node runs"* — naming the modules. Either the peer dropped that module from
+  `NEXUSCORE_MODULES`, or it has not restarted since sync was enabled.
+- **Widening a node's scope does not back-fill.** Promoting a node to
+  `server+aggregate`, or adding a module to its list, applies from the restart
+  onward; the rows it filtered out before stay where they are. Replication is
+  forward-only by design, because with no conflict resolution an initial copy
+  into a table that already holds those primary keys ends as a duplicate-key
+  error that stops the apply worker for good. Back-filling is a deliberate
+  `pg_dump`-and-load of the rows in question, done while nothing else is writing
+  them.
+- **Decommissioning a node: drop its subscriptions first, while its peers are
+  still up.** `DROP SUBSCRIPTION` also drops the replication slot on the
+  publisher, and a slot orphaned on a publisher **pins that publisher's WAL
+  indefinitely** — this is the one failure in this area that takes a server down
+  rather than making data late. If the peer is already gone:
+
+  ```sql
+  -- on the subscriber
+  ALTER SUBSCRIPTION "nexuscore_from_abc123def456" SET (slot_name = NONE);
+  DROP SUBSCRIPTION "nexuscore_from_abc123def456";
+  -- then, on the publisher when it is back
+  SELECT pg_drop_replication_slot('nexuscore_from_abc123def456');
+  ```
+
+- **Turning it off** is unsetting `NEXUSCORE_SYNC_ENABLED` and restarting, which
+  stops Core touching any of it — but leaves the publications and subscriptions
+  in place and still streaming. To actually stop replication, drop the
+  subscriptions as above and then the publications
+  (`DROP PUBLICATION "nexuscore_sync_global"`, `"nexuscore_sync_all"`,
+  `"nexuscore_sync_module_<id>"`). The full list is at the foot of
+  `deploy/migrations/0006_module_records_sync.sql`.
+- **`local-only` rows never leave, and there is no way to make one leave.** They
+  are in no publication, so no role, no configuration and no restart carries one
+  off the node that wrote it. If you need a row on another node, it was written
+  with the wrong scope.
 
 **Secrets**
 

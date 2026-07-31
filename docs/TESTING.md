@@ -36,13 +36,32 @@ Discord, Telegram, AI, Obsidian and Notepad++ module end-to-end checks
 (`discordcheck`, `telegramcheck`, `aicheck`, `obsidiancheck` and
 `notepadppcheck` — below), the rule engine end-to-end check (`rulescheck` —
 below), the scheduler end-to-end check (`schedulercheck` — below), the task
-manager end-to-end check (`taskcheck` — below), the defect
+manager end-to-end check (`taskcheck` — below), the cluster manager end-to-end
+check (`clustercheck` — below), the sync manager end-to-end check
+(`synccheck` — below), the workflow engine end-to-end check (`workflowcheck` —
+below), the defect
 suite (`defectcheck`), the HTTP smoke test
 below, and the web dashboard's own tests + build. Exit code is 0 only if
 everything passed. Needs Go 1.22+; `curl` + `openssl` are only needed for the
 HTTP smoke step and `npm` for the dashboard step (both auto-skipped if absent).
 Set `NEXUSCORE_DATABASE_URL` to also run the pgstore integration tests — events,
-module records, rules, schedules and tasks (otherwise they self-skip).
+module records, rules, schedules, tasks, workflows and their runs, and the Sync
+Manager's publications (otherwise they self-skip). Every migration
+`0001_init.sql` through `0007_workflows.sql` must be applied.
+
+**One step does not fully run by default, and it is the one that matters most
+for multi-node.** `synccheck` (step 15) proves the replication *decision*
+offline and everything else only when `NEXUSCORE_SYNC_TEST_DB_A` and
+`NEXUSCORE_SYNC_TEST_DB_B` point at two **separate** PostgreSQL 15+ databases,
+both migrated and both running `wal_level = logical`. Without them it prints
+`SKIP` and says what went unchecked. Two local clusters on different ports are
+enough — they do not have to be two machines:
+
+```bash
+export NEXUSCORE_SYNC_TEST_DB_A='postgres://nexuscore@127.0.0.1:5432/nexuscore?sslmode=disable'
+export NEXUSCORE_SYNC_TEST_DB_B='postgres://nexuscore@127.0.0.1:5433/nexuscore?sslmode=disable'
+./autotest.sh
+```
 
 What the Go tests cover: `memstore` events + `module_records`; `grpcmodule`
 scope enforcement (topic namespace, `module_id`, secret prefix) and the full
@@ -78,8 +97,12 @@ non-`failed` status and truncated when long, `memstore`'s task CRUD and its
 finished-only eviction, and the `ReportTaskStatus` handler's scoping, its
 refusal of the proto3 zero-value status and the completeness of the wire↔Go
 status mapping (a missing entry there would be a status reporting as
-"unspecified" without any call failing); and `pgstore` events, records,
-**rules, schedules and tasks** against a real database when one is configured.
+"unspecified" without any call failing); the cluster manager's closed role set,
+its parsing (case and spacing tolerated, synonyms refused), the peer list's
+split-and-dedupe, the fact that `Manager.Peers()` hands out a copy, and both new
+variables through `config.Load` including their boot errors; and `pgstore`
+events, records, **rules, schedules and tasks** against a real database when one
+is configured.
 
 ### The Discord module check (`discordcheck`)
 
@@ -397,6 +420,115 @@ process — `taskcheck`'s caller is in-process, so what is untested is a module
 so nothing demonstrates reading a task back from a running Core; with `memstore`
 there is no way to see one at all, and with `pgstore` it is a `SELECT`. §16 is
 the manual procedure.
+
+### The cluster manager check (`clustercheck`)
+
+Step 14, and the first harness here with nothing on the other side of anything.
+Plan L is multi-node membership with the networking deliberately left out, so
+there is no second node to stand up, no process to dial — and, the claim worth
+checking hardest, nothing that *should* be dialled.
+
+So it is shaped around what one node can still prove. The parsing is driven in
+process against the real `config.Load`; the two claims only the wired-up program
+can make are driven against **a real Core binary**, which the step builds and
+spawns. That is why it takes a `-core` flag, and it is the only harness here
+that runs the actual `nexuscore` command.
+
+```bash
+go build -o /tmp/nexuscore nexuscore/core/cmd/nexuscore
+go run nexuscore/core/cmd/clustercheck -core /tmp/nexuscore
+```
+
+- an **unset `NEXUSCORE_ROLE`** loads as `client-only` with no peers: the
+  single-node deployment needs no configuration to be correct;
+- **all three roles load**, with surrounding whitespace and letter case tolerated
+  (`" Server "` → `server`), and `aggregate`, `primary`, `client` and
+  `server-aggregate` are each refused — a second name for a role is a second
+  vocabulary;
+- an **unrecognized role stops the Core at boot**, with the variable and the
+  three valid values named, exiting non-zero **before the listener opens**. The
+  failure that prevents is quiet: a typo that fell back to the default would give
+  a server that runs perfectly and keeps nothing;
+- **`NEXUSCORE_PEERS` splits like the CORS allowlist** — trimmed, blanks dropped,
+  order kept — but a **repeated address is refused**, naming the variable;
+- **each peer's role and last-seen are unknown**, not guessed. A statically
+  configured peer's id is its address, because identity comes out of a handshake
+  and there is none yet;
+- the **Manager is read-only**: `Peers()` hands out a copy that cannot be
+  mutated back into it, and the type carries no `Set*`/`Add*`/`Remove*` method at
+  all — asserted on the method set, because "changing role requires a restart" is
+  a decision that should fail the build rather than fade;
+- the **running Core logs its role and its peers before it serves**, so a machine
+  that came up as the wrong kind of node is visible immediately rather than when
+  somebody goes looking for missing data;
+- and the part's hard constraint: a **fully started Core with two peers
+  configured connects to neither**. One of the two is a listener the harness owns
+  and watches; the other is unreachable, so a Core that tried would either be
+  seen or hang. No networking in this part means none.
+
+**What this does not prove.** Anything involving a second node — which is
+`synccheck`'s job, below. What is tested here is that the configuration is
+parsed, held and reported correctly. §17 is the manual procedure for the two
+configurations worth eyeballing.
+
+**Note that the no-dial check survived Plan M and was not inverted.** The
+Sync Manager made replication real, and Core still dials no peer: the
+replication connection is made by the local PostgreSQL server, and Core's only
+outbound call happens when sync is switched on, which this harness never does.
+So the negative is still a true statement about a Core with the default
+configuration, and `synccheck`'s `sync-off` check asserts the same thing from
+the database's side.
+
+### The sync manager check (`synccheck`)
+
+Step 15, and the first check in this suite that cannot fully prove its subject
+on its own. Plan M said so in advance: replication needs a second node the way
+`pgstore` needed a real PostgreSQL. So the harness is in two halves.
+
+**The offline half** needs only the Core binary and always runs:
+
+```bash
+go build -o /tmp/nexuscore nexuscore/core/cmd/nexuscore
+go run nexuscore/core/cmd/synccheck -core /tmp/nexuscore
+```
+
+- the **decision** the whole part exists to make: a `server+aggregate` node
+  keeps a row for a module it does not run and a `server` node does not, so the
+  third role has behaviour rather than a second spelling — and **no publication
+  so much as mentions `local-only`**, because none should be able to select one;
+- three Cores that must **refuse to boot**, each naming what is wrong and none
+  of them opening its listener: a `client-only` node asked to sync, a `memstore`
+  node asked to sync, and a node whose `NEXUSCORE_PEERS` entry is the
+  `host:port` form that older documentation used.
+
+**The two-node half** runs when `NEXUSCORE_SYNC_TEST_DB_A` and
+`NEXUSCORE_SYNC_TEST_DB_B` are set to two separate PostgreSQL 15+ databases,
+both migrated and both `wal_level = logical`. It starts **two real Core
+processes**, one against each — node A running `discord,obsidian`, node B
+running `discord,telegram`, so they share one module and each has one the other
+does not — lets them build their own publications and subscriptions, and then
+writes on A and watches B:
+
+- the **shared module's** `module-match` row arrives;
+- the **publisher-only module's** `module-match` row does not, which is the
+  filter working rather than everything replicating;
+- a **`global`** row arrives whatever B runs;
+- **neither `local-only` row arrives**, on the shared module or the other one;
+- **restarting B reports the subscription `unchanged`** — one re-created on
+  every boot would, being forward-only, silently lose whatever happened in the
+  gap;
+- **restarting B as `server+aggregate` starts delivering the module it does not
+  run**, and still no `local-only` row;
+- an **unreachable peer** (given deliberately, with a password in it) is
+  reported by subscription name, does not stop the reachable peer, and **its
+  password appears nowhere in the log**;
+- and with **`NEXUSCORE_SYNC_ENABLED` unset**, the same node with the same role
+  and the same peer creates no subscription at all.
+
+**What this does not prove.** Two nodes on two *machines* rather than two
+clusters on one host; three or more nodes; a peer on a different PostgreSQL
+major version; and behaviour under sustained write load. Nothing about the
+event half either — events have no `sync_scope`, so nothing replicates them.
 
 ## Plan A admin surface (manual)
 
@@ -799,7 +931,7 @@ module's `runState` exists to prevent.
 
 ## 10. Web dashboard verification
 
-`./autotest.sh` step 12 runs the dashboard's unit tests and production build.
+`./autotest.sh` step 17 runs the dashboard's unit tests and production build.
 It cannot open a browser. This does.
 
 ### 10.1 Install and build from clean
@@ -1226,9 +1358,61 @@ deliberate and is also the honest symptom of a module that stopped reporting
 completion. `docs/ROADMAP.md` part 5.
 
 
-## 16a. The defect register, executed (`defectcheck`)
+## 17. Cluster membership: checking it by hand (no database needed)
 
-Step 14 runs `core/cmd/defectcheck`, which provokes each `KNOWN_BUGS.md` entry
+Plan L adds two variables and one log line. There is nothing to write into a
+store and nothing to call, so the whole manual procedure is starting a Core and
+reading what it says about itself.
+
+**The default — a single node, nothing configured:**
+
+```bash
+NEXUSCORE_WEBHOOK_SECRET=dev NEXUSCORE_ADMIN_TOKEN=dev ./nexuscore
+# msg="nexuscore: cluster membership" role=client-only peers=0 peer_addrs=""
+```
+
+That is the normal single-machine case, not a degraded one.
+
+**A server that knows about two others:**
+
+```bash
+NEXUSCORE_ROLE=server+aggregate \
+NEXUSCORE_PEERS=10.0.0.2:8080,10.0.0.3:8080 \
+NEXUSCORE_WEBHOOK_SECRET=dev NEXUSCORE_ADMIN_TOKEN=dev ./nexuscore
+# msg="nexuscore: cluster membership" role=server+aggregate peers=2 \
+#   peer_addrs=10.0.0.2:8080,10.0.0.3:8080
+```
+
+Both addresses can be complete fiction and the Core will not notice: **nothing
+dials a peer**. If you want to see that rather than take it on trust, point one
+peer at a port you are watching (`nc -l 9999` on another terminal, then
+`NEXUSCORE_PEERS=127.0.0.1:9999`) and confirm nothing ever connects — which is
+what `clustercheck` does automatically, with the connection counted rather than
+watched.
+
+**The two failures worth provoking:**
+
+```bash
+NEXUSCORE_ROLE=primary … ./nexuscore
+# nexuscore: fatal … config: NEXUSCORE_ROLE: cluster: unknown role "primary"
+#   (want one of client-only, server, server+aggregate)   → exit 1, no listener
+
+NEXUSCORE_PEERS=10.0.0.2:8080,10.0.0.2:8080 … ./nexuscore
+# nexuscore: fatal … config: NEXUSCORE_PEERS: cluster: peer "10.0.0.2:8080"
+#   is listed more than once                              → exit 1
+```
+
+Neither falls back to a default, deliberately: a typo that quietly demoted a
+server to a client would produce a Core that works perfectly and keeps nothing.
+
+**Two things not to look for.** `GET /api/v1/config` does **not** report the
+role yet — the boot log is the only place to read it from a running process —
+and no behaviour anywhere depends on the value, so a `client-only` Core serves
+exactly what a `server` does. Both are noted in `docs/ROADMAP.md` part 6.
+
+## 17a. The defect register, executed (`defectcheck`)
+
+Step 17 runs `core/cmd/defectcheck`, which provokes each `KNOWN_BUGS.md` entry
 on purpose. Most checks drive real Core infrastructure. Four do not, and they
 are the interesting ones:
 
@@ -1241,8 +1425,15 @@ are the interesting ones:
   three plans after Plan I built it. It also asserts `pgstore.Open` still issues
   no query, which is why a missing migration is not a boot failure.
 - **KB-31** seeds 150 events and asserts `?limit=0` still answers 100.
+- **KB-33 and KB-34** are the two Plan N left open, and both are *open* checks —
+  they assert the defect still happens. KB-33 runs both engines on one bus with
+  the rule engine limited to one action a minute, and requires all twenty
+  workflow steps to reach the paid module's topic with the rule budget reporting
+  zero. KB-34 runs a two-step workflow with nothing subscribed to either request
+  topic and requires the run to come back `done`. If either starts failing,
+  something was fixed and `KNOWN_BUGS.md` now overstates what is broken.
 
-That third one is the pattern worth copying. **Nothing else in this repo tests
+The prose ones are the pattern worth copying. **Nothing else in this repo tests
 prose**, which is precisely why `KNOWN_BUGS.md` stayed accurate (it is executed)
 while `OPERATIONS.md` drifted (it is not). A falsifiable claim in a document is
 worth a check here.
@@ -1254,3 +1445,189 @@ go run nexuscore/core/cmd/defectcheck
 To confirm a check is real rather than decorative, reintroduce the defect and
 watch it fail — for KB-30, putting the sentence "There is no rules API" back
 into `OPERATIONS.md` is enough.
+
+---
+
+## 17b. Workflow engine end-to-end (`workflowcheck`)
+
+Step 16 runs `core/cmd/workflowcheck`. Like `rulescheck` and `schedulercheck`
+there is no module and no process boundary — the engine is Core code — but
+unlike them a step is a **conversation**, so this harness plays the module half
+itself: it subscribes to a module's request topic on the real bus and answers on
+the result topic using the correlation convention `modules/ai/payload.go`
+implements (`event_id` echoes the request event's id). That is the only way to
+prove the thing the plan is about, which is that a step waits for the *right*
+answer and the next step depends on it.
+
+```bash
+go run nexuscore/core/cmd/workflowcheck
+```
+
+Ten checks, none of which skip and none of which need anything installed:
+
+| Check | Asserts |
+| --- | --- |
+| `fire-forget` | both steps go out on `module.<id>.<action>_request` and the payload is carried through byte-for-byte |
+| `confirmed` | a step waits for its correlated result; `ok:false` stops the chain, `ok:true` continues it |
+| `correlation` | a result answering a *different* request does not end the wait |
+| `timeout` | a module nothing is listening for is a failed step within its timeout, not a hang |
+| `branching` | `on_failure` and `always` run, `on_success` is skipped, and the run still reads failed |
+| `in-progress` | the run record says "step 2 of 3" *while* it is on step 2 |
+| `restart` | a run left in flight is abandoned as failed with the step it reached preserved |
+| `non-blocking` | 5000 publishes complete in milliseconds with a run wedged inside a ten-minute step |
+| `clean-stop` | `Close` cancels the stuck run instead of waiting out its timeout, and leaves no row marked running |
+| `self-trigger` | a `module.*` workflow does not re-trigger on the request it published |
+
+The `non-blocking` and `clean-stop` pair is the plan's second constraint, and it
+is worth reading the timings it prints rather than just its PASS: a wedged run
+that cost 3 ms of publish latency is a different claim from one that cost 300.
+
+---
+
+## 18. Workflows: driving one by hand (optional, needs Postgres)
+
+`workflowcheck` (step 16) proves the engine offline against the real bus. This
+is the same thing against a real Core, over HTTP, with no SQL — which is the
+difference Plan N shipped an API for.
+
+```bash
+# 1. Schema, including the workflows and workflow_runs tables.
+psql "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0007_workflows.sql
+
+# 2. Start Core with the engine on. It logs how many workflows loaded and how
+#    many runs it closed out from a previous process.
+export NEXUSCORE_WORKFLOWS_ENABLED=true
+./nexuscore
+#   level=INFO msg="workflows: engine started" workflows=0 abandoned_runs=0 \
+#     reload_interval=0s max_concurrent_runs=16
+
+# 3. Create one. Two fire-and-forget steps and a failure branch, so it runs
+#    with no modules at all — which is the point of check 6 below.
+A="Authorization: Bearer $NEXUSCORE_ADMIN_TOKEN"
+curl -sS -X POST localhost:8080/api/v1/workflows -H "$A" \
+  -H 'Content-Type: application/json' -d '{
+    "name":"push -> note",
+    "trigger":"webhook.github",
+    "steps":[
+      {"name":"tell the channel","module_id":"discord","action":"send"},
+      {"name":"write the note","module_id":"obsidian","action":"write"}
+    ]}'
+# -> 201 with the stored workflow: note that every step came back with
+#    "condition":"on_success" and "timeout":30000000000 filled in.
+
+# 4. Trigger it. The webhook route needs both the HMAC and the admin token.
+BODY='{"action":"opened","number":42}'
+SIG=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$NEXUSCORE_WEBHOOK_SECRET" -hex | awk '{print $2}')
+curl -sS -X POST localhost:8080/api/v1/webhooks/github -H "$A" \
+  -H "X-NexusCore-Signature: $SIG" -H 'Content-Type: application/json' -d "$BODY"
+
+# 5. Read what happened.
+curl -sS "localhost:8080/api/v1/workflows/runs" -H "$A"
+# -> [{"id":"…","workflow_id":"…","trigger_event_id":"…","status":"done",
+#      "step":2,"step_count":2,…}]
+
+curl -sS localhost:8080/api/v1/workflows/stats -H "$A"
+# -> {"started":1,"completed":1,"failed":0,"refused":0,"in_flight":0,
+#     "max_concurrent_runs":16}
+
+# 6. The events the steps published are in the ordinary event history, with
+#    "source":"workflows".
+curl -sS 'localhost:8080/api/v1/events?limit=10' -H "$A" \
+  | grep -o '"topic":"[^"]*"'
+# -> "module.obsidian.write_request", "module.discord.send_request",
+#    "webhook.github"
+```
+
+**What to notice, and what not to be reassured by.**
+
+- **That run says `done` with no modules running at all.** Both steps are
+  fire-and-forget, so "succeeded" means the request reached the bus. This is
+  `KNOWN_BUGS.md` **KB-34**, and it is the single most important thing to
+  understand before trusting a run record.
+- To see a *real* answer, add a step against the AI module with a result topic,
+  and stop the module to watch it fail:
+
+```bash
+curl -sS -X PUT "localhost:8080/api/v1/workflows/$ID" -H "$A" \
+  -H 'Content-Type: application/json' -d '{
+    "name":"ask, then file",
+    "trigger":"webhook.github",
+    "steps":[
+      {"module_id":"ai","action":"completion",
+       "result_topic":"module.ai.completion_result",
+       "result_field":"ok","result_failure_value":"false",
+       "timeout":5000000000},
+      {"module_id":"obsidian","action":"write"},
+      {"module_id":"discord","action":"send","condition":"on_failure"}
+    ]}'
+
+# Trigger it with the AI module stopped. Five seconds later:
+curl -sS 'localhost:8080/api/v1/workflows/runs?status=failed' -H "$A"
+# -> "step":3, "error":"step 1 (module.ai.completion_request): no result on
+#     module.ai.completion_result within 5s — the module may be stopped,
+#     unresponsive, or may not publish a result at all"
+```
+
+  Step 3 ran (the `on_failure` branch), step 2 did not, and the run still reads
+  `failed` — compensation happening does not mean the failure did not.
+
+**The restart behaviour, which is the thing plan N step 5 is about.** Start a
+workflow whose first step waits, then kill Core mid-run with `-9` so it cannot
+close the run itself:
+
+```sql
+-- While the run is in flight, in another terminal:
+SELECT id, status, step, step_count FROM workflow_runs ORDER BY updated_at DESC LIMIT 1;
+--  … | running | 1 | 3
+```
+
+```bash
+kill -9 $(pgrep nexuscore)
+./nexuscore
+#   level=WARN msg="workflows: runs were still in flight when this Core last
+#     stopped; they were abandoned, not resumed" runs=1
+```
+
+```sql
+SELECT status, step, step_count, error FROM workflow_runs ORDER BY updated_at DESC LIMIT 1;
+--  failed | 1 | 3 | core restarted while this run was in flight; it was
+--                    abandoned rather than resumed, because a step whose result
+--                    never arrived may or may not have already happened
+```
+
+The step it reached is preserved, which is the only thing that makes the row
+worth reading afterwards. A **clean** shutdown (SIGTERM) produces the same
+`failed` status with a different reason — "the Core is shutting down" — because
+the engine cancels its own runs rather than holding shutdown open for a step's
+whole timeout.
+
+**Things that should be refused, and what they say:**
+
+```bash
+# An action that already ends in _request, which is the easiest mistake here.
+curl -sS -X POST localhost:8080/api/v1/workflows -H "$A" \
+  -H 'Content-Type: application/json' \
+  -d '{"trigger":"webhook.*","steps":[{"module_id":"discord","action":"send_request"}]}'
+# -> 400 … action "send_request" already ends in "_request", which would produce
+#    the topic module.discord.send_request_request — the action is the verb
+#    alone ("send", not "send_request")
+
+# A condition on the first step, which nothing would ever consult.
+#   -> 400 … step 1 has condition "on_failure", but the first step has no
+#      previous step to have succeeded or failed
+
+# A result topic that is a pattern, which would let one step eat another's
+# results.
+#   -> 400 … result_topic "module.ai.*" must be a literal topic, not a pattern
+
+# With the engine off, every route says how to switch it on rather than 404ing:
+#   -> 503 {"error":"the workflow engine is not enabled: start Core with
+#      NEXUSCORE_WORKFLOWS_ENABLED=true (and, with NEXUSCORE_DATABASE_URL set,
+#      apply deploy/migrations/0007_workflows.sql)"}
+```
+
+**Not covered by this procedure, or by `workflowcheck`:** a workflow step
+reaching a real module *process*. Every automated check plays the module half
+in-process, so the topic convention is implemented twice and never
+cross-checked. Doing step 6 above with a real Discord module running, and
+watching the message arrive, is the manual version of that gap.

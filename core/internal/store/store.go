@@ -31,6 +31,31 @@ type Record struct {
 	RecordType string    `json:"record_type"`
 	Payload    []byte    `json:"payload,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
+
+	// SyncScope is where this row may go in a multi-node deployment:
+	// "module-match" (the default — it goes wherever its module runs),
+	// "global" (every participating node), or "local-only" (it never leaves
+	// this node, for any role). The values are sync.Scope; this field is a
+	// plain string so that core/internal/store does not depend on
+	// core/internal/sync — the store persists the value, the Sync Manager
+	// interprets it, and only one of those two needs to know what a role is.
+	//
+	// Empty means "not stated", which the store writes as the default rather
+	// than as a scope of its own, matching
+	// deploy/migrations/0006_module_records_sync.sql's DEFAULT. Nothing in the
+	// gRPC contract sets it yet: a module cannot choose a scope over
+	// CoreService.SaveRecord, so today every module-written row is
+	// module-match and local-only is reachable only by writing SQL. Giving a
+	// module the choice is an additive change to proto/module.proto and is
+	// deliberately not part of this one.
+	SyncScope string `json:"sync_scope,omitempty"`
+
+	// UpdatedAt is when this row last changed. It exists because a row that
+	// replicates is a row that can be updated — an event is a fact about an
+	// instant and never changes, but a module record is the current state of
+	// something, and a subscriber applying an update needs the row to be able
+	// to say it moved. Assigned by the store on write, like CreatedAt.
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // EventStore is the event half of persistence: the bus's history.

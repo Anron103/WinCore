@@ -174,6 +174,12 @@ Core refuses to start without them:
 | `NEXUSCORE_SCHEDULER_ENABLED` | no | `false` | Turn on the in-Core scheduler (see below) |
 | `NEXUSCORE_SCHEDULER_RELOAD_INTERVAL` | no | off | e.g. `30s` — also re-read schedules on this interval |
 | `NEXUSCORE_SCHEDULER_TIMEZONE` | no | host local | e.g. `Europe/Prague` — what `0 7 * * *` means |
+| `NEXUSCORE_WORKFLOWS_ENABLED` | no | `false` | Turn on the in-Core workflow engine (see below) |
+| `NEXUSCORE_WORKFLOWS_RELOAD_INTERVAL` | no | off | e.g. `30s` — also re-read workflows on this interval |
+| `NEXUSCORE_WORKFLOWS_MAX_CONCURRENT_RUNS` | no | `16` | Runs in flight at once; negative means unlimited |
+| `NEXUSCORE_ROLE` | no | `client-only` | This node's role: `client-only`, `server`, or `server+aggregate` |
+| `NEXUSCORE_PEERS` | no | none | Comma-separated **PostgreSQL connection strings** for the peer Cores' databases |
+| `NEXUSCORE_SYNC_ENABLED` | no | `false` | Replicate `module_records` between nodes (see below) |
 
 **Why the rule engine is off by default,** when nothing else here is: a rule
 can republish an event onto **any** topic, including a module's inbound
@@ -183,11 +189,17 @@ also the one that can spend money without asking (**KB-2**). Switch it on when
 you mean to. With it off, no rule is loaded and none is evaluated, whatever the
 `rules` table contains.
 
-Two things to know before switching it on. There is **no rules API yet**, so a
-rule gets into the store with SQL against the `rules` table — which means
-`memstore` (the default) can never have one, since it starts empty every boot.
-And with `pgstore`, `deploy/migrations/0003_rules.sql` has to be applied like
-the other two. `TESTING.md` §14 is the worked example.
+Two things to know before switching it on. **There is a rules API** —
+`GET/POST/PUT/DELETE /api/v1/rules` behind the admin token, which is the normal
+way to write one and works on `memstore` too, though `memstore` forgets the rule
+at the next restart because a rule is configuration. SQL against the `rules`
+table also works. And with `pgstore`, `deploy/migrations/0003_rules.sql` has to
+be applied like the other two. `TESTING.md` §14 is the worked example.
+
+*(This paragraph said "there is no rules API yet" for three plans after the
+routes shipped. `KNOWN_BUGS.md` **KB-30** is the same claim in `OPERATIONS.md`,
+which `defectcheck` now keeps honest; this copy was missed because nothing
+executed it.)*
 
 **Why the scheduler is off by default,** for a different reason: a schedule can
 only publish into `scheduler.<its name>.fired`, which nothing acts on until a
@@ -220,6 +232,103 @@ matches to make something happen. Standard five-field cron plus `@daily`,
 `@hourly` and `@every 90m`; the name must be lowercase letters, digits and
 hyphens because it *is* the topic. `TESTING.md` §15 is the worked example, and
 `core/internal/scheduler/README.md` has the dialect in full.
+
+**Why the workflow engine is off by default,** and it is the first thing here
+for which *both* of the reasons above apply at once. It has the rule engine's
+capability — a step publishes onto a module's inbound `*_request` topic — and
+the scheduler's migration problem, since switching it on against a
+`NEXUSCORE_DATABASE_URL` without `deploy/migrations/0007_workflows.sql` is a
+boot failure.
+
+A workflow is a trigger plus an ordered list of steps, each naming a module and
+an action, with a condition on whether to run given how the previous step went.
+**There is a workflows API** — `GET/POST/PUT/DELETE /api/v1/workflows` plus the
+read-only `GET /api/v1/workflows/runs` and `/stats` — so unlike schedules, no
+SQL is needed:
+
+```bash
+curl -sS -X POST localhost:8080/api/v1/workflows \
+  -H "Authorization: Bearer $NEXUSCORE_ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"summarise a PR, then file it",
+       "trigger":"webhook.github","trigger_field":"action","trigger_equals":"opened",
+       "steps":[
+         {"module_id":"ai","action":"completion",
+          "result_topic":"module.ai.completion_result",
+          "result_field":"ok","result_failure_value":"false"},
+         {"module_id":"obsidian","action":"write"},
+         {"module_id":"discord","action":"send","condition":"on_failure"}]}'
+```
+
+Three things to know before you rely on it, all of them documented rather than
+surprises:
+
+- **A step against Discord, Telegram, Obsidian or Notepad++ always reports
+  success.** Those four publish no result event, so the most the engine can
+  observe is that the request reached the bus. Only the AI module answers today.
+  `KNOWN_BUGS.md` **KB-34**.
+- **Workflow steps are not counted by the rule engine's spend limits.**
+  `NEXUSCORE_WORKFLOWS_MAX_CONCURRENT_RUNS` bounds concurrency, not spend.
+  **KB-33**.
+- **A run interrupted by a restart is abandoned, not resumed**, and recorded as
+  failed on the step it reached. The engine cannot know whether the step it was
+  waiting on happened, so re-running it would risk duplicating a side effect
+  that already landed.
+
+`TESTING.md` §18 is the worked example.
+
+**`NEXUSCORE_ROLE` declares what this machine is in a multi-node deployment** —
+`client-only` (the default: runs modules for you, keeps nothing for anyone
+else), `server` (the always-on box others reach), or `server+aggregate` (a
+server that also holds the merged view of what the others have). A misspelt
+role is a **boot failure** naming the variable and the three valid values,
+deliberately: a typo that fell back to the default would demote a server to a
+client, and the symptom of that is data nobody kept. **Changing it takes a
+restart** — multi-node behaviour here is config-driven rather than negotiated,
+so there is nothing to renegotiate at runtime.
+
+**`NEXUSCORE_PEERS` is a list of PostgreSQL connection strings, not host:port.**
+That surprises people who read the older documentation, so it is worth being
+plain about: the way nodes replicate is PostgreSQL logical replication, so the
+endpoint that has to be reachable is the peer's **database** —
+
+```bash
+export NEXUSCORE_PEERS='postgres://nexuscore@10.0.0.2:5432/nexuscore,host=10.0.0.3 port=5432 dbname=nexuscore user=nexuscore'
+```
+
+— and a `host:port` entry is refused at boot rather than failing much later
+inside PostgreSQL. Core dials none of them itself; the local PostgreSQL server
+makes the replication connection.
+
+**`NEXUSCORE_SYNC_ENABLED` is what actually replicates anything,** and it is off
+by default. With it on, `module_records` rows travel between nodes by
+`sync_scope`: `module-match` (the default — the row goes wherever its module
+runs), `global` (every participating node keeps it), or `local-only` (it never
+leaves the node that wrote it, whatever the roles are). A `server+aggregate`
+node receives everything either kind of row can be, including rows for modules
+it does not run, which is the difference between the two server roles.
+
+Before switching it on, four things have to be true, and each of them is a boot
+failure naming itself if it is not:
+
+1. the role is not `client-only`;
+2. `NEXUSCORE_DATABASE_URL` is set — `memstore` cannot replicate to anything;
+3. `deploy/migrations/0006_module_records_sync.sql` has been applied **on every
+   node**, publisher and subscriber alike;
+4. PostgreSQL runs with `wal_level = logical`, on every node. That is a
+   `postgresql.conf` change and a **PostgreSQL** restart, not a Core restart.
+   `deploy/docker-compose.dev.yml` already sets it.
+
+Two things about it that surprise people. Replication is **forward-only**: a
+new subscription carries changes from the moment it exists and does not copy
+history, because there is no conflict resolution here to sort out a row that
+exists on both sides. And **no module can choose a scope yet** — the gRPC
+contract has no field for it — so every module-written row is `module-match`,
+and `global` or `local-only` today means an `UPDATE` against the table.
+
+`REFERENCE.md` "Plan M" has the whole design, the exact DDL, and a worked
+three-node configuration; `ARCHITECTURE.md` §7 has the reasoning; `OPERATIONS.md`
+has what to do when a node stops receiving.
 
 Generate real values — do not ship the examples:
 
