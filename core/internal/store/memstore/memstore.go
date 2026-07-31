@@ -14,30 +14,81 @@ import (
 	"time"
 
 	"nexuscore/core/internal/eventbus"
+	"nexuscore/core/internal/rules"
+	"nexuscore/core/internal/scheduler"
 	"nexuscore/core/internal/store"
 )
 
-// Store is a goroutine-safe, in-memory implementation of store.Store.
+// Store is a goroutine-safe, in-memory implementation of store.Store — and, in
+// rules.go, of rules.Store, and in schedules.go, of scheduler.Store. Those are
+// three interfaces on one type on purpose: the interfaces stay one-per-concern
+// (so a future backend can implement any of them alone) while an operator still
+// configures exactly one place for data to live.
 type Store struct {
-	mu      sync.RWMutex
-	events  []eventbus.Event
-	records []store.Record
-	seq     uint64
+	mu          sync.RWMutex
+	events      []eventbus.Event
+	records     []store.Record
+	rules       []rules.Rule
+	schedules   []scheduler.Schedule
+	seq         uint64
+	ruleSeq     uint64
+	scheduleSeq uint64
+	maxEvents   int
+	evicted     uint64
 }
 
-// New returns an empty Store.
-func New() *Store {
-	return &Store{}
+// DefaultMaxEvents is how many events New keeps before the oldest start
+// falling off the back.
+//
+// There used to be no cap at all, which made a long-running Core with a chatty
+// module a slow memory leak by design — and made ListEvents, which copies and
+// sorts the whole history on every call, slower the longer the process lived.
+// Neither is acceptable just because "memstore is for development": a
+// development Core is exactly the one left running for a week. 10,000 events
+// is far more than the dashboard or any `?limit=` asks for, and bounded.
+// docs/KNOWN_BUGS.md KB-5.
+const DefaultMaxEvents = 10_000
+
+// New returns an empty Store holding at most DefaultMaxEvents events.
+func New() *Store { return NewWithMaxEvents(DefaultMaxEvents) }
+
+// NewWithMaxEvents returns an empty Store holding at most maxEvents events;
+// maxEvents <= 0 means unbounded, which is what every caller got before the
+// cap existed and is still occasionally what a test wants.
+func NewWithMaxEvents(maxEvents int) *Store {
+	return &Store{maxEvents: maxEvents}
 }
 
-// SaveEvent appends evt. There is no size cap — this is an in-memory dev
-// store, not a production persistence layer; that's exactly what pgstore
-// is for.
+// SaveEvent appends evt, evicting the oldest events once the cap is reached.
+//
+// Eviction is by insertion order, not by CreatedAt: insertion order is what
+// actually bounds memory, and the two only differ for an event saved out of
+// order, which nothing does. ListEvents still sorts by CreatedAt, so what a
+// caller sees is unchanged apart from the oldest history no longer being
+// there.
 func (s *Store) SaveEvent(_ context.Context, evt eventbus.Event) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.events = append(s.events, evt)
+	if s.maxEvents > 0 && len(s.events) > s.maxEvents {
+		drop := len(s.events) - s.maxEvents
+		// Re-slice into a fresh backing array rather than reslicing in place,
+		// so the evicted events are actually collectable instead of being
+		// kept alive by the slice header.
+		kept := make([]eventbus.Event, s.maxEvents)
+		copy(kept, s.events[drop:])
+		s.events = kept
+		s.evicted += uint64(drop)
+	}
 	return nil
+}
+
+// Evicted reports how many events have been dropped off the back of the
+// history to stay within the cap. Zero means nothing has been lost.
+func (s *Store) Evicted() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.evicted
 }
 
 // ListEvents returns up to limit events, newest (by CreatedAt) first.

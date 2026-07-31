@@ -2,7 +2,7 @@
 // the credentials NexusCore modules need at runtime — Discord/Telegram bot
 // tokens, AI API keys, webhook secrets, DB credentials — so they never sit
 // in a plain config file that might get synced (see the Sync Manager
-// design in docs/NexusCore_Consolidated_Architecture.md §7) to a device
+// design in docs/ARCHITECTURE.md §7) to a device
 // that shouldn't have them.
 //
 // Two backends are provided:
@@ -16,7 +16,7 @@
 //   - FileStore is an AES-256-GCM encrypted file, for headless Linux
 //     servers/VPS with no Secret Service provider running (no desktop
 //     session, no D-Bus session bus — the "server" role node from §6 of
-//     the consolidated architecture doc is the real-world case this
+//     the docs/ARCHITECTURE.md is the real-world case this
 //     covers). It needs an explicit 32-byte key supplied out of band; see
 //     EnvSecretsKey below. This package deliberately does not derive a
 //     key from a passphrase — a KDF over low-entropy input is a false

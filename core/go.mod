@@ -10,6 +10,7 @@ replace golang.org/x/sys => github.com/golang/sys v0.27.0
 replace nexuscore/proto => ../proto
 
 require (
+	github.com/robfig/cron/v3 v3.0.1
 	google.golang.org/grpc v1.65.0
 	nexuscore/proto v0.0.0
 )
@@ -18,7 +19,7 @@ require (
 	github.com/danieljoos/wincred v1.2.3 // indirect
 	github.com/godbus/dbus/v5 v5.2.2 // indirect
 	github.com/zalando/go-keyring v0.2.8
-	golang.org/x/sys v0.27.0 // indirect
+	golang.org/x/sys v0.27.0
 )
 
 require (

@@ -3,7 +3,7 @@
 // pgstore, depending on NEXUSCORE_DATABASE_URL), a secrets backend, and
 // the HTTP API, then serves until interrupted.
 //
-// See docs/NexusCore_Consolidated_Architecture.md §11 for what comes
+// See docs/ARCHITECTURE.md §11 for what comes
 // after this: gRPC modules and the rest of the v1 module set.
 package main
 
@@ -27,6 +27,8 @@ import (
 	"nexuscore/core/internal/module"
 	"nexuscore/core/internal/module/echomodule"
 	"nexuscore/core/internal/module/grpcmodule"
+	"nexuscore/core/internal/rules"
+	"nexuscore/core/internal/scheduler"
 	"nexuscore/core/internal/secrets"
 	"nexuscore/core/internal/store"
 	"nexuscore/core/internal/store/memstore"
@@ -44,9 +46,12 @@ func main() {
 }
 
 func run(logger *slog.Logger) error {
+	// Returned unwrapped: the config package already labels its own errors,
+	// and wrapping produced "config: config: NEXUSCORE_ADMIN_TOKEN is
+	// required". docs/KNOWN_BUGS.md KB-21.
 	cfg, err := config.Load()
 	if err != nil {
-		return fmt.Errorf("config: %w", err)
+		return err
 	}
 
 	// memstore by default; pgstore (a separate Go module — see this
@@ -74,6 +79,10 @@ func run(logger *slog.Logger) error {
 	}
 
 	bus := eventbus.New(0)
+	// The bus drops for a subscriber that falls behind rather than blocking
+	// the publisher. Giving it a logger is what makes that visible instead of
+	// silent. docs/KNOWN_BUGS.md KB-8.
+	bus.SetLogger(logger)
 
 	// A working secrets backend isn't required to run the base Core —
 	// echomodule needs no credentials — but any module that does need one
@@ -89,6 +98,80 @@ func run(logger *slog.Logger) error {
 			"error", err,
 		)
 		secretsStore = secrets.Unavailable(err)
+	}
+
+	// The rule engine is the one component here that is off unless asked for.
+	// It can republish an event onto any topic — including a module's inbound
+	// "*_request" topics, which nothing else in a running Core can reach — so
+	// switching it on is a decision, not a default. See
+	// core/internal/rules and NEXUSCORE_RULES_ENABLED.
+	//
+	// It takes the store twice under two different interfaces: rules.Store
+	// for the rules themselves, store.Store (as rules.EventSaver) so the
+	// events it publishes are persisted like every other event. Both
+	// memstore and pgstore satisfy both, so the type assertion is a
+	// belt-and-braces check against a future third backend, not a live
+	// branch.
+	var (
+		ruleStore  rules.Store
+		ruleEngine *rules.Engine
+	)
+	if cfg.RulesEnabled {
+		rs, ok := st.(rules.Store)
+		if !ok {
+			return fmt.Errorf(
+				"NEXUSCORE_RULES_ENABLED is set but the active store (%s) does not persist rules", database)
+		}
+		ruleStore = rs
+		ruleEngine, err = rules.New(rules.Config{
+			Bus:                 bus,
+			Store:               ruleStore,
+			Events:              st,
+			ReloadInterval:      cfg.RulesReloadInterval,
+			MaxActionsPerMinute: cfg.RulesMaxActionsPerMinute,
+			MaxActionsTotal:     cfg.RulesMaxActionsTotal,
+			Logger:              logger,
+		})
+		if err != nil {
+			return fmt.Errorf(
+				"starting the rule engine (with NEXUSCORE_DATABASE_URL set, did you run "+
+					"deploy/migrations/0003_rules.sql against it?): %w", err)
+		}
+		defer ruleEngine.Close()
+	}
+
+	// The scheduler is the other component that is off unless asked for, but
+	// not for the rule engine's reason. A schedule can only publish into
+	// "scheduler.<its name>.fired", which nothing acts on until a rule says so
+	// — so the capability is not what needs consent. It is off because turning
+	// it on against a database that has not had 0004_schedules.sql applied is
+	// a boot failure, and an upgrade should not break a running Core by
+	// default. See core/internal/scheduler and NEXUSCORE_SCHEDULER_ENABLED.
+	//
+	// It takes the store under two interfaces for the same reason the engine
+	// does: scheduler.Store for the schedules, store.Store (as
+	// scheduler.EventSaver) so the events it fires are persisted like every
+	// other event.
+	if cfg.SchedulerEnabled {
+		ss, ok := st.(scheduler.Store)
+		if !ok {
+			return fmt.Errorf(
+				"NEXUSCORE_SCHEDULER_ENABLED is set but the active store (%s) does not persist schedules", database)
+		}
+		sched, err := scheduler.New(scheduler.Config{
+			Bus:            bus,
+			Store:          ss,
+			Events:         st,
+			Location:       cfg.SchedulerLocation,
+			ReloadInterval: cfg.SchedulerReloadInterval,
+			Logger:         logger,
+		})
+		if err != nil {
+			return fmt.Errorf(
+				"starting the scheduler (with NEXUSCORE_DATABASE_URL set, did you run "+
+					"deploy/migrations/0004_schedules.sql against it?): %w", err)
+		}
+		defer sched.Stop()
 	}
 
 	modules := module.NewManager(module.Deps{Bus: bus, Store: st, Secrets: secretsStore, Logger: logger})
@@ -111,16 +194,22 @@ func run(logger *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// A module that fails to start is reported, not fatal. Manager.StartAll
-	// already isolates the failure and starts the rest; treating its
-	// aggregate error as fatal here would undo that and let one module —
-	// say, Discord with no bot token stored yet — take the whole Core down.
-	// The failure is visible on GET /api/v1/modules as status "failed", and
-	// POST /api/v1/modules/{name}/start retries it once the cause is fixed.
-	if err := modules.StartAll(ctx); err != nil {
-		logger.Error("nexuscore: some modules failed to start; Core is serving without them",
-			"error", err, "modules", failedModules(modules))
-	}
+	// Whatever happens from here on, every module that was started gets
+	// stopped. This used to be reachable only on the normal shutdown path, so
+	// a Core that exited early — the HTTP port already taken being the sharp
+	// case — returned from run() with its spawned module processes still
+	// running, still holding their ports. docs/KNOWN_BUGS.md KB-7.
+	//
+	// StopAll gets its own budget rather than the remainder of a shared one.
+	// See the shutdown block below for why that matters.
+	defer func() {
+		modules.StopHealthPolling()
+		stopCtx, cancel := context.WithTimeout(context.Background(), moduleStopTimeout)
+		defer cancel()
+		if err := modules.StopAll(stopCtx); err != nil {
+			logger.Error("nexuscore: module shutdown error", "error", err)
+		}
+	}()
 
 	srv := api.New(bus, st, modules, secretsStore, api.Config{
 		WebhookSecret:  cfg.WebhookSecret,
@@ -128,6 +217,9 @@ func run(logger *slog.Logger) error {
 		ListenAddr:     cfg.ListenAddr,
 		Database:       database,
 		SecretsBackend: secrets.BackendName(secretsStore),
+		BaseContext:    ctx,
+		Rules:          ruleStore,
+		RuleEngine:     ruleEngine,
 	}, logger)
 
 	// Every route is behind the admin bearer token except the two the
@@ -145,15 +237,60 @@ func run(logger *slog.Logger) error {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
+	// The listener opens **before** modules are started, not after.
+	//
+	// Startup used to be strictly serial with the listener last, so N modules
+	// that each burn their 15s dial timeout meant N × 15 seconds before the
+	// port answered anything — including /healthz, which is the one thing a
+	// supervisor asks during a slow boot and the one thing that should always
+	// answer. Opening first costs nothing: the API is usable, modules appear
+	// as they come up, and a module that is not up yet reads as "registered"
+	// rather than as a Core that is down. docs/KNOWN_BUGS.md KB-14.
+	//
+	// The listener is opened synchronously so a bind failure is reported here
+	// — with the port named — rather than racing the rest of startup.
+	listener, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("listening on %s (is another Core already running?): %w", cfg.ListenAddr, err)
+	}
+
 	serveErr := make(chan error, 1)
 	go func() {
-		logger.Info("nexuscore: listening", "addr", cfg.ListenAddr)
-		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		logger.Info("nexuscore: listening", "addr", listener.Addr().String())
+		if err := httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serveErr <- err
 			return
 		}
 		serveErr <- nil
 	}()
+
+	// A module that fails to start is reported, not fatal. Manager.StartAll
+	// already isolates the failure and starts the rest; treating its
+	// aggregate error as fatal here would undo that and let one module —
+	// say, Discord with no bot token stored yet — take the whole Core down.
+	// The failure is visible on GET /api/v1/modules as status "failed", and
+	// POST /api/v1/modules/{name}/start retries it once the cause is fixed.
+	if err := modules.StartAll(ctx); err != nil {
+		logger.Error("nexuscore: some modules failed to start; Core is serving without them",
+			"error", err, "modules", failedModules(modules))
+	}
+
+	// Ask each module whether it is actually working, rather than assuming it
+	// still is because Start returned nil once. A module that goes unhealthy
+	// is reported, not restarted — restart policy needs a failure budget and
+	// a definition of dead, which is a plan of its own.
+	// docs/KNOWN_BUGS.md KB-3.
+	if cfg.HealthInterval != 0 {
+		interval := cfg.HealthInterval
+		if interval < 0 {
+			logger.Info("nexuscore: module health polling disabled by configuration")
+		} else {
+			modules.StartHealthPolling(ctx, interval)
+			logger.Info("nexuscore: polling module health", "interval", interval)
+		}
+	} else {
+		modules.StartHealthPolling(ctx, module.DefaultHealthInterval)
+	}
 
 	select {
 	case <-ctx.Done():
@@ -164,18 +301,37 @@ func run(logger *slog.Logger) error {
 		}
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	// Shutdown, in the order that makes each step's budget its own.
+	//
+	// The SSE streams are ended first, explicitly. http.Server.Shutdown waits
+	// for active connections to finish and an event stream never finishes on
+	// its own, so a single open dashboard tab used to consume the entire
+	// shared 10s budget — after which StopAll ran with an already-expired
+	// context, every module's graceful Stop RPC failed instantly, and the
+	// Proxy fell through to SIGINT and then SIGKILL. Modules died rather than
+	// unwinding, and the leftover .tmp files in watched folders were the
+	// visible trace. docs/KNOWN_BUGS.md KB-6.
+	if n := srv.CloseStreams(); n > 0 {
+		logger.Info("nexuscore: closing event streams for shutdown", "streams", n)
+	}
 
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), httpShutdownTimeout)
+	defer cancel()
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		logger.Error("nexuscore: http shutdown error", "error", err)
 	}
-	if err := modules.StopAll(shutdownCtx); err != nil {
-		logger.Error("nexuscore: module shutdown error", "error", err)
-	}
 
+	// StopAll runs in the deferred block above, with its own budget.
 	return nil
 }
+
+// Shutdown budgets. They are separate on purpose: sharing one meant whatever
+// the HTTP side spent came out of the modules' allowance, which is how one
+// open stream turned into six killed modules.
+const (
+	httpShutdownTimeout = 10 * time.Second
+	moduleStopTimeout   = 10 * time.Second
+)
 
 // failedModules names the modules currently in the failed state, so the
 // startup log says which ones need attention rather than only how many.

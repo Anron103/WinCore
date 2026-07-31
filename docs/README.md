@@ -2,6 +2,12 @@
 
 Six documents, split by what you are trying to do. Start at the top.
 
+*Latest merge: Plan J, the in-Core scheduler — cron expressions that publish
+`scheduler.<name>.fired` on the bus, which a rule then acts on. Like the rule
+engine before it, it is **off by default** (`NEXUSCORE_SCHEDULER_ENABLED`) and
+has no CRUD API yet, so in practice it needs Postgres. See REFERENCE.md
+"Plan J" for what it added and ROADMAP.md part 4 for what to do next.*
+
 | If you want to… | Read |
 | --- | --- |
 | Get it running and connect Discord, Telegram, Obsidian, Notepad++, AI or the dashboard | **[SETUP.md](SETUP.md)** |
@@ -22,11 +28,17 @@ else.
 changes in a watched folder become events; everything lands in the store and
 streams live to the dashboard. That is a working observability pipeline today.
 
-**The inbound halves are unreachable.** Nothing in a running system can publish
-a request into a module's namespace, so you cannot make the system *send* a
-Discord message, *write* a note, or *ask* the AI module for a completion. It is
-one Core change away — [`KNOWN_BUGS.md` KB-1](KNOWN_BUGS.md#kb-1) has the three
-candidate fixes and the trade-off of each.
+**The inbound halves are reachable through a rule.** A rule published into a
+module's namespace is what makes the system *send* a Discord message, *write* a
+note, or *ask* the AI module for a completion — see
+[`KNOWN_BUGS.md` KB-1](KNOWN_BUGS.md#kb-1) for what that closed and what it did
+not. The rule engine is off by default (`NEXUSCORE_RULES_ENABLED`).
+
+**And a schedule is what starts one without an inbound event.** With
+`NEXUSCORE_SCHEDULER_ENABLED`, a stored cron expression fires
+`scheduler.<name>.fired` on the bus and a rule turns that into a request. The
+scheduler has no API yet, so in practice it needs Postgres — a `memstore` Core
+starts with an empty schedule set at every boot.
 
 Knowing that before you configure anything saves an afternoon of thinking you
 got the configuration wrong.
@@ -44,6 +56,8 @@ as history and are **not** maintained:
 | `mention.md` | `REFERENCE.md` |
 | `PLAN_BDEFGH_MERGE.md` | `ROADMAP.md` part 1 + `KNOWN_BUGS.md` (its defect table) |
 | `PLAN_C_MERGE.md` | `ROADMAP.md` part 2 |
+| `PLAN_I_MERGE.md` | `ROADMAP.md` part 3 |
+| `PLAN_J_MERGE.md` | `ROADMAP.md` part 4 |
 
 `AUDIT.md` in particular is explicitly scoped "as of the Plan D merge" and its
 counts are stale by design. `KNOWN_BUGS.md` carries the current ones.
@@ -52,12 +66,17 @@ Per-module detail — event payload shapes, what a `write_request` refuses and
 why, each module's own known limits — stays in that module's own README under
 `modules/<name>/README.md`. Those are maintained.
 
-## Two documents the source code cites that do not exist
+## The two documents the source code used to cite
 
-Nine Go files reference `docs/NexusCore_Consolidated_Architecture.md` and
+Nine Go files, two migrations and the generated stubs referenced
+`docs/NexusCore_Consolidated_Architecture.md` and
 `docs/architecture-review.md` — for the bus design, the secrets design, the
-webhook timing-attack reasoning, and "what comes next". Neither file is in this
-repo, and neither was here before this folder was created; the references
-predate it. If you have copies, this is where they belong. If you do not, the
-comments citing them are pointers to nothing and should say so.
-`KNOWN_BUGS.md` **KB-21**.
+webhook timing-attack reasoning, and "what comes next". Neither file has ever
+been in this repository.
+
+The reasoning they carried was load-bearing, so it has been **recovered into
+[ARCHITECTURE.md](ARCHITECTURE.md)** from the code's own comments, and every
+citation now points there. That file marks each section as *recovered* (the
+reason was written down somewhere) or *inferred* (it was not, and this is a
+reconstruction). If the originals turn up they supersede it — see its closing
+section for what is genuinely lost.

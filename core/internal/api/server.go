@@ -6,13 +6,16 @@
 package api
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"nexuscore/core/internal/eventbus"
 	"nexuscore/core/internal/module"
+	"nexuscore/core/internal/rules"
 	"nexuscore/core/internal/secrets"
 	"nexuscore/core/internal/store"
 )
@@ -37,6 +40,21 @@ type Config struct {
 	// SecretsBackend is "keyring", "file", or "unavailable" — see
 	// secrets.BackendName.
 	SecretsBackend string
+
+	// BaseContext is a process-lifetime context. The module start route uses
+	// it rather than the HTTP request's, because Module.Start's ctx bounds
+	// starting up and an in-process module that derives long-running work
+	// from it would otherwise die the moment the response is written — which
+	// is exactly what echomodule did. Nil falls back to context.Background(),
+	// which has the same lifetime but no shutdown signal.
+	// docs/KNOWN_BUGS.md KB-13.
+	BaseContext context.Context
+
+	// Rules and RuleEngine wire up /api/v1/rules. Both nil (the default, and
+	// what you get without NEXUSCORE_RULES_ENABLED) makes those routes answer
+	// 503 with instructions rather than 404.
+	Rules      rules.Store
+	RuleEngine *rules.Engine
 }
 
 // Server holds everything the HTTP handlers need.
@@ -46,6 +64,10 @@ type Server struct {
 	modules *module.Manager
 	secrets secrets.Store
 
+	ruleStore  rules.Store
+	ruleEngine *rules.Engine
+
+	baseCtx        context.Context
 	webhookSecret  string
 	allowedOrigins []string
 
@@ -57,6 +79,16 @@ type Server struct {
 
 	logger    *slog.Logger
 	startedAt time.Time
+
+	// Open SSE streams, so shutdown can end them rather than wait for them.
+	// An SSE response is a connection that never finishes on its own, so
+	// http.Server.Shutdown waits for it until the whole shutdown budget is
+	// gone and modules get killed instead of stopped. CloseStreams is how
+	// main.go ends them first. docs/KNOWN_BUGS.md KB-6.
+	streamsMu   sync.Mutex
+	streams     map[uint64]chan struct{}
+	nextStream  uint64
+	streamsShut bool
 }
 
 // New builds a Server. Call Handler to get the http.Handler to serve.
@@ -67,11 +99,18 @@ func New(bus *eventbus.Bus, st store.Store, modules *module.Manager, secretsStor
 	if logger == nil {
 		logger = slog.Default()
 	}
+	baseCtx := cfg.BaseContext
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
 	return &Server{
 		bus:            bus,
 		st:             st,
 		modules:        modules,
 		secrets:        secretsStore,
+		ruleStore:      cfg.Rules,
+		ruleEngine:     cfg.RuleEngine,
+		baseCtx:        baseCtx,
 		webhookSecret:  cfg.WebhookSecret,
 		allowedOrigins: parseOrigins(cfg.CORSOrigins),
 		listenAddr:     cfg.ListenAddr,
@@ -80,6 +119,61 @@ func New(bus *eventbus.Bus, st store.Store, modules *module.Manager, secretsStor
 		secretsBackend: cfg.SecretsBackend,
 		logger:         logger,
 		startedAt:      time.Now().UTC(),
+		streams:        make(map[uint64]chan struct{}),
+	}
+}
+
+// CloseStreams ends every open SSE stream. Call it immediately before
+// http.Server.Shutdown: Shutdown waits for active connections to finish, and
+// an event stream never finishes on its own, so without this one open
+// dashboard tab consumes the entire shutdown budget and every module gets
+// killed rather than stopped. Idempotent; a stream opened after this returns
+// is closed immediately.
+func (s *Server) CloseStreams() int {
+	s.streamsMu.Lock()
+	defer s.streamsMu.Unlock()
+
+	n := len(s.streams)
+	for id, done := range s.streams {
+		close(done)
+		delete(s.streams, id)
+	}
+	s.streamsShut = true
+	return n
+}
+
+// OpenStreams reports how many SSE streams are currently attached. Exposed so
+// a harness can tell "the stream is registered" from "the stream has not
+// started yet" without sleeping and hoping.
+func (s *Server) OpenStreams() int {
+	s.streamsMu.Lock()
+	defer s.streamsMu.Unlock()
+	return len(s.streams)
+}
+
+// registerStream adds a stream to the shutdown set and returns its channel
+// plus a release function. A nil channel means the server is already shutting
+// down and the caller should return at once.
+func (s *Server) registerStream() (<-chan struct{}, func()) {
+	s.streamsMu.Lock()
+	defer s.streamsMu.Unlock()
+
+	if s.streamsShut {
+		closed := make(chan struct{})
+		close(closed)
+		return closed, func() {}
+	}
+	s.nextStream++
+	id := s.nextStream
+	done := make(chan struct{})
+	s.streams[id] = done
+	return done, func() {
+		s.streamsMu.Lock()
+		defer s.streamsMu.Unlock()
+		if _, ok := s.streams[id]; ok {
+			close(done)
+			delete(s.streams, id)
+		}
 	}
 }
 
@@ -102,6 +196,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/v1/secrets/{key}", s.handlePutSecret)
 	mux.HandleFunc("DELETE /api/v1/secrets/{key}", s.handleDeleteSecret)
 	mux.HandleFunc("GET /api/v1/config", s.handleGetConfig)
+
+	// The rule engine's admin surface (see rules.go). "budget" is registered
+	// before "{id}" only for readability — ServeMux prefers the more specific
+	// pattern regardless.
+	mux.HandleFunc("GET /api/v1/rules", s.handleListRules)
+	mux.HandleFunc("POST /api/v1/rules", s.handleCreateRule)
+	mux.HandleFunc("GET /api/v1/rules/budget", s.handleRulesBudget)
+	mux.HandleFunc("PUT /api/v1/rules/{id}", s.handleUpdateRule)
+	mux.HandleFunc("DELETE /api/v1/rules/{id}", s.handleDeleteRule)
 
 	return s.withLogging(s.withCORS(mux))
 }

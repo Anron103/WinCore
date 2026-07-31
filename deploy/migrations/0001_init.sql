@@ -17,8 +17,8 @@ CREATE TABLE IF NOT EXISTS events (
 -- read path's ORDER BY.
 CREATE INDEX IF NOT EXISTS events_created_at_idx ON events (created_at DESC);
 
--- topic is queried by prefix once the Rule Engine (consolidated
--- architecture doc §4) exists — added now since it costs nothing on an
+-- topic is queried by prefix once the Rule Engine (docs/ARCHITECTURE.md §4)
+-- exists — added now since it costs nothing on an
 -- empty table and avoids a second migration for something already known
 -- to be needed.
 CREATE INDEX IF NOT EXISTS events_topic_idx ON events (topic);

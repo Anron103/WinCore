@@ -12,13 +12,15 @@ advice. The other documents, so you land in the right one:
 | `RUNBOOK.md` | how the running system behaves, breaks, and is fixed or replaced |
 | `PLAN_BDEFGH_MERGE.md` | what the *next* plan should act on in the module/gRPC lineage (Plans B + D + E + F + G + H) |
 | `PLAN_C_MERGE.md` | the same, for the web dashboard (Plan C) |
+| `PLAN_I_MERGE.md` | the same, for the rule engine (Plan I) |
+| `PLAN_J_MERGE.md` | the same, for the scheduler (Plan J) |
 | `AUDIT.md` | known defects, duplication and design findings, with reproductions |
 | `TESTING.md` | how to test everything — the automated suite and the manual guide |
 
 Merged so far: Plan A (core admin essentials), Plan B (gRPC module contract +
 proxy), Plan C (web admin dashboard), Plan D (Discord module), Plan E (Telegram
 module), Plan F (AI module), Plan G (Obsidian module), Plan H (Notepad++
-module).
+module), Plan I (rule engine), Plan J (scheduler).
 
 ---
 
@@ -1272,3 +1274,457 @@ is per-process and knows nothing about its twin. `PLAN_BDEFGH_MERGE.md` has the
 fix.
 
 Reproduce everything with `./autotest.sh`.
+
+---
+
+## Plan I — rule engine
+
+**What it adds.** The first Core component that *acts* rather than observes:
+`core/internal/rules`, an in-process engine that subscribes to every event on
+the bus, evaluates stored rules against each one, and republishes onto a
+different topic (or invokes a callback) when a rule matches. It sits on top of
+the event bus, not in place of any part of it — the bus routes by topic
+pattern; a rule adds a payload condition the bus cannot express and an action
+the bus does not have.
+
+It is Core code deliberately. A module may publish only into its own
+`module.<its id>.` namespace, so no module can ask another for anything; the
+engine runs inside Core and is therefore the one component that can legitimately
+route one module's output into another module's inbound topic. That is
+`docs/KNOWN_BUGS.md` KB-1's preferred fix, built — with the scope check itself
+untouched.
+
+**Files — new (additive):**
+
+- `core/internal/rules/rules.go` — the `Rule` type, `Action`, `Rule.Validate`
+  and `Rule.Match` (topic pattern + optional payload field equality).
+- `core/internal/rules/store.go` — `rules.Store` (`CreateRule`, `ListRules`,
+  `UpdateRule`, `DeleteRule`) and `rules.ErrNotFound`.
+- `core/internal/rules/engine.go` — `Engine`, `Config`, `EventSaver`,
+  `NotifyFunc`, `SourceName`, `DefaultMaxChainDepth`, and the bounded
+  id→depth map behind the chain limit.
+- `core/internal/rules/rules_test.go`, `engine_test.go` — 23 matching/validation
+  cases and 10 engine tests against the real bus and the real memstore.
+- `core/internal/store/memstore/rules.go`, `rules_test.go` — the in-memory
+  `rules.Store`.
+- `core/internal/store/pgstore/rules.go` — the PostgreSQL `rules.Store`.
+- `deploy/migrations/0003_rules.sql` — the `rules` table.
+- `core/cmd/rulescheck/main.go` — the end-to-end proof harness (nine checks).
+
+**Files — changed:**
+
+- `core/internal/eventbus/eventbus.go` — `matches` → exported `Matches`, so the
+  engine matches topics with the *same* matcher delivery uses rather than a
+  second copy. One rename plus a doc comment; no behaviour change.
+- `core/internal/store/memstore/memstore.go` — two fields (`rules`, `ruleSeq`)
+  on the existing `Store`.
+- `core/internal/store/pgstore/pgstore_test.go` — `TestPgstoreRulesRoundTrip`,
+  self-skipping without `NEXUSCORE_DATABASE_URL` like the tests beside it.
+- `core/internal/config/config.go` — `RulesEnabled`, `RulesReloadInterval`, and
+  `getBool`/`getDuration` helpers that error on an unparseable value rather
+  than silently defaulting.
+- `core/cmd/nexuscore/main.go` — constructs the engine when
+  `NEXUSCORE_RULES_ENABLED` is set.
+- `autotest.sh` — new step 11 (`rulescheck`); the smoke test and the web
+  dashboard shift to 12 and 13.
+
+**The rule shape.**
+
+```json
+{
+  "id": "…", "name": "github opened -> notepadpp",
+  "topic": "webhook.github",
+  "field": "action", "equals": "opened",
+  "action": {"kind": "publish", "topic": "module.notepadpp.write_request"},
+  "enabled": true,
+  "created_at": "…", "updated_at": "…"
+}
+```
+
+- `topic` is matched with `eventbus.Matches` — `*` matches everything, a
+  trailing `.*` matches the prefix and anything below it, anything else must
+  match exactly. Identical to a subscription's pattern, because it is the same
+  function.
+- `field` is a dotted path into the JSON payload (`action`,
+  `pull_request.state`). Empty means topic-only. A literal dot in a key is not
+  addressable.
+- `equals` is compared textually against the JSON scalar at `field`: a string
+  to its contents, a number to its **literal text as it appears in the payload**
+  (`1` ≠ `1.0`, and an int64 chat id or a Discord snowflake survives intact,
+  because decoding uses `json.Number`), a bool to `true`/`false`, null to
+  `null`. An object or an array at `field` never matches — there is no textual
+  form of one that is stable under key order.
+- `action.kind` is `publish` (republish on `action.topic`) or `notify` (hand
+  the event to the engine's `NotifyFunc` with `action.module`). `publish`
+  requires a literal topic, not a pattern.
+- `enabled: false` is stored, listed and skipped. Disabling is not deleting.
+
+**What a published action does.** New event id (16 random bytes hex, matching
+the HTTP API's format), `topic` from the action, `source` `"rules"`, `created_at`
+now — and the **payload carried through byte-for-byte**. The point of the action
+is putting an existing payload in front of a different consumer, which expects
+the shape its own topic documents. The engine publishes then saves, the same
+order the HTTP API and `CoreService.PublishEvent` use, so `GET /api/v1/events`
+matches what the SSE stream announced.
+
+**Reload — the mechanism, since the plan left it open.** Explicit
+`Engine.Reload(ctx)`, plus an optional poll. `New` loads once; `Reload` re-reads
+and swaps the set atomically (an in-flight event sees the old set or the new
+one, never a mixture); `Config.ReloadInterval` /
+`NEXUSCORE_RULES_RELOAD_INTERVAL` polls as well, for deployments where rules are
+written straight into Postgres with nothing in-process to call `Reload`. A
+stored rule that fails `Validate` is logged and skipped, not fatal.
+
+**Chain bound.** A rule-produced event may match further rules, up to
+`DefaultMaxChainDepth` (3) hops. Depth is tracked in the engine, in a
+fixed-size (4096) insertion-ordered id→depth map, rather than as a field on
+`eventbus.Event` — that type is shared with every module and the HTTP API, and
+this is entirely an engine concern. `Config.MaxChainDepth` overrides it; a
+negative value disables evaluation of everything. Hitting the limit logs
+`rules: chain depth limit reached` and increments the counter `Engine.Stats()`
+returns.
+
+**Not blocking Publish.** The engine is an ordinary subscriber draining its own
+channel on its own goroutine, so `Bus.Publish` drops for it exactly as for a
+slow SSE client, and the engine may safely do slow work (a store write, a
+notify callback) inline. Measured: 6096 publishes in ~3–4 ms with the engine
+held inside an action that never returns. The same property is why the engine
+publishing while draining its own channel cannot deadlock.
+
+**Configuration.**
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `NEXUSCORE_RULES_ENABLED` | `false` | Construct the engine at startup |
+| `NEXUSCORE_RULES_RELOAD_INTERVAL` | off | e.g. `30s`; poll the store as well as on `Reload()` |
+
+Off by default because a rule can republish onto **any** topic, including the
+module `*_request` topics nothing else in a running Core can reach and the AI
+module's, which costs money. Both values error at boot if unparseable
+(`NEXUSCORE_RULES_ENABLED=yes` is refused, not read as false). Startup logs
+`rules: engine started rules=N max_chain_depth=3 reload_interval=…`.
+
+**Persistence.** `rules.Store` is its own interface, not an extension of
+`store.Store`, following the one-small-interface-per-concern pattern of
+`store.Store` and `secrets.Store` — so a backend can implement rule persistence
+without touching the event path, and `store.Store` was not widened a third time
+(`KNOWN_BUGS.md` KB-19). `memstore.Store` and `pgstore.Store` each satisfy both
+interfaces; the methods are named `*Rule(s)` rather than bare
+`Create/List/Update/Delete` because on those types a bare `List` would sit next
+to `ListEvents` and `ListRecords`.
+
+The `rules` table stores `Rule.Field`/`Rule.Equals` as `match_field` /
+`match_value` — `field` and `equals` both read as SQL keywords, and a column you
+have to quote is a column someone will forget to quote. `action_kind` is TEXT,
+not an enum, so adding an action kind stays an additive Go change.
+
+**Build and run.**
+
+```bash
+go build ./...                              # or: go build nexuscore/core/...
+go test nexuscore/core/internal/rules/...
+go run nexuscore/core/cmd/rulescheck        # the end-to-end harness
+
+# With the engine on (Postgres, since memstore starts empty every boot):
+psql "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0003_rules.sql
+export NEXUSCORE_RULES_ENABLED=true
+./nexuscore
+```
+
+**Verification performed.**
+
+- `gofmt -l core proto modules` clean; `go vet` clean across the workspace;
+  `go build` host, `GOOS=linux` and `GOOS=windows` all pass.
+- `go test` across every module: 12 packages ok, including
+  `nexuscore/core/internal/rules` (33 tests) and the new memstore rules CRUD
+  tests. `-race` clean for the rules package.
+- `rulescheck`: all nine checks pass — topic match with the payload unchanged on
+  the bus *and* in the store, field condition narrowing one topic to one of
+  three payloads, disabled rule stored/listed/never firing, `Reload()` both
+  ways, poll reload, a self-feeding rule stopping after 3 hops, 6096 publishes
+  in 3.4 ms against a wedged engine, notify reaching its callback, and `Close`
+  stopping evaluation.
+- Pre-existing harnesses re-run and unaffected: `pingcheck`, `discordcheck`,
+  `aicheck`, plus `smoke-test.sh` (17 passed, 0 failed) — which also confirms a
+  real Core still boots and serves with these changes in.
+- Live Core: boots silently with the flag unset; with
+  `NEXUSCORE_RULES_ENABLED=true NEXUSCORE_RULES_RELOAD_INTERVAL=30s` logs
+  `rules: engine started rules=0 max_chain_depth=3 reload_interval=30s` and
+  serves normally; `NEXUSCORE_RULES_ENABLED=yes` and
+  `NEXUSCORE_RULES_RELOAD_INTERVAL=soon` are each refused at boot with the
+  variable named.
+- **Not verified:** the pgstore rules round trip (no PostgreSQL in the build
+  environment — the test self-skips, exactly like the two beside it), and a
+  rule firing inside a running Core, which needs either Postgres or the rules
+  API that does not exist yet (`KNOWN_BUGS.md` KB-1). `docs/TESTING.md` §14 is
+  the procedure for both.
+
+**What Plan I deliberately did not build.**
+
+- **No rules API.** Not in the plan's expected result. The consequence is
+  KB-1's remaining half: `INSERT` is the only way to write a rule.
+- **No time-window condition.** The plan's Scope names one as an example; its
+  Expected result's "at minimum" list does not include it. One field, one
+  clause in `Match`, one column when someone wants it.
+- **No boolean combinators, negation, or a second field test.** One topic
+  pattern and one field test covers the routing this exists for; every extra
+  operator is a query language nobody asked for yet.
+- **No payload transformation.** A rule re-routes a payload; it does not
+  rewrite one. That would be a new action kind.
+- **No rate limit or spend ceiling.** KB-2, and now overdue — see
+  `docs/ROADMAP.md` part 3.
+
+## Plan J — scheduler
+
+**What it adds.** The one event source in the Core that is not downstream of
+something arriving: `core/internal/scheduler`, an in-process component that runs
+one cron entry per stored schedule and publishes a synthetic event on the bus
+when one fires. Everything else in the system reacts — a webhook, a module's
+observation, a rule matching one of those. A schedule starts on its own, which
+is what makes "publish a summary every morning at seven" expressible at all.
+
+It is Core code for the same reason the rule engine is: a module may publish
+only into its own `module.<its id>.` namespace, so no module could own a topic
+that other components are meant to react to. It is deliberately *less* capable
+than the rule engine — a schedule has no action, no condition and no
+operator-supplied payload. Its whole effect is one event, and what happens next
+is a rule's business or a module's own subscription. The Scheduler never calls
+into a module, and nothing in the package imports one.
+
+**Files — new (additive):**
+
+- `core/internal/scheduler/schedule.go` — the `Schedule` type, `Validate`,
+  `TopicFor`, `TopicPrefix`, `MinInterval`, and the single cron parser both
+  `Validate` and the `Scheduler` use.
+- `core/internal/scheduler/store.go` — `scheduler.Store` (`CreateSchedule`,
+  `ListSchedules`, `UpdateSchedule`, `DeleteSchedule`) and
+  `scheduler.ErrNotFound`.
+- `core/internal/scheduler/scheduler.go` — `Scheduler`, `Config`, `EventSaver`,
+  `SourceName`, `Reload`, `Stop`, `Stats`, `Entries`.
+- `core/internal/scheduler/README.md` — the cron-versus-interval decision the
+  plan's step 1 asked to be written down, plus the dialect, the topic
+  convention and what the package deliberately will not do.
+- `core/internal/scheduler/schedule_test.go`, `scheduler_test.go` — 26
+  validation cases and 10 scheduler tests against the real bus and the real
+  memstore.
+- `core/internal/store/memstore/schedules.go`, `schedules_test.go` — the
+  in-memory `scheduler.Store`.
+- `core/internal/store/pgstore/schedules.go` — the PostgreSQL
+  `scheduler.Store`.
+- `deploy/migrations/0004_schedules.sql` — the `schedules` table.
+- `core/cmd/schedulercheck/main.go` — the end-to-end proof harness (nine
+  checks).
+
+**Files — changed:**
+
+- `core/go.mod` — adds `github.com/robfig/cron/v3 v3.0.1`. It has zero
+  third-party dependencies of its own, so nothing arrives transitively.
+- `core/internal/store/memstore/memstore.go` — two fields (`schedules`,
+  `scheduleSeq`) on the existing `Store`, and the doc comment now names three
+  interfaces rather than two.
+- `core/internal/store/pgstore/pgstore_test.go` —
+  `TestPgstoreSchedulesRoundTrip`, self-skipping without
+  `NEXUSCORE_DATABASE_URL` like the two tests beside it.
+- `core/internal/config/config.go` — `SchedulerEnabled`,
+  `SchedulerReloadInterval`, `SchedulerLocation`.
+- `core/cmd/nexuscore/main.go` — constructs the Scheduler when
+  `NEXUSCORE_SCHEDULER_ENABLED` is set.
+- `autotest.sh` — new step 12 (`schedulercheck`); defectcheck, the smoke test
+  and the web dashboard shift to 13, 14 and 15.
+
+**Deliberately untouched:** `eventbus`, `store.Store`, `rules`, the HTTP API,
+the module contract. The Scheduler is a publisher and nothing else, so it needed
+no change to what it publishes on.
+
+**The schedule shape.**
+
+```json
+{
+  "id": "…",
+  "name": "nightly-summary",
+  "cron": "0 7 * * *",
+  "enabled": true,
+  "created_at": "…", "updated_at": "…"
+}
+```
+
+- `name` identifies the schedule **and** names its topic. It is validated the
+  way a module id is (`docs/KNOWN_BUGS.md` KB-18): 1–64 characters of lowercase
+  letters, digits and hyphens, starting with a letter. A dot would redraw the
+  namespace, a `*` would turn the topic into a pattern.
+- `cron` is the standard **five-field** dialect (minute, hour, day-of-month,
+  month, day-of-week) plus the `@` descriptors. There is no seconds field:
+  adding one changes what every five-field expression means, and `@every 30s`
+  covers sub-minute triggers without that ambiguity.
+- `enabled: false` is stored, listed and given no timer. Disabling is not
+  deleting.
+- There is **no topic column**. See below.
+- There is **no payload column**. A trigger that could also carry arbitrary
+  content is two features, and the second belongs to whatever reacts to the
+  event.
+
+**The topic is derived, not stored.** A schedule fires on
+`scheduler.<name>.fired`, computed by `scheduler.TopicFor`. The plan lists "a
+topic to publish on firing" among the minimum fields and then states the
+convention; those are one requirement, and deriving the topic is what makes the
+convention a convention instead of a default that can be quietly opted out of.
+An operator who knows a schedule is called `nightly-summary` can write the rule
+that answers it without looking anything up, and two schedules can never
+contend for one topic — which is also why `schedules.name` is `UNIQUE`, the
+only configuration table in this repo that is.
+
+**The cron dialect.**
+
+```
+0 7 * * *                        07:00 every day
+*/15 * * * *                     every quarter hour
+0 9 * * 1-5                      09:00 on weekdays
+@daily / @hourly / @weekly       midnight / on the hour / Sunday midnight
+@every 90m                       every 90 minutes from start-up
+CRON_TZ=Europe/Prague 0 7 * * *  07:00 Prague time, whatever the Core's zone is
+```
+
+Expressions are evaluated in `Config.Location`
+(`NEXUSCORE_SCHEDULER_TIMEZONE`, default the host's local zone) because an
+operator who writes `0 7 * * *` means their own seven o'clock. A schedule
+needing a different zone says so inline with `CRON_TZ=`.
+
+**One second is the floor.** `robfig/cron` silently rounds a sub-second
+`@every` up, so `@every 100ms` would parse cleanly and then fire once a second
+— ten times slower than it reads. `Validate` refuses anything below
+`scheduler.MinInterval` rather than let the expression mean something other than
+what it says, which is the same call this system makes for
+`NEXUSCORE_RULES_ENABLED=yes`.
+
+**What a firing does.** New event id (16 random bytes hex, matching the HTTP
+API's and the rule engine's format), `topic` from the convention, `source`
+`"scheduler"`, `created_at` now, and a small JSON payload:
+
+```json
+{
+  "schedule": "nightly-summary",
+  "schedule_id": "…",
+  "cron": "0 7 * * *",
+  "fired_at": "2026-07-31T07:00:00.001234Z"
+}
+```
+
+Only what a consumer cannot reconstruct from the topic. The Scheduler publishes
+then saves, the same order the HTTP API, `CoreService.PublishEvent` and the rule
+engine use, so `GET /api/v1/events` matches what the SSE stream announced.
+
+**Reload restarts one timer, not all of them.** `Reload(ctx)` re-reads the store
+and applies the *difference*, comparing on (name, expression) only. A schedule
+that did not change keeps the cron entry it already had, and with it its next
+firing time; a schedule whose row changed is removed and re-added; a schedule
+that is gone or newly disabled is removed. Rebuilding everything would be
+correct and would also reset every schedule's phase — a daily schedule reloaded
+at 06:59 waits another 24 hours. An update that only moves `updated_at`
+deliberately costs nothing. As with the rule engine the explicit call is the
+mechanism and `NEXUSCORE_SCHEDULER_RELOAD_INTERVAL` is the fallback, for
+deployments where schedules are written straight into Postgres with nothing
+in-process to call `Reload`. A stored schedule that fails `Validate` is logged
+and skipped, not fatal.
+
+**A firing that fails does not stop the others.** cron runs each job on its own
+goroutine, so a slow firing delays only itself and an unrecovered panic would
+otherwise kill the process and every other schedule with it. `fire` recovers,
+counts (`Stats().Failed`) and logs. A store write that fails is logged and the
+event has already reached the bus — `Bus.Publish` neither blocks nor returns an
+error, so "failed to publish" is not a case that exists here.
+
+**Stop is clean.** `Scheduler.Stop` closes the poll goroutine, waits for it,
+then waits on `cron.Stop().Done()` — which completes only once every job already
+running has returned — and clears the entry map. Idempotent, and safe to call
+concurrently: a second caller waits for the first to finish rather than
+returning early.
+
+**Configuration.**
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `NEXUSCORE_SCHEDULER_ENABLED` | `false` | Construct the Scheduler at startup |
+| `NEXUSCORE_SCHEDULER_RELOAD_INTERVAL` | off | e.g. `30s`; poll the store as well as on `Reload()` |
+| `NEXUSCORE_SCHEDULER_TIMEZONE` | host local zone | e.g. `Europe/Prague`; what `0 7 * * *` means |
+
+Off by default, but **not** for the rule engine's reason: a schedule can only
+publish into `scheduler.<its name>.fired`, which nothing acts on until a rule
+says so, so the capability is not what needs consent. It is off because
+switching it on against a `NEXUSCORE_DATABASE_URL` that has not had
+`0004_schedules.sql` applied is a boot failure, and an upgrade should not break
+a running Core by default. All three values error at boot if unparseable — an
+unknown IANA zone is refused with the variable named rather than every schedule
+quietly running in UTC. Startup logs
+`scheduler: started schedules=N location=… reload_interval=…`.
+
+**Persistence.** `scheduler.Store` is its own interface, not an extension of
+`store.Store` and not a second use of `rules.Store`, following the
+one-small-interface-per-concern pattern (`KNOWN_BUGS.md` KB-19). `store.Store`
+was not widened a fourth time. `memstore.Store` and `pgstore.Store` each satisfy
+all three interfaces; the methods are named `*Schedule(s)` rather than bare
+`Create/List/Update/Delete` because on those types a bare `List` would sit next
+to `ListEvents`, `ListRecords` and `ListRules`.
+
+The `schedules` table stores `Schedule.Cron` as `cron_expr` — a column called
+`cron` reads as the table rather than as the field in it. `name` is `UNIQUE`
+because it is the topic. There is no "next run" or "last run" column: the next
+firing time is derived by the running Scheduler (`Entries()`), and persisting it
+would create a second source of truth that is wrong for as long as the Core is
+down.
+
+**Build and run.**
+
+```bash
+go build ./...                                  # or: go build nexuscore/core/...
+go test nexuscore/core/internal/scheduler/...
+go run nexuscore/core/cmd/schedulercheck        # the end-to-end harness
+
+# With the scheduler on (Postgres, since memstore starts empty every boot):
+psql "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0004_schedules.sql
+psql "$NEXUSCORE_DATABASE_URL" -c "
+INSERT INTO schedules (name, cron_expr, enabled)
+VALUES ('nightly-summary', '0 7 * * *', true);"
+export NEXUSCORE_SCHEDULER_ENABLED=true
+./nexuscore
+```
+
+**Verification performed.**
+
+- `gofmt -l core proto modules` clean; `go vet` clean across the workspace;
+  `go build` host, `GOOS=linux` and `GOOS=windows` all pass.
+- `go test` across every workspace module, including
+  `nexuscore/core/internal/scheduler` (13 tests) and the new memstore schedule
+  CRUD tests. `-race` clean for the scheduler package.
+- `schedulercheck`: all nine checks pass — a stored schedule firing on the
+  convention's topic with the name, id, expression and firing time in the
+  payload and a distinct event id each time; the event in the store as well as
+  on the bus, byte-for-byte; a rule on `scheduler.<name>.fired` turning a
+  firing into `module.ai.completion_request` with the schedule's payload
+  intact; a disabled schedule stored, listed, given no timer and never firing;
+  a targeted reload leaving an unchanged schedule's next firing time exactly
+  where it was while one timer is restarted, one removed and one added; the
+  poll picking up a schedule with nobody calling `Reload`; a firing whose store
+  write fails *and* one whose store write panics each leaving the other
+  schedules running; a name that would redraw the topic namespace and an
+  `@every` below the floor both refused on write; and `Stop` cancelling every
+  timer and the poll with nothing firing after it.
+- Pre-existing harnesses re-run and unaffected — `autotest.sh` end to end.
+- **Not verified:** the pgstore schedules round trip (no PostgreSQL in the
+  build environment — the test self-skips, exactly like the two beside it), and
+  a schedule firing inside a running Core, which needs either Postgres or the
+  schedules API that does not exist yet. `docs/TESTING.md` §15 is the procedure
+  for both.
+
+**What Plan J deliberately did not build.**
+
+- **No schedules API.** Not in the plan's expected result. The consequence is
+  Plan I's gap repeating: `INSERT` is the only way to write a schedule, so a
+  `memstore` deployment can never have one. See `docs/ROADMAP.md` part 4.
+- **No misfire or catch-up policy.** A Core down at 07:00 misses that day's
+  firing; there is no "run it late" and no record that it was missed.
+- **No per-schedule timezone column.** One process-wide zone with `CRON_TZ=` as
+  the inline escape hatch. A column is right once schedules have owners.
+- **No overlap guard.** cron does not skip a firing because the previous one is
+  still running. Harmless for the Scheduler, which only publishes; the bound
+  belongs on whatever does the work.
+- **No dashboard view and no smoke-test coverage.** Both need the API first.

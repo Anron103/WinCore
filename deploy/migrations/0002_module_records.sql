@@ -5,8 +5,8 @@
 --
 --   psql "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0002_module_records.sql
 --
--- This is the application-level "typed dataset" from the consolidated
--- architecture doc §7: one flexible table, "typed" by (module_id, record_type)
+-- This is the application-level "typed dataset" from docs/ARCHITECTURE.md §7:
+-- one flexible table, "typed" by (module_id, record_type)
 -- rather than a physical table per module, so a new module never needs a new
 -- migration. gen_random_uuid() is built into PostgreSQL 13+.
 

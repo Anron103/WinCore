@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"strings"
+
+	"nexuscore/core/internal/module"
 )
 
 // ModuleSpec describes one module to register at startup. It is deliberately
@@ -27,9 +29,20 @@ type ModuleSpec struct {
 	Addr string
 }
 
-// defaultModules is what Core registers when NEXUSCORE_MODULES is unset: the
-// built-in echo module, exactly as before this setting existed.
-const defaultModules = "echo"
+// defaultModules is what Core registers when NEXUSCORE_MODULES is unset:
+// nothing.
+//
+// It used to be "echo", and echo subscribes to "*" and republishes everything
+// as "echo.<topic>" — so every deployment that never edited its configuration
+// paid a doubled event rate and a doubled store forever, for a demo. A default
+// that costs something in production is not a good default. Ask for it by name
+// (NEXUSCORE_MODULES=echo) when you want the loop demonstrated.
+// docs/KNOWN_BUGS.md KB-5.
+const defaultModules = ""
+
+// noModules is an explicit way to say "register nothing", for anyone who finds
+// an empty string ambiguous or has tooling that cannot express one.
+const noModules = "none"
 
 // loadModules reads the module list from the environment:
 //
@@ -47,7 +60,19 @@ const defaultModules = "echo"
 //	NEXUSCORE_MODULES=echo,discord
 //	NEXUSCORE_MODULE_DISCORD_COMMAND=./bin/discord
 func loadModules() ([]ModuleSpec, error) {
-	raw := getEnv("NEXUSCORE_MODULES", defaultModules)
+	// LookupEnv, not getEnv: an explicitly empty NEXUSCORE_MODULES means "no
+	// modules" and must not fall back to the default. It used to, which is why
+	// NEXUSCORE_MODULES="" quietly gave you echo back while
+	// NEXUSCORE_MODULES=" " — a single space — worked, purely because the
+	// parser skipped blank entries after the empty-means-default check. That
+	// was folklore, not a setting.
+	raw, set := os.LookupEnv("NEXUSCORE_MODULES")
+	if !set {
+		raw = defaultModules
+	}
+	if strings.EqualFold(strings.TrimSpace(raw), noModules) {
+		raw = ""
+	}
 
 	var specs []ModuleSpec
 	seen := make(map[string]bool)
@@ -55,6 +80,9 @@ func loadModules() ([]ModuleSpec, error) {
 		name = strings.TrimSpace(name)
 		if name == "" {
 			continue
+		}
+		if err := module.ValidName(name); err != nil {
+			return nil, fmt.Errorf("config: NEXUSCORE_MODULES entry %q is not a usable module id: %w", name, err)
 		}
 		if seen[name] {
 			return nil, fmt.Errorf("config: NEXUSCORE_MODULES lists %q more than once", name)

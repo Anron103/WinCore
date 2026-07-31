@@ -2,10 +2,27 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 
 	"nexuscore/core/internal/module"
 )
+
+// decodeErrorMessage turns a json.Decoder failure into something that says
+// what actually went wrong.
+//
+// A body over the MaxBytesReader limit fails Decode like any other malformed
+// input, so every oversized request used to come back as "invalid JSON body"
+// — sending the caller to check their quoting when the problem was the size.
+// The two are different mistakes and deserve different messages.
+func decodeErrorMessage(err error, want string) string {
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		return fmt.Sprintf("request body is too large: the limit is %d bytes", tooLarge.Limit)
+	}
+	return "invalid JSON body: " + want
+}
 
 // admin.go holds the routes that control the Core rather than just
 // observe it: starting and stopping modules, reading and writing secrets,
@@ -20,13 +37,28 @@ import (
 const maxSecretBodyBytes = 64 << 10 // 64 KiB
 
 // handleStartModule is POST /api/v1/modules/{name}/start.
+//
+// It passes the server's process-lifetime context, **not** the request's.
+// Module.Start's ctx bounds starting up, and an in-process module that derives
+// long-running work from it dies the instant the HTTP response is written —
+// which is what echomodule did, reporting "running" and echoing nothing.
+// Out-of-process modules were immune because they build their own context;
+// that made this look like an echomodule bug rather than a route bug for a
+// long time. docs/KNOWN_BUGS.md KB-13.
 func (s *Server) handleStartModule(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	if name == "" {
 		s.writeError(w, http.StatusNotFound, "missing module name")
 		return
 	}
-	if err := s.modules.Start(r.Context(), name); err != nil {
+	if err := s.modules.Start(s.baseCtx, name); err != nil {
+		// Already running is a refusal, not a breakage: the request was
+		// understood and declined, and answering 500 sent operators looking
+		// for a fault that was not there.
+		if errors.Is(err, module.ErrAlreadyRunning) {
+			s.writeError(w, http.StatusConflict, err.Error())
+			return
+		}
 		s.logger.Error("api: failed to start module", "error", err, "module", name)
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -85,7 +117,7 @@ func (s *Server) handlePutSecret(w http.ResponseWriter, r *http.Request) {
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxSecretBodyBytes))
 	if err := dec.Decode(&body); err != nil {
-		s.writeError(w, http.StatusBadRequest, "invalid JSON body: expected {\"value\":\"...\"}")
+		s.writeError(w, http.StatusBadRequest, decodeErrorMessage(err, `expected {"value":"..."}`))
 		return
 	}
 	if body.Value == "" {

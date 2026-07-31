@@ -1,67 +1,80 @@
-# KNOWN_BUGS — what is broken, and what actually fixes it
+# KNOWN_BUGS — every defect, its real fix, and how that fix fails
 
-One register for everything wrong with NexusCore as it stands, merged from
-`AUDIT.md` (the Plan D design review), `RUNBOOK.md` §4 and §8 (behaviour
-reproduced against a running Core) and the module lineage's merge notes.
+One register for everything wrong with NexusCore, merged from `AUDIT.md` (the
+Plan D design review), `RUNBOOK.md` §4 and §8 (behaviour reproduced against a
+running Core), the module lineage's merge notes, each module's *Known limits*,
+and the design documents' own contradictions.
 
-Each entry has the same five parts, because every one of these has a tempting
+**This file is executable.** `core/cmd/defectcheck` provokes each entry on
+purpose and asserts what actually happens now — it is step 12 of
+`./autotest.sh`. Entries marked **FIXED** have a regression check there; if one
+fails, a fix was undone. Entries marked **OPEN** have a check asserting the
+defect *still happens*; if one of those fails, the defect was fixed somewhere
+and this file is now wrong in the good direction, which is as misleading as
+being wrong in the bad one. Entries marked **NOT CHECKED** say why.
+
+Each entry has the same seven parts, because every one of these has a tempting
 non-fix next to it:
 
 - **Symptom** — what you see.
 - **Reproduce** — how to see it on purpose.
 - **Why** — the mechanism.
 - **The fix** — what actually resolves it.
+- **Why it works** — the reasoning, not just the change.
+- **Why it was not done sooner** — usually a real reason, occasionally not.
+- **Where the fix fails, and the mitigation** — every fix has an edge. A fix
+  presented without one is a fix nobody has finished thinking about.
 - **Refuse** — the workaround that hides it, removes a feature, or moves the
   cliff. Named so nobody reaches for it by accident.
 
-Ordered by how much they block the system doing what it was built for, not by
-severity in the abstract.
+Ordered by how much they block the system doing what it was built for.
 
-**Nothing in this file has been fixed.** `AUDIT.md` §F records two defects that
-*were* fixed during Plan D's review (a panic when a module binary could not be
-spawned, and `StartAll`'s error being treated as fatal); both have regression
-tests and are not repeated here.
-
-| Ref | What | Blocks | Old ref |
+| Ref | What | Status | Verified by |
 | --- | --- | --- | --- |
-| [KB-1](#kb-1) | Nothing can publish a request into a module's namespace | Automation, entirely | `RUNBOOK.md` §5 |
-| [KB-2](#kb-2) | No quota or budget cap on AI completions | Safe automation | — |
-| [KB-3](#kb-3) | `status: running` is a memory, not an observation | Knowing it works | `AUDIT.md` B-1, D-3 |
-| [KB-4](#kb-4) | Starting a running module wedges it permanently | Routine operation | `AUDIT.md` A-2 |
-| [KB-5](#kb-5) | `echo` doubles every event; the store is unbounded | Long uptime | `RUNBOOK.md` §4.4 |
-| [KB-6](#kb-6) | One SSE client eats the whole shutdown budget | Clean restarts | `RUNBOOK.md` §4.3 |
-| [KB-7](#kb-7) | Module processes get orphaned | Clean restarts | `RUNBOOK.md` §4.2 |
-| [KB-8](#kb-8) | The bus drops at 64 events per subscriber, silently | Bursty workloads | `RUNBOOK.md` §4.5 |
-| [KB-9](#kb-9) | Two folder watchers can be pointed at one folder | Correctness | Plan H |
-| [KB-10](#kb-10) | A dropped subscription is never re-established | Uptime | `AUDIT.md` B-2 |
-| [KB-11](#kb-11) | `SubscribeEvents` has no readiness signal | Reliability | Contract |
-| [KB-12](#kb-12) | The webhook route requires the admin token | Third-party webhooks | New |
-| [KB-13](#kb-13) | An in-process module's `Start` context dies with the HTTP response | `echo` only | `AUDIT.md` A-1 |
-| [KB-14](#kb-14) | Startup is serial and precedes the listener | Boot time | `AUDIT.md` B-3 |
-| [KB-15](#kb-15) | Nothing restarts a module that failed or died | Unattended running | `AUDIT.md` B-1 |
-| [KB-16](#kb-16) | `pgstore` does not run its own migrations | First Postgres deploy | `RUNBOOK.md` §8 |
-| [KB-17](#kb-17) | Losing `NEXUSCORE_SECRETS_KEY` is unrecoverable | Data loss | `RUNBOOK.md` §6 |
-| [KB-18](#kb-18) | Module ids are unvalidated | Latent | `AUDIT.md` B-5 |
-| [KB-19](#kb-19) | `store.Store` carries two unrelated responsibilities | Extending it | `AUDIT.md` B-4 |
-| [KB-20](#kb-20) | Six near-identical modules and six near-identical harnesses | Every future change | `AUDIT.md` C-2, C-4, C-5 |
-| [KB-21](#kb-21) | Cosmetic: doubled error prefix, oversized-body message, stale doc comment | Nothing | `AUDIT.md` A-3 |
+| [KB-1](#kb-1) | Nothing could publish a request into a module's namespace | **FIXED** | `defectcheck`, `smoke-test.sh`, `rulescheck` |
+| [KB-2](#kb-2) | No quota or budget cap on rule-driven actions | **FIXED** | `defectcheck` ×2 |
+| [KB-3](#kb-3) | `status: running` was a memory, not an observation | **FIXED** | `defectcheck` |
+| [KB-4](#kb-4) | Starting a running module wedged it permanently | **FIXED** | `defectcheck` ×2, `smoke-test.sh` |
+| [KB-5](#kb-5) | `echo` doubled every event; the store was unbounded | **FIXED** | `defectcheck` ×3 |
+| [KB-6](#kb-6) | One SSE client ate the whole shutdown budget | **FIXED** | `defectcheck`, measured live |
+| [KB-7](#kb-7) | Module processes got orphaned | **PARTLY FIXED** | Unix path in every module harness; Windows unverified |
+| [KB-8](#kb-8) | The bus dropped at 64 events per subscriber, silently | **PARTLY FIXED** | `defectcheck` ×2 |
+| [KB-9](#kb-9) | Two folder watchers can be pointed at one folder | **OPEN** | `defectcheck` asserts it is still open |
+| [KB-10](#kb-10) | A dropped subscription is never re-established | **OPEN** | not checked — needs KB-20 |
+| [KB-11](#kb-11) | `SubscribeEvents` had no readiness signal | **HALF FIXED** | Core sends it; no module waits on it yet |
+| [KB-12](#kb-12) | The webhook route requires the admin token | **OPEN, BY DECISION** | `defectcheck` asserts it is still open |
+| [KB-13](#kb-13) | An in-process module's `Start` context died with the response | **FIXED** | `defectcheck` |
+| [KB-14](#kb-14) | Startup was serial and preceded the listener | **FIXED** | measured live: 13 ms vs 15 s |
+| [KB-15](#kb-15) | Nothing restarts a module that failed or died | **OPEN** | not checked — not built |
+| [KB-16](#kb-16) | `pgstore` does not run its own migrations | **OPEN** | not checked — needs PostgreSQL |
+| [KB-17](#kb-17) | Losing `NEXUSCORE_SECRETS_KEY` is unrecoverable | **BY DESIGN** | n/a |
+| [KB-18](#kb-18) | Module ids were unvalidated | **FIXED** | `defectcheck` |
+| [KB-19](#kb-19) | `store.Store` carried two unrelated responsibilities | **FIXED** | compiles; no behaviour to check |
+| [KB-20](#kb-20) | Six near-identical modules and seven near-identical harnesses | **OPEN** | design finding, not runtime behaviour |
+| [KB-21](#kb-21) | Cosmetic: error prefixes, body messages, stale comments, missing docs | **FIXED** | `defectcheck` ×2 |
+| [KB-22](#kb-22) | A rename is two uncorrelated events | **OPEN** | module-level, documented |
+| [KB-23](#kb-23) | Watch coverage gaps: network shares, queue overflow, bulk moves | **OPEN, PARTLY INHERENT** | inherent to OS notification |
+| [KB-24](#kb-24) | Payload conventions disagree across modules | **OPEN** | design finding |
+| [KB-25](#kb-25) | `SaveRecord`/`ListRecords` have no real consumer | **OPEN** | unit-tested only |
+| [KB-26](#kb-26) | The keyring secrets list only shows keys written through the API | **BY DESIGN** | n/a |
+| [KB-27](#kb-27) | Message length is not pre-validated in either chat module | **OPEN, MINOR** | costs one request |
+| [KB-28](#kb-28) | AI token usage is discarded, so no spend cap can be denominated in money | **OPEN** | blocks a real budget |
 
 ---
 
 ## KB-1
-### Nothing in a running system can publish a request into a module's namespace
+### Nothing in a running system could publish a request into a module's namespace
 
-**This is the one that matters.** Everything else on this list is an
-inconvenience; this one is why the system cannot yet do the thing it was built
-for.
+**Status: FIXED.** This was the one that mattered — the reason the system could
+not do the thing it was built for.
 
 **Symptom.** The AI, Obsidian, Notepad++, Discord and Telegram modules all
 implement an inbound half — `completion_request`, `write_request`,
-`send_request` — and there is no way to trigger any of them. The system observes
-beautifully and acts on nothing.
+`send_request` — and there was no way to trigger any of them. The system
+observed beautifully and acted on nothing.
 
-**Reproduce.** Sign a webhook correctly, name the source after the module, and
-watch it land somewhere else:
+**Reproduce (before).** Sign a webhook correctly, name the source after the
+module, and watch it land somewhere else:
 
 ```console
 $ curl -s -X POST -H "$AUTH" -H "X-NexusCore-Signature: $SIG" \
@@ -78,107 +91,230 @@ its own `module.<its id>.` namespace — so no module can ask another module for
 anything. The only HTTP publish route is `POST /api/v1/webhooks/{source}`,
 hard-wired to `webhook.<source>`. Consuming is deliberately unscoped, so a
 module *can* read another's events; only publishing is restricted. That
-asymmetry is the whole gap. In-process Core code has no such restriction, which
-is exactly what `aicheck`, `obsidiancheck` and `notepadppcheck` exploit — and
-why all three loops are provably correct and none is reachable.
+asymmetry was the whole gap.
 
-**The fix.** One of three, in order of preference:
+**The fix, in two halves.**
 
-1. **A rule/orchestration component inside Core** that publishes on behalf of
-   triggers. Most work, and the only one that answers "who is allowed to ask for
-   what" rather than dodging it. It is also the piece the system is missing
-   conceptually — right now there is nothing that turns an observation into an
-   action.
-2. **A narrow relaxation** letting a module publish into another module's
-   namespace for `*_request` topics only. Much smaller. Cost: it weakens the
-   impersonation guarantee the scope check exists for, and it still leaves
-   nothing that writes the rules.
-3. **An authenticated admin route** (`POST /api/v1/events`) that publishes an
-   arbitrary topic. Smallest, and it makes the system hand-drivable
-   immediately — but it bypasses the namespace model rather than extending it,
-   and an admin-token holder can then impersonate any module.
+1. **The rule engine** (`core/internal/rules`) — an in-Core component that
+   subscribes to the bus, matches on a topic pattern plus an optional payload
+   field, and republishes onto any topic. Because it is Core code, the
+   namespace scope check does not apply to it, and the check itself is
+   untouched.
+2. **A CRUD surface** (`core/internal/api/rules.go`) — `GET`/`POST` on
+   `/api/v1/rules`, `PUT`/`DELETE` on `/api/v1/rules/{id}`, plus
+   `GET /api/v1/rules/budget`, behind the admin bearer token like every other
+   admin route. Each write calls `Engine.Reload`, so a rule is live the moment
+   the response is written.
 
-Whichever is chosen, **pair it with KB-2 in the same change.**
+```console
+$ curl -s -X POST -H "$AUTH" -H 'Content-Type: application/json' -d '{
+    "name":"github opened -> notepadpp","topic":"webhook.github",
+    "field":"action","equals":"opened",
+    "action":{"kind":"publish","topic":"module.notepadpp.write_request"}}' \
+    $U/api/v1/rules
+{"id":"rule-1","name":"github opened -> notepadpp",...,"enabled":true}
+```
 
-**Refuse.** Removing the namespace scope check outright. It is the only thing
-stopping one module from impersonating another, and "it is in the way" is not a
-reason to delete a security boundary. Equally refuse: leaving the harnesses as
-the only way to drive the system and calling the loops "proven".
+The engine is **off unless `NEXUSCORE_RULES_ENABLED` is set**, and the routes
+answer `503` naming that variable when it is not — an instruction, not a 404
+that reads like the feature was never built.
+
+**Why it works.** It answers the question the other two candidate fixes dodged:
+*what may be asked for, and by whom*. Relaxing the namespace check for
+`*_request` topics would have let any module ask any other for anything, which
+weakens the impersonation guarantee the check exists for. A generic
+`POST /api/v1/events` would have let an admin-token holder impersonate any
+module. A rule is a *declared, inspectable, revocable* statement that one
+specific topic may produce one specific other topic — and it is stored, so you
+can read the whole policy with one `GET`.
+
+**Why it was not done sooner.** It is the largest of the three options and it
+needed a component that did not exist. Plan I built the engine; this work added
+the surface. The order was right: an API over an engine nobody had proven would
+have been an API over a guess.
+
+**Where the fix fails, and the mitigation.**
+
+- **A rule has no author and no budget of its own.** It says what may be
+  published, not who asked for it or how much they may spend. Anyone holding
+  the admin token can write any rule. *Mitigation:* KB-2's limits are
+  engine-wide, so a runaway is bounded even though it is not attributed. Real
+  attribution needs per-rule identity, which needs the admin surface to have
+  users, which it does not.
+- **`memstore` loses rules on restart.** A rule is configuration, not history,
+  and the in-memory store discards it with everything else. *Mitigation:* the
+  rules API is a Postgres feature in practice; `SETUP.md` says so. A rule
+  written against `memstore` works until the next restart and then silently is
+  not there — which is the memstore bargain, but is sharper for rules than for
+  events.
+- **`Reload` failure is logged, not returned.** If the store write succeeds and
+  the reload fails, the caller is told the rule was saved (it was) but it is not
+  live yet. *Mitigation:* the next successful write, the poll interval
+  (`NEXUSCORE_RULES_RELOAD_INTERVAL`), or a restart picks it up. Returning an
+  error would be worse: it would tell the caller their rule was not saved when
+  it was.
+- **Two rules matching one event both fire, in store order.** There is no
+  priority and no stop-after-first-match. *Mitigation:* fine for routing, wrong
+  for a workflow; both are additive when Part N needs them.
+
+**Refuse.** Removing the namespace scope check. It is the only thing stopping
+one module from impersonating another, and "it is in the way" is not a reason
+to delete a security boundary — note the fix above did not touch it. Equally
+refuse leaving the check harnesses as the only way to drive the system and
+calling the loops "proven".
 
 ---
 
 ## KB-2
-### A completion costs money and nothing bounds how many get asked for
+### A rule-driven action costs money and nothing bounded how many got taken
 
-**Symptom.** None today — and that is the problem. The AI module answers every
-request it sees, four at a time, with no quota, no budget cap and no idea who
-asked. It is harmless only because KB-1 means nothing can ask.
+**Status: FIXED**, with one honest gap (KB-28).
 
-**Why it becomes urgent the moment KB-1 is fixed.** Two modules now watch
-folders, and a folder is an unbounded source of triggers: a sync client
-replaying a backup, a `git checkout`, a build writing into a watched source
-tree. Each is thousands of events. Wire that to a paid API without a cap and the
-first restore is the bill.
+**Symptom.** None by default, before KB-1 — and that was the problem. The AI
+module answers every request it sees, four at a time, with no quota, no budget
+cap and no idea who asked. It was harmless only while nothing could ask.
 
-**The fix.** Put the limit **above the modules**, in whatever gains the ability
-to publish requests (KB-1). A module cannot know the policy — it does not know
-who asked, what the budget is, or whether this is the tenth or ten-thousandth
-request this minute. Concretely: a per-source rate limit and a spend ceiling on
-the orchestration component, with a documented behaviour when it trips.
+**Why it became urgent.** The moment KB-1 was fixed, one row in the `rules`
+table pointing `module.notepadpp.file_changed` at
+`module.ai.completion_request` became a working, unbounded spend path — and a
+folder is an unbounded event source. A sync client replaying a backup, a `git
+checkout`, a build writing into a watched tree: each is thousands of events.
+
+**The fix.** Two limits on the engine, which is the component that gained the
+ability to publish requests:
+
+- `NEXUSCORE_RULES_MAX_ACTIONS_PER_MINUTE` — a rolling per-minute cap across
+  all rules. **Defaults to 60**; a negative value means unlimited and has to be
+  asked for explicitly.
+- `NEXUSCORE_RULES_MAX_ACTIONS_TOTAL` — a process-lifetime ceiling. Defaults to
+  unlimited.
+
+A refused action is **dropped, counted and logged**, and the accounting is
+readable at `GET /api/v1/rules/budget`.
+
+**Why it works.** The limit is where the policy is knowable. A module cannot
+know whether this is the tenth or ten-thousandth request this minute, or what
+the budget is; the engine can. The two limits answer different failure shapes
+and both are needed: the per-minute cap bounds *flow*, and the total ceiling
+bounds the *blast radius* of a burst the per-minute cap merely spreads out —
+50,000 files from a restore is under any sane per-minute limit for a long time.
+
+The window is a rolling list of timestamps rather than a token bucket
+deliberately: a bucket permits a full-bucket burst after an idle period, which
+is exactly the shape of the failure being prevented (a folder quiet all night,
+then a restore at 3am).
+
+**Why it was not done sooner.** It was genuinely not reachable before KB-1 —
+nothing could ask for anything. That was the right call at the time and the
+wrong one to carry forward, which is why the two were fixed together.
+
+**Where the fix fails, and the mitigation.**
+
+- **It counts actions, not money.** An action's cost depends on the model and
+  the token count, and the AI module discards the provider's `usage` block
+  (KB-28). So this is a *rate* limit wearing a budget's clothes. *Mitigation:*
+  set the per-minute cap from your own arithmetic — worst-case cost per
+  completion × 60 × the hours you are willing to be surprised by — and set the
+  total ceiling for anything unattended. A real currency budget needs KB-28.
+- **The limit is global, not per rule or per source.** One noisy rule can eat
+  the whole allowance and starve a quiet, important one. *Mitigation:* the
+  budget endpoint shows the refusal count, and the log names the rule that was
+  refused. Per-rule limits are an additive column plus a clause in `allow()`.
+- **A refused action is lost, not deferred.** *Mitigation:* this is deliberate.
+  Queueing defers the spend rather than bounding it, and an action ten minutes
+  late is usually worse than one that never happened — the file it was about
+  has moved on.
+- **The default of 60/minute will surprise someone.** A legitimate high-volume
+  rule silently stops at 60. *Mitigation:* the refusal is logged with the
+  reason and counted at `/api/v1/rules/budget`, so "my rule stopped firing" has
+  an answer that is not "read the source".
 
 **Refuse.** A retry limit or a concurrency cap inside `modules/ai`. That bounds
 *parallelism*, not *spend*, and it puts policy in the one place that cannot see
 it. Also refuse the AI module retrying failed completions — a failed completion
-is deliberately not retried today, because it costs money and may not be
-idempotent for the caller.
+is deliberately not retried, because it costs money and may not be idempotent
+for the caller. And refuse raising the default to "unlimited" because a limit
+was inconvenient once.
 
 ---
 
 ## KB-3
-### `status: running` only means `Start` returned nil
+### `status: running` only meant `Start` returned nil
 
-**Symptom.** `GET /api/v1/modules` reports `running` for a module whose Discord
-gateway has dropped, whose Telegram poll loop is dead, or whose watched folder
-has been unmounted. The dashboard shows a green rail over a system doing
-nothing.
+**Status: FIXED.**
+
+**Symptom.** `GET /api/v1/modules` reported `running` for a module whose
+Discord gateway had dropped, whose Telegram poll loop was dead, or whose
+watched folder had been unmounted. The dashboard showed a green rail over a
+system doing nothing.
 
 **Reproduce.** Delete the watched folder under a running Obsidian or Notepad++
-module. `HealthCheck` flips to false; `/api/v1/modules` keeps saying `running`.
-`obsidiancheck` and `notepadppcheck` both assert exactly this flip.
+module. `HealthCheck` flips to false. Before the fix, `/api/v1/modules` kept
+saying `running`; now it says `unhealthy` within one poll interval.
 
-**Why.** `Manager` records `running` when `Start` returns nil and never looks
-again. **Five modules implement `HealthCheck` against real state** — Discord
+**Why.** `Manager` recorded `running` when `Start` returned nil and never
+looked again. Five modules implement `HealthCheck` against real state — Discord
 against the live Gateway, Telegram against its poll loop, AI against its
 subscription plus the provider, Obsidian and Notepad++ against their watch loop
-plus a live `stat` — and **nothing in Core calls any of them.** No route
-exposes it either.
+plus a live `stat` — and **nothing in Core called any of them.**
 
-**The fix.** A poll loop in `Manager`, a fifth status (`unhealthy`) for "running
-but not working", and the dashboard's module rail rendering it.
-`PLAN_C_MERGE.md` confirms the rail already handles unknown statuses. This is
-the largest gap between what the system is designed to do and what it does.
+**The fix.** Three pieces:
 
-**Refuse.** Deleting the `HealthCheck` RPC because "nothing uses it". It is the
-only thing in the system that knows the truth. Also refuse treating process
-liveness as health — every module deliberately reports unhealthy *before*
-`Start`, precisely so that a running process cannot be mistaken for a working
-one.
+- `module.HealthChecker`, an **optional** interface. `grpcmodule.Proxy`
+  implements it by calling the module's `HealthCheck` RPC, so every
+  out-of-process module is covered.
+- `Manager.StartHealthPolling` — a poll loop, every
+  `NEXUSCORE_HEALTH_INTERVAL` (default 15s), moving each module between
+  `running` and `unhealthy`.
+- `module.StatusUnhealthy`, a fifth status, plus `health_checked_at` on
+  `GET /api/v1/modules`.
 
-**Meanwhile,** the only real check is to drive the module and watch the bus.
-`OPERATIONS.md` §3 has the commands.
+**Why it works.** It converts a memory into an observation, using the one thing
+in the system that already knew the truth. It is an *optional* interface rather
+than a `Module` method because adding a method would force every in-process
+module to answer a question it may have no way to answer, and the honest
+default for such a module is "don't ask me" rather than a hardcoded `true` —
+`echomodule` is left alone and stays `running`.
+
+**Why it was not done sooner.** It needed a decision about what to *do* with
+the answer, and "restart it" is a much bigger question (KB-15). Separating
+"observe" from "act" is what made this tractable.
+
+**Where the fix fails, and the mitigation.**
+
+- **Nothing acts on the answer.** An unhealthy module stays unhealthy until
+  someone looks. *Mitigation:* deliberate — this is KB-15's prerequisite, not
+  KB-15. Bolting restart on here would make every transient blip a restart.
+- **A health check that hangs holds the poll loop.** Each call is bounded at
+  5s, but N modules hanging means N × 5s per round. *Mitigation:* the bound
+  exists and the round is not on any request path. Concurrent checks are a
+  small change if a deployment ever has enough modules to care.
+- **Health is only as honest as the module's own answer.** A folder module on a
+  network share reports the folder as reachable when it is, even if it is being
+  told about no changes (KB-23). *Mitigation:* none available in Core; the
+  module cannot distinguish a quiet folder from a broken watch.
+- **A module that fails between polls reads as healthy for up to 15s.**
+  *Mitigation:* lower `NEXUSCORE_HEALTH_INTERVAL`, or call
+  `Manager.CheckHealth` directly.
+
+**Refuse.** Deleting the `HealthCheck` RPC because "nothing uses it" — that was
+nearly the outcome, and it is the only thing in the system that knows the
+truth. Also refuse treating process liveness as health: every module
+deliberately reports unhealthy *before* `Start`, precisely so a running process
+cannot be mistaken for a working one.
 
 ---
 
 ## KB-4
-### Starting a module that is already running wedges it permanently
+### Starting a module that was already running wedged it permanently
 
-**The trap most likely to cost you an hour.**
+**Status: FIXED.** This was the trap most likely to cost an hour.
 
-**Symptom.** One `POST /modules/{name}/start` too many, and the module is
-reported `failed` forever while its process keeps running and working. `stop`
-returns `200 {"status":"stopped"}` and does nothing.
+**Symptom.** One `POST /modules/{name}/start` too many, and the module was
+reported `failed` forever while its process kept running and working. `stop`
+returned `200 {"status":"stopped"}` and did nothing.
 
-**Reproduce** — verified, in full:
+**Reproduce (before)** — verified, in full:
 
 ```console
 $ curl -X POST -H "$AUTH" $U/api/v1/modules/notepadpp/start
@@ -186,172 +322,302 @@ start-while-running=500
 
 $ curl -s -H "$AUTH" $U/api/v1/modules
 [{"name":"notepadpp","status":"failed",
-  "error":"grpcmodule \"notepadpp\": start module: rpc error: code = Unknown desc = notepadpp: already started"}]
+  "error":"grpcmodule \"notepadpp\": start module: rpc error: ... already started"}]
 
 $ echo "still alive" > "$FOLDER/after-wedge.txt"     # the ORIGINAL still works
-notepadpp module.notepadpp.file_changed {"path":"after-wedge.txt","op":"created",…}
+notepadpp module.notepadpp.file_changed {"path":"after-wedge.txt",...}
 
 $ curl -X POST -H "$AUTH" $U/api/v1/modules/notepadpp/stop
 {"name":"notepadpp","status":"stopped"}              # a lie; nothing stopped
 ```
 
-**Why.** `Manager.Stop` guards on status; `Manager.Start` does not. The Proxy
-stands up a *second* CoreService listener and spawns a *second* process,
-overwriting its references to the first. The second cannot bind, or the running
-module answers `already started`, so `Start` fails and the unwind kills the
-second — leaking the first listener and marking the module `failed`. `Stop` then
-no-ops because the status is `failed`, not `running`.
+**Reproduce (now).**
 
-**There is no recovery through the API.** Restart Core, and kill the orphan if
-Core did not (KB-7).
+```console
+$ curl -s -o /dev/null -w '%{http_code}\n' -X POST -H "$AUTH" $U/api/v1/modules/echo/start
+409
+$ curl -s -H "$AUTH" $U/api/v1/modules
+[{"name":"echo","status":"running"}]                 # untouched
+```
 
-**The fix.** Two small changes in `Manager`: a guard in `Start` that refuses
-when the module is already `running`, and making `Stop` act on the proxy's real
-state rather than on the recorded status. Both are self-contained. **Do this
-before anything adds supervised restart (KB-15)** — automatic restart calling
-the same unguarded `Start` would wedge modules automatically instead of
-manually.
+**Why.** `Manager.Stop` guarded on status; `Manager.Start` did not. The second
+Start stood up a *second* CoreService listener and spawned a *second* process,
+overwriting its references to the first. The second could not bind, or the
+running module answered `already started`, so `Start` failed and the unwind
+killed the second — leaking the first listener and marking the module `failed`.
+`Stop` then no-opped because the status was `failed`, not `running`.
 
-**Refuse.** Documenting "check `/api/v1/modules` before every start" and leaving
-it. That is what `OPERATIONS.md` has to do today, and it makes a manual
+**The fix.** Two changes in `Manager`, plus one in the route:
+
+- `Start` refuses when the module is `running` or `unhealthy`, returning
+  `module.ErrAlreadyRunning` **before touching the module**. The status claim
+  is taken under the same lock, so two concurrent Starts cannot both pass.
+- `Stop` acts on an internal `started` flag rather than on the recorded status,
+  so a module whose Start failed partway is still stoppable.
+- The admin route answers `409 Conflict` rather than `500`.
+
+**Why it works.** The wedge needed the second Start to *run*. Refusing before
+the module is touched makes the whole failure sequence unreachable, rather than
+making it recoverable after the fact. And acting on `started` rather than
+`status` fixes the second half — the case where Stop was most needed was
+exactly the case it refused to act in. `Module.Stop` is required to be safe
+when not running (both implementations already were), so the worst case of
+calling it once too often is that it does nothing.
+
+**Why it was not done sooner.** It was recorded as a two-line change in
+`AUDIT.md` A-2 and never scheduled. No good reason.
+
+**Where the fix fails, and the mitigation.**
+
+- **A module that died on its own is still recorded as `running`, so Start
+  refuses to restart it.** *Mitigation:* health polling (KB-3) now moves it to
+  `unhealthy` — but Start refuses that too, deliberately, because "unhealthy"
+  does not mean "gone" and starting a second copy of a struggling module is how
+  KB-4 happened. Call `stop` then `start`. A real answer is KB-15.
+- **`started` is Core's belief, not the OS's.** If a module process is killed
+  externally, Core still thinks it is started, so Stop will try to talk to it
+  and fail. *Mitigation:* the failure is now visible rather than a silent
+  no-op, and teardown proceeds regardless.
+
+**Refuse.** Documenting "check `/api/v1/modules` before every start" and
+leaving it. That is what `OPERATIONS.md` had to do, and it makes a manual
 precondition out of a routine operation on a remote-control API.
 
 ---
 
 ## KB-5
-### `echo` doubles every event, and the store is unbounded
+### `echo` doubled every event, and the store was unbounded
 
-**Symptom.** Event count and memory grow at twice the rate;
-`/api/v1/events?limit=20` is half echoes.
+**Status: FIXED**, all three parts.
+
+**Symptom.** Event count and memory grew at twice the rate;
+`/api/v1/events?limit=20` was half echoes. And an in-memory Core grew until it
+was restarted.
 
 **Why.** `echomodule` subscribes to `*` and republishes everything as
-`echo.<topic>` (skipping its own, so it does not loop). It is in the **default**
-`NEXUSCORE_MODULES`. Separately, `memstore` has no cap and no TTL, so an
-in-memory Core grows until it is restarted.
+`echo.<topic>` (skipping its own, so it does not loop) — and it was in the
+**default** `NEXUSCORE_MODULES`. Separately, `memstore` had no cap and no TTL.
+And you could not turn echo off the obvious way: `getEnv` treated empty as
+unset, so `NEXUSCORE_MODULES=""` returned the default and gave you echo back,
+while `NEXUSCORE_MODULES=" "` — a single space — worked, purely because the
+parser skipped blank entries *after* the empty-means-default check.
 
-**And you cannot turn it off the obvious way.** `NEXUSCORE_MODULES=""` does not
-mean "no modules" — `getEnv` treats empty as unset and returns the default, so
-you get `echo` back. Verified:
+**The fix.**
 
-```console
-$ NEXUSCORE_MODULES=""  ./bin/nexuscore   →  [{"name":"echo","status":"running"}]
-$ NEXUSCORE_MODULES=" " ./bin/nexuscore   →  []
-$ NEXUSCORE_MODULES=","  ./bin/nexuscore  →  []
-```
+- The default module list is now **empty**. `NEXUSCORE_MODULES=echo` asks for
+  the demo by name.
+- `loadModules` uses `os.LookupEnv`, so set-but-empty means no modules. `none`
+  is accepted as an explicit spelling.
+- `memstore` holds `DefaultMaxEvents` (10,000) and evicts oldest-first, with
+  `Evicted()` reporting how many have been lost. `NewWithMaxEvents(0)` is
+  unbounded for anything that wants it.
 
-A space or a comma works only because the parser skips blank entries *after*
-the empty-means-default check. Neither is documented, and neither is obvious to
-anyone who has not read `loadModules`.
+**Why it works.** A default that costs something in every deployment that never
+edited its configuration is not a good default, whatever it demonstrates. And
+an unbounded store is a memory leak by design — "memstore is for development"
+is not a defence, because a development Core is exactly the one left running
+for a week. Eviction is by insertion order rather than `CreatedAt` because
+insertion order is what actually bounds memory; `ListEvents` still sorts by
+`CreatedAt`, so what a caller sees is unchanged apart from the oldest history.
 
-**The fix.** Three things: drop `echo` from the default module list; bound
-`memstore` with a cap or a TTL; and make "no modules" expressible — either
-distinguish unset from empty, or accept a documented `none`. The second matters
-independently of the others, because every event source eventually fills an
-unbounded store.
+**Why it was not done sooner.** The echo default predates every real module and
+nobody re-examined it. The empty-means-default behaviour was inherited from a
+generic `getEnv` helper that is correct for every *other* setting.
 
-**Refuse.** Keeping `echo` in the default because it is a useful demo. It is a
-demo with a per-event cost in every deployment that never edited its
-configuration. And refuse leaving `NEXUSCORE_MODULES=" "` as folklore.
+**Where the fix fails, and the mitigation.**
 
-**Meanwhile:** set `NEXUSCORE_MODULES` explicitly to the modules you want.
-`SETUP.md` §5.
+- **This is a breaking configuration change.** A deployment relying on the
+  default now starts with no modules. *Mitigation:* `SETUP.md`, `OPERATIONS.md`
+  and `smoke-test.sh` all set `NEXUSCORE_MODULES` explicitly; the startup log
+  names every registered module, so an empty list is visible immediately.
+- **10,000 events is a guess.** A busy Core still loses history, silently.
+  *Mitigation:* `Evicted()` is non-zero when it has happened, and a Core that
+  cares about history should use `pgstore`.
+- **The eviction copy is O(n) when the cap is crossed.** *Mitigation:* it
+  crosses once per event at steady state, copying 10,000 slice headers — cheap,
+  and it re-slices into a fresh array so evicted events are actually
+  collectable rather than kept alive by the slice header.
+
+**Refuse.** Keeping `echo` in the default because it is a useful demo. And
+refuse leaving `NEXUSCORE_MODULES=" "` as folklore.
 
 ---
 
 ## KB-6
-### One open dashboard tab costs you a clean shutdown
+### One open dashboard tab cost you a clean shutdown
 
-**Symptom.** Core takes exactly 10 seconds to exit, and modules are killed
+**Status: FIXED.** Measured: **3 ms** with a stream attached, down from 10,000 ms.
+
+**Symptom.** Core took exactly 10 seconds to exit, and modules were killed
 rather than stopped gracefully. Leftover `.nexuscore-obsidian-*.tmp` /
-`.nexuscore-notepadpp-*.tmp` files in watched folders are the visible trace.
+`.nexuscore-notepadpp-*.tmp` files in watched folders were the visible trace.
 
 **Reproduce.** Attach one browser tab or `curl -N .../api/v1/events/stream`,
-then stop Core. Measured: 10s with a stream attached, immediate without.
+then stop Core.
 
-**Why.** The 10s budget is shared — `httpServer.Shutdown` first, `StopAll`
+**Why.** The 10s budget was shared — `httpServer.Shutdown` first, `StopAll`
 second. `Shutdown` waits for active connections, and an SSE stream is a
-connection that never ends on its own, so it consumes the whole budget.
-`StopAll` then runs with an already-expired context: each module's graceful
-`Stop` RPC fails immediately and the Proxy falls through to SIGINT, then SIGKILL
-after 3s. The modules die; they just do not get to unwind.
+connection that never ends on its own, so it consumed the whole budget.
+`StopAll` then ran with an already-expired context: each module's graceful
+`Stop` RPC failed immediately and the Proxy fell through to SIGINT, then
+SIGKILL after 3s.
 
-**The fix.** Shut the SSE subscribers down explicitly before or alongside
-`httpServer.Shutdown`, or give `StopAll` its own budget rather than the
-remainder of one.
+**The fix.** Two independent changes, either of which would have helped and
+both of which are worth having:
 
-**Refuse.** Raising the shutdown timeout. It moves the cliff; it does not remove
-it — one stream still consumes whatever the new number is.
+- `Server.CloseStreams()` ends every open SSE stream explicitly, called
+  immediately before `httpServer.Shutdown`. Each stream registers a channel and
+  selects on it alongside the request context.
+- `httpShutdownTimeout` and `moduleStopTimeout` are **separate 10s budgets**,
+  and `StopAll` runs from a `defer` so it happens on every exit path.
 
-**Meanwhile:** close the dashboard before a planned restart.
+**Why it works.** The first removes the cause — nothing is left for `Shutdown`
+to wait on. The second removes the *coupling*, so any future long-lived
+connection cannot spend the modules' allowance either. Fixing only the cause
+would leave the next long-poll endpoint to rediscover this.
+
+**Why it was not done sooner.** The shared budget reads as obviously correct
+until you notice one of the two things sharing it has no natural end.
+
+**Where the fix fails, and the mitigation.**
+
+- **A stream wedged inside `writeSSE` on a dead TCP connection still blocks
+  until the write times out.** *Mitigation:* the server's write path is bounded
+  by the OS socket buffer and the client's disappearance; in practice the write
+  fails and the handler returns. Not measured against a pathological
+  half-open connection.
+- **Total worst-case shutdown is now 20s, not 10s.** *Mitigation:* that is the
+  point — each phase gets a full budget instead of the modules getting
+  whatever is left. Both are constants in `main.go`.
+- **A stream that opens during shutdown is closed immediately.** *Mitigation:*
+  intended; `registerStream` returns a pre-closed channel once
+  `CloseStreams` has run.
+
+**Refuse.** Raising the shutdown timeout. It moves the cliff; it does not
+remove it — one stream still consumes whatever the new number is.
 
 ---
 
 ## KB-7
-### Module processes get orphaned
+### Module processes got orphaned
+
+**Status: PARTLY FIXED.** The Unix half is in and exercised. The Windows half is
+implemented and **cross-compiles, but has not run on a Windows host.**
 
 **Symptom.** Core is gone and `bin/obsidian` is still running, still holding its
 port, still watching, and failing every publish. Nothing warns you.
 
 **Reproduce.** Any of: `kill -9` on Core; Core exiting because the HTTP port was
-taken; the wedged-module case in KB-4. All three verified.
+taken; the wedged-module case in KB-4.
 
-**Why.** Spawned modules are ordinary child processes with no process-group kill
-and no parent-death signal. The bind-failure path is the sharpest: `run` returns
-*before* `StopAll`, so Core exits 1 with its children still running.
+**Why.** Spawned modules were ordinary child processes with no process-group
+kill and no parent-death signal. The bind-failure path was sharpest: `run`
+returned *before* `StopAll`, so Core exited 1 with its children still running.
+Windows makes this the normal case rather than the exception: there is no
+SIGTERM, so Core only unwinds on a console Ctrl+C.
 
-**Windows makes this the normal case, not the exception.** There is no SIGTERM,
-so Core unwinds only on a console `Ctrl+C`. Task Manager, closing the console
-window, and `taskkill /F` are each the `kill -9` case, every time.
+**The fix.** Three parts:
 
-**The fix.** Two parts: make the bind-failure path run `StopAll` before
-returning, and give spawned modules a **job object** on Windows / a process
-group on Linux so the OS reaps them when Core dies.
+- `StopAll` now runs from a `defer` in `run()`, so **every** exit path stops
+  modules — including the bind failure, which is now also reported with the
+  port named.
+- Unix (`reap_unix.go`): the child gets its own process group (`Setpgid`), and
+  teardown signals the whole group, so a module that spawned helpers does not
+  leave them behind.
+- Windows (`reap_windows.go`): the child is assigned to a **job object** with
+  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. When Core's process exits for any
+  reason its handles close, the job closes, and the kernel terminates
+  everything in it.
 
-**Refuse.** Telling operators to `pgrep` and kill leftovers as the answer. It is
-a fine emergency procedure — `OPERATIONS.md` has it — and a poor design.
+**Why it works.** The `defer` covers the paths Go controls. The job object
+covers the paths it does not: it is enforced by the kernel, so it holds even
+when no Go code runs on the way out — which is precisely the `kill -9` /
+Task Manager / closed-console case that the graceful path can never cover.
+
+**Why it was not done sooner.** The graceful path works, and every test
+exercises the graceful path. This only shows up when something goes wrong in a
+way tests do not simulate.
+
+**Where the fix fails, and the mitigation.**
+
+- **The Windows job object is unverified.** It compiles under
+  `GOOS=windows`; no Windows host was available. *Mitigation:* if
+  `AssignProcessToJobObject` fails at runtime the module still starts and a
+  warning names it — a lost guarantee, not a broken module. **Verify this
+  before relying on it:** start Core with a module, kill Core from Task
+  Manager, check the module is gone.
+- **A module attached by `_ADDR` rather than spawned is not covered at all.**
+  Core did not start it and does not own it. *Mitigation:* correct behaviour;
+  whoever started it owns stopping it.
+- **`Setpgid` changes signal delivery**: a console Ctrl+C no longer reaches
+  modules directly, only Core. *Mitigation:* deliberate — Core's handler stops
+  them in order. But a module that relied on receiving Ctrl+C itself would
+  change behaviour.
+
+**Refuse.** Telling operators to `pgrep` and kill leftovers as *the answer*. It
+is a fine emergency procedure and a poor design:
 
 ```bash
-pgrep -laf 'bin/(obsidian|notepadpp|ai|discord|telegram|ping)'
-pkill -f  'bin/(obsidian|notepadpp|ai|discord|telegram|ping)'
+pkill -f 'bin/(obsidian|notepadpp|ai|discord|telegram|ping)'
 ```
-
-```powershell
-Get-Process obsidian, notepadpp, ai, discord, telegram -ErrorAction SilentlyContinue | Stop-Process -Force
-```
-
-A stale process holding a **pinned** `_ADDR` makes the new one fail to listen —
-check this before blaming a module that "will not start". A module Core spawned
-on an ephemeral port does not collide.
 
 ---
 
 ## KB-8
-### The bus drops at 64 events per subscriber, silently
+### The bus dropped at 64 events per subscriber, silently
 
-**Symptom.** Events are missing. No error, no log line, no metric.
+**Status: PARTLY FIXED.** The silence is fixed. The drop is by design and stays.
+
+**Symptom.** Events were missing. No error, no log line, no metric.
 
 **Why.** `eventbus.New(0)` gives every subscriber a 64-event buffer and **drops
 rather than blocks** when it is full — per subscriber. Each SSE client is one
-subscriber; each module's `SubscribeEvents` is one.
+subscriber; each module's `SubscribeEvents` is one; the rule engine is one.
 
-**Why it is getting worse.** There are now two modules that can *produce* a
-burst larger than the buffer: restoring a folder from backup, or a checkout,
-rewrites thousands of files. Each module coalesces per path, which does not help
-when the paths are all different. The AI module is the first whose work is slow
-enough for a consumer to fall behind.
+**The fix.** Make the drop observable, which was always the first step:
 
-**The fix.** Make the drop observable first — a counter per subscriber and a log
-line — because today you cannot even tell it happened. Then decide policy:
-a larger buffer is a bigger cliff, not a fix; blocking risks one slow subscriber
-stalling every publisher. A bounded queue with an explicit overflow event is the
-honest middle.
+- `Subscription.Dropped()` — per-subscriber count.
+- `Bus.Stats()` — pattern, buffer occupancy, capacity and drops for every live
+  subscription.
+- `Bus.Dropped()` — process total.
+- A `Warn` log on the **first** drop per subscriber and every 1000th after.
 
-**Refuse.** Raising the buffer to a big number and calling it done.
+**Why it works.** The policy was never the bug — an event bus that could stall a
+webhook handler because one subscriber fell behind would turn one module's
+problem into a Core-wide outage, which is the exact failure the
+separate-process design exists to prevent. What made it a defect was that you
+could not tell it had happened. The first drop is the transition from "fine" to
+"losing events" and is always reported; the 1000th-drop rate limit matters as
+much as the log line, because a subscriber that has fallen behind drops
+*continuously* and logging every drop would bury the log in the one situation
+where it is worth reading.
+
+**Why it was not done sooner.** The trade-off was documented in the code, which
+made it feel handled. Documented is not observable.
+
+**Where the fix fails, and the mitigation.**
+
+- **Events are still lost.** *Mitigation:* none, by design. What you get is
+  knowing. The rule engine is the first subscriber whose dropped event means an
+  action did not happen — that is the sharpest case and it is why this
+  mattered.
+- **Nothing exposes the counters over HTTP.** *Mitigation:* the log line is
+  there; `Bus.Stats()` is available to anything in-process. A
+  `GET /api/v1/bus` was left out as scope.
+- **A drop before you subscribed is not yours and is not counted for you.**
+  *Mitigation:* documented on `Subscription.Dropped` — it is a lower bound on
+  "events you did not see".
+
+**Refuse.** Raising the buffer to a big number and calling it done — a bigger
+buffer is a bigger cliff. And refuse making `Publish` block: that trades this
+problem for a worse one, and `defectcheck` asserts the policy has *not* changed.
 
 ---
 
 ## KB-9
 ### Two folder watchers can be pointed at the same folder
+
+**Status: OPEN**, and more dangerous than before.
 
 **Symptom.** Every save produces two events on two topics, and each module
 announces the other's writes.
@@ -361,69 +627,128 @@ two names, and each self-write guard is **per-process** — it suppresses that
 module's own writes and knows nothing about its twin's. Nothing in the design
 says which module owns a folder, and nothing checks for overlap at startup.
 
-**Why it is a real loop, not a cosmetic one.** Once KB-1 is fixed, a rule that
-answered `module.obsidian.note_changed` with a `module.notepadpp.write_request`
-(and vice versa) would run forever.
-
-**The same problem, one scale up:** two *Cores* — the Windows one and the Linux
-one, which is a stated goal — pointed at the same synced folder do this across
-machines, and no per-process guard can ever help.
+**Why it is worse now.** With KB-1 fixed, the loop is *writable*: a rule
+answering `module.obsidian.note_changed` with a `module.notepadpp.write_request`
+and a rule doing the reverse is an unbounded write loop across two modules, and
+it takes two `INSERT`s or two `POST`s. **The rule engine's chain-depth bound
+does not save you** — the bound counts hops through the engine, and this chain
+*leaves* the engine on every pass (engine → module → filesystem → module →
+engine), so each `note_changed` arrives as a fresh depth-0 event.
 
 **The fix.** Short term, a startup check that refuses overlapping roots. Long
-term, ownership of a resource stated somewhere Core can see, which is the same
+term, resource ownership stated somewhere Core can see — which is the same
 answer the two-Cores case needs.
 
-**Refuse.** Making the guard shared between the two modules in one process. It
-fixes the single-machine case, hides the design question, and does nothing for
-two Cores.
+**Why it is not done.** The short-term check is awkward where it needs to live:
+folder paths are per-module environment variables that Core deliberately does
+not interpret (`grpcmodule` spawns with `os.Environ()` and Core never reads
+`NEXUSCORE_OBSIDIAN_VAULT_PATH`). Adding a Core-side check means Core starts
+knowing what a module's settings *mean*, which is the seam the whole design
+avoids. That is a real obstacle, not an excuse — but it is why this is not a
+ten-line fix.
+
+**Where the candidate fix fails, and the mitigation.**
+
+- **A startup path check is defeated by symlinks, bind mounts, case-insensitive
+  filesystems and network paths spelled two ways.** *Mitigation:* resolve with
+  `filepath.EvalSymlinks` and compare cleaned absolute paths; accept that it
+  catches the honest mistake and not the adversarial one.
+- **It cannot help two Cores.** The Windows one and the Linux one pointed at
+  the same synced folder do this across machines, and no per-process check ever
+  sees the other. *Mitigation:* none short of ownership metadata in the folder
+  itself.
+
+**Meanwhile:** KB-2's action limits bound the *rate* of such a loop even though
+they do not prevent it, and `/api/v1/rules/budget` shows it happening.
+
+**Refuse.** Making the self-write guard shared between the two modules in one
+process. It fixes the single-machine case, hides the design question, and does
+nothing for two Cores.
 
 ---
 
 ## KB-10
 ### A dropped `SubscribeEvents` stream is never re-established
 
+**Status: OPEN.** Blocked on KB-20.
+
 **Symptom.** Core restarts, or the stream drops; the module's inbound half goes
 permanently silent while its outbound half keeps publishing — and `HealthCheck`
-still says healthy.
+still says healthy for four of the five modules.
 
 **Why.** All five modules' watch goroutines exit when the stream ends, and
 nothing restarts them. The AI module at least reports it, because its health
 includes its subscription. Discord, Telegram, Obsidian and Notepad++ do not:
-their health covers the *connection or the watch*, not the subscription, so half
+their health covers the connection or the watch, not the subscription, so half
 the contract dies invisibly.
 
 **The fix.** Resubscribe-with-backoff in the shared module-side helper (KB-20),
 so it is fixed once for every module.
 
-**Refuse.** Widening each module's `HealthCheck` to cover its subscription. That
-converts a silent failure into a visible one without fixing it, and multiplies
-the work by the number of modules — which is the same mistake KB-20 describes.
+**Why it is not done.** It is one fix in six places until KB-20 exists, and six
+copies of a retry loop is exactly the drift KB-20 warns about. Doing it now
+would make KB-20 harder.
+
+**Where the fix fails, and the mitigation.**
+
+- **Resubscribing loses whatever was published while the stream was down.** The
+  bus does not replay. *Mitigation:* a module that cares must reconcile from
+  the store on resubscribe — which nothing currently does, and which is the
+  same gap as KB-25.
+- **A backoff loop against a Core that is genuinely gone is a busy module doing
+  nothing forever.** *Mitigation:* cap the backoff and surface the state
+  through `HealthCheck`, which KB-3 now actually polls.
 
 **Meanwhile:** restart the module (`POST /api/v1/modules/{name}/start`) — after
-reading KB-4.
+reading KB-4; with the guard in place you must `stop` first.
+
+**Refuse.** Widening each module's `HealthCheck` to cover its subscription.
+That converts a silent failure into a visible one without fixing it, and
+multiplies the work by the number of modules.
 
 ---
 
 ## KB-11
-### `SubscribeEvents` has no readiness signal
+### `SubscribeEvents` had no readiness signal
+
+**Status: HALF FIXED.** Core sends the signal; no module waits on it yet.
 
 **Symptom.** An event published in the microseconds after a module's `Start`
 returns reaches nobody.
 
 **Why.** The module's `SubscribeEvents` call returns a stream as soon as the RPC
 is *sent*; Core's handler — which is what actually calls `Bus.Subscribe` — may
-not have run yet. There is nothing in the contract to wait for.
+not have run yet. There was nothing in the contract to wait for.
 
 **Evidence it is real:** `aicheck` hit it intermittently, and `obsidiancheck`
 and `notepadppcheck` both republish on a timer for exactly this reason. Three
 harnesses working around the same gap is a design signal, not three
 coincidences.
 
-**The fix.** Either have Core's `SubscribeEvents` handler call
-`grpc.SendHeader` once the bus subscription exists (the module then blocks on
-`stream.Header()`), or send one sentinel `Event` as the first message. The first
-is invisible to any module that does not opt in, so it is the safer of the two.
-Document whichever is chosen in `proto/module.proto` next to the RPC.
+**The fix (Core half, done).** Core's `SubscribeEvents` handler calls
+`grpc.SendHeader` with `nexuscore-subscribe-ready: 1` immediately after
+`Bus.Subscribe` returns. A module blocks on `stream.Header()` and knows the
+subscription exists.
+
+**Why it works, and why this option.** It is **opt-in by construction**: a
+module that never reads the header is completely unaffected. The alternative —
+a sentinel first `Event` — would have required every module to know to skip it,
+which is a contract change for everyone to fix a race that only publishers
+care about.
+
+**What is left.** No module reads the header yet, so no module is actually
+protected. That is a per-module change, and it is the same six-places problem
+as KB-10 — worth doing in the KB-20 helper.
+
+**Where the fix fails, and the mitigation.**
+
+- **A module that blocks on `stream.Header()` forever if Core never sends it**
+  — an older Core, or a proxy that strips headers. *Mitigation:* wait with a
+  timeout and proceed; the race is microseconds wide, so proceeding is what
+  happens today anyway.
+- **It says the subscription exists, not that any particular event was
+  received.** *Mitigation:* that is all it claims. Anything stronger needs
+  replay, which the bus does not do.
 
 **Refuse.** Sleeping after `Start`. And refuse treating "every publisher
 republishes forever" as the design — that is a harness affordance for a gap in
@@ -433,6 +758,9 @@ the contract.
 
 ## KB-12
 ### The webhook route requires the admin token, so third parties cannot use it
+
+**Status: OPEN, BY DECISION.** `defectcheck` asserts it is still open, so this
+stays deliberate rather than drifting.
 
 **Symptom.** A correctly-signed webhook from an outside service is rejected with
 `{"error":"unauthorized"}`.
@@ -451,64 +779,111 @@ $ curl -s -X POST         -H "X-NexusCore-Signature: $SIG" -d "$BODY" $U/api/v1/
 only `GET /healthz` and CORS preflight. The webhook route is inside that wrap,
 so it needs the admin bearer token *and* a valid HMAC signature.
 
-**Why it matters.** The HMAC signature exists precisely so an untrusted caller
-can prove a payload without holding an admin credential. Requiring both means
-either the third party holds your admin token — in which case it can start and
-stop modules and read your secrets, and the signature is redundant — or the
-route cannot be used for its stated purpose.
+**Why it matters more now.** With KB-1 fixed, a webhook can drive a module
+through a rule. The route's reachability is now the difference between "an
+outside service can trigger automation" and "only something holding your admin
+token can".
 
-**Is it a bug?** Defensible either way, and that is the point: nothing in the
-code or the docs says which was intended. Decide it deliberately. If webhooks
-are meant to be reachable by outside services, exempt the route from the bearer
-check and let the signature do its job. If they are not, say so in
-`proto`/`api` docs and drop the signature machinery's implied promise.
+**Why it was not fixed here.** It is a **security decision, not a defect
+report**, and it is not mine to make silently. Exempting the route widens the
+unauthenticated attack surface from one liveness endpoint to one that publishes
+onto the bus; leaving it makes the HMAC machinery's implied promise false. The
+two options are:
 
-**Refuse.** Leaving it ambiguous, or exempting the route without deciding
-whether `webhook.<source>` events should be publishable by anyone who holds the
-webhook secret.
+1. **Exempt the route** and let the signature do its job. Correct if webhooks
+   are meant to be reachable by outside services.
+2. **Keep it and drop the promise** — say in the docs that webhooks are an
+   internal ingestion route, and that the signature is defence-in-depth rather
+   than the primary control.
+
+**Where option 1 fails, and the mitigation.** An exempt route is reachable by
+anyone who can reach the port, so the HMAC becomes the only control:
+`NEXUSCORE_WEBHOOK_SECRET` becomes a credential of the same weight as the admin
+token, and its rotation story (there isn't one) becomes load-bearing. It also
+becomes a free unauthenticated way to fill the store — *mitigation:* rate-limit
+the route, and note KB-5's cap now bounds memory growth.
+
+**Refuse.** Leaving it ambiguous. Whichever is chosen, write it down next to
+the route.
 
 ---
 
 ## KB-13
-### An in-process module's `Start` context dies when the HTTP response is written
+### An in-process module's `Start` context died when the HTTP response was written
 
-**Symptom.** `echo` reports `running` and echoes nothing, after being started
+**Status: FIXED.**
+
+**Symptom.** `echo` reported `running` and echoed nothing, after being started
 through `POST /api/v1/modules/echo/start`.
 
-**Why.** The admin API passes the **HTTP request's** context into
-`Module.Start`, while `main.go` passes a process-lifetime one. An in-process
-module that derives long-running work from the ctx therefore dies when the
-response is written. `echomodule` does exactly that.
+**Why.** The admin API passed the **HTTP request's** context into
+`Module.Start`, while `main.go` passed a process-lifetime one. An in-process
+module that derives long-running work from the ctx therefore died when the
+response was written. Out-of-process modules were immune — they build their own
+`context.Background()` — which is why this looked like an `echomodule` bug
+rather than a route bug for a long time.
 
-**Out-of-process modules are immune** — they build their own
-`context.Background()` and the Proxy uses the ctx only to bound `callStart`. All
-five real modules do this. The choice is settled in practice; it is simply not
-written down.
+**The fix.** Both halves, as the entry always said it needed:
 
-**The fix.** Two parts. Pass a process-lifetime context from the admin route,
-*and* state in `Module.Start`'s doc comment what the ctx means — because the
-next module author will read that and nothing else.
+- `api.Config.BaseContext` carries a process-lifetime context, and
+  `handleStartModule` passes it instead of `r.Context()`. `main.go` passes the
+  signal context, so shutdown still reaches modules started over HTTP.
+- `Module.Start`'s doc comment now states what the ctx means: it bounds
+  *starting up*, and long-lived work must derive from `context.Background()`
+  and be cancelled in `Stop`.
 
-**Refuse.** Fixing `echomodule` alone. The next in-process module makes the same
-mistake for the same reason.
+**Why it works.** The route fix makes the existing in-process module work. The
+doc comment is what stops the next one making the same mistake — and it is the
+half that would have been skipped, because the next module author reads the
+interface and nothing else.
+
+**Where the fix fails, and the mitigation.**
+
+- **A module can still derive long-lived work from the ctx and now get away
+  with it**, because the ctx happens to live as long as the process.
+  *Mitigation:* the doc comment says not to rely on that. A module that does
+  will break the day someone passes a scoped context again.
+- **Shutdown now cancels the ctx of a module started over HTTP**, which is
+  correct but is a behaviour change for anything that assumed otherwise.
+
+**Refuse.** Fixing `echomodule` alone. The next in-process module makes the
+same mistake for the same reason.
 
 ---
 
 ## KB-14
-### Startup is serial and precedes the listener
+### Startup was serial and preceded the listener
 
-**Symptom.** Core takes N × 15 seconds to open its port when N modules are slow
+**Status: FIXED.** Measured: `/healthz` answers in **13 ms** with a module that
+takes the full 15 s to fail.
+
+**Symptom.** Core took N × 15 seconds to open its port when N modules were slow
 or failing.
 
-**Why.** Order is: config → store → bus → secrets probe → module registration →
-signal handler → `StartAll` → **then** the HTTP listener. Each failing module
-can burn its full 15s dial timeout before the next is tried.
+**Why.** Order was: config → store → bus → secrets probe → module registration
+→ signal handler → `StartAll` → **then** the HTTP listener. Each failing module
+burned its full 15s dial timeout before the next was tried.
 
-**Why it is getting worse.** This lineage keeps adding modules. Six today.
+**The fix.** Open the listener **before** `StartAll`. `net.Listen` is called
+synchronously (so a bind failure is reported here, with the port named, rather
+than racing the rest of startup), then `http.Server.Serve` runs in a goroutine,
+then modules start.
 
-**The fix.** Start modules concurrently, or open the listener first and let
-`StartAll` run behind it. The second also makes `/healthz` answer during a slow
-boot, which is what a health probe is for.
+**Why it works.** It costs nothing and buys the thing that matters most during
+a slow boot: `/healthz` answers, which is the one question a supervisor asks. A
+module that is not up yet reads as `registered` rather than as a Core that is
+down.
+
+**Where the fix fails, and the mitigation.**
+
+- **Startup is still serial.** N slow modules still take N × 15s to all be
+  running; the port just answers throughout. *Mitigation:* the status endpoint
+  shows progress. Concurrent `StartAll` is the other half and was left out
+  because `StartAll` documents starting in registration order, and modules that
+  publish at startup rely on the ordering.
+- **The API is briefly live with modules not yet started.** A request that
+  needs a module gets a `registered` status or a failure. *Mitigation:*
+  intended, and strictly better than a closed port.
 
 **Refuse.** Trimming the dial timeout. It trades a slow boot for a flaky one.
 
@@ -517,38 +892,83 @@ boot, which is what a health probe is for.
 ## KB-15
 ### Nothing restarts a module that failed at start, and nothing notices one that dies
 
+**Status: OPEN.** Its two prerequisites (KB-3, KB-4) are now fixed.
+
 **Symptom.** A module that failed to start stays failed until someone notices. A
 folder on a removable drive goes away, the module goes unhealthy, and it never
 recovers on its own even after the folder comes back — its watch is gone.
 
 **Why.** `StartAll` isolates the failure and Core keeps serving, which is
-correct. Recovery is a manual `POST /api/v1/modules/{name}/start` — and per KB-4
-that call is itself a trap.
+correct. Recovery is a manual `stop` then `start`.
 
 **The fix.** A supervised-restart policy, as a plan of its own: backoff, a
-failure budget, and a rule for what "dead" means (which needs KB-3's health
-polling to be answerable at all). **Fix KB-4 first**, or restart automates the
-wedge. Keep the AI module's distinction when writing it: a failed completion is
-deliberately not retried, because it costs money and may not be idempotent.
+failure budget, and a rule for what "dead" means. **Both prerequisites are now
+in place** — KB-3 makes "dead" answerable, and KB-4's guard means automatic
+restart will no longer automate the wedge.
 
-**Refuse.** Retry loops bolted into individual modules. Plans D, E, F, G and H
-were each explicitly told not to do this, and the reason holds: a module cannot
-know whether restarting is safe.
+**Why it is not done.** It is a policy question with no obviously right answer:
+how many failures before giving up, whether an unhealthy module should be
+restarted or only a stopped one, and what happens to in-flight work. Guessing
+at that in the middle of a defect sweep would produce a restart loop nobody
+asked for.
+
+**Where the fix will fail, and the mitigation.**
+
+- **Restarting a module that is unhealthy for an external reason** — a network
+  share that is down — is a restart loop that fixes nothing and hides the
+  cause. *Mitigation:* a failure budget with exponential backoff, and stop
+  restarting after N attempts rather than forever.
+- **Restarting a module mid-work loses that work.** Particularly the AI module,
+  where a completion in flight has already been paid for. *Mitigation:* keep
+  the AI module's distinction — a failed completion is deliberately not
+  retried.
+
+**Refuse.** Retry loops bolted into individual modules. Plans D–H were each
+explicitly told not to, and the reason holds: a module cannot know whether
+restarting is safe.
 
 ---
 
 ## KB-16
 ### `pgstore` does not run its own migrations
 
+**Status: OPEN.** Not fixed here, and the honest reason is that it could not be
+tested.
+
 **Symptom.** Setting `NEXUSCORE_DATABASE_URL` against a fresh database fails at
 boot.
 
 **Why.** The migrations in `deploy/migrations/` (`0001_init.sql`,
-`0002_module_records.sql`) are an operator step. Core's error message says so,
-which is the only thing saving this from being worse.
+`0002_module_records.sql`, `0003_rules.sql`) are an operator step. Core's error
+messages say so, which is the only thing saving this from being worse — and
+there are now two such messages, because the rule engine added a third file.
 
-**The fix.** Run migrations at startup, or ship a migration command. Until then
-it is a documented manual step — `OPERATIONS.md`.
+**The fix.** A migration runner: a `schema_migrations` table, migrations
+embedded in the `pgstore` binary with `go:embed`, applied either by an explicit
+`nexuscore -migrate` command or at startup behind
+`NEXUSCORE_DB_AUTO_MIGRATE=true`.
+
+**Why it would work.** Embedding makes the binary self-sufficient (a deployment
+does not need the repo's `deploy/` directory), and a tracking table makes it
+idempotent and ordered. The explicit flag keeps schema change a decision rather
+than something that happens on every restart.
+
+**Why it is not done.** `go:embed` cannot reach outside its package directory,
+so the SQL would have to be *copied* into `core/internal/store/pgstore/` with
+`deploy/migrations/` kept for docker compose — two copies that will drift
+unless a test asserts they are byte-identical. That is all buildable. What is
+not available here is a PostgreSQL to run it against, and shipping an untested
+migration runner is worse than shipping a documented manual step: the failure
+mode of a broken migration runner is a half-migrated production database.
+
+**Where the fix will fail, and the mitigation.**
+
+- **Two copies of every `.sql` file.** *Mitigation:* a test that reads both
+  directories and asserts byte equality; it fails the moment they diverge.
+- **Auto-migrate on startup races two Cores starting together.** *Mitigation:*
+  take a Postgres advisory lock around the run.
+- **A migration that fails halfway leaves an unknown schema.** *Mitigation:*
+  one transaction per migration, recorded only on commit.
 
 **Refuse.** Auto-creating tables ad hoc from the store code. That is how schemas
 drift between deployments.
@@ -558,15 +978,22 @@ drift between deployments.
 ## KB-17
 ### Losing `NEXUSCORE_SECRETS_KEY` is unrecoverable
 
+**Status: BY DESIGN.** A property, not a defect. What was missing is the
+operational half.
+
 **Symptom.** Every secret in the file backend is permanently unreadable.
 
 **Why.** The file store encrypts with that key and nothing else. There is no
 escrow, no passphrase derivation, no recovery path — deliberately.
 
-**The fix.** This is a property, not a defect. What is missing is the operational
-half: say it loudly at the point of use, and give operators a documented rotation
-procedure (write the new key, re-`PUT` every secret, verify, retire the old
-file).
+**The fix (operational).** Say it loudly at the point of use, and document
+rotation: write the new key, re-`PUT` every secret, verify, retire the old
+file. The values themselves cannot be migrated — you need the originals.
+
+**Where that fails, and the mitigation.** Rotation requires knowing every
+secret's *value*, and the API deliberately never returns one. *Mitigation:*
+rotation is really re-provisioning; treat the upstream credential source (the
+Discord developer portal, the provider console) as the system of record.
 
 **Refuse.** Deriving the key from something "convenient" like the hostname or
 the admin token. That trades an unrecoverable key for a guessable one.
@@ -574,68 +1001,110 @@ the admin token. That trades an unrecoverable key for a guessable one.
 ---
 
 ## KB-18
-### Module ids are unvalidated
+### Module ids were unvalidated
 
-**Symptom.** None yet.
+**Status: FIXED.**
+
+**Symptom.** None yet — which is why it survived so long.
 
 **Why.** A module id is a bare string used to build env-var names, topic
-prefixes and secret prefixes. Nothing validates it. A module named `a.b` or with
-a leading dot would produce topics and secret keys that do not mean what they
-look like.
+prefixes and secret prefixes. Nothing validated it. A module named `a.b` would
+produce `module.a.b.thing`, indistinguishable from module `a` publishing
+`b.thing` — the id would silently redraw the namespace it exists to scope. A
+leading dot produces secret keys that do not mean what they look like.
 
-**The fix.** Validate at registration: lowercase, alphanumeric plus hyphen, no
-dots. One function, called from `config` and `Manager`.
+**The fix.** `module.ValidName` — `^[a-z][a-z0-9-]{0,63}$` — called from
+`config.loadModules` (so a bad id is a boot error naming
+`NEXUSCORE_MODULES`) and from `Manager.Register` (so no other path can slip one
+past).
 
-**Refuse.** Relying on "nobody would do that" — the id is operator-supplied via
-`NEXUSCORE_MODULES`.
+**Why it works.** Two call sites cover both entry points: configuration and
+programmatic registration. The character set is chosen from what the id is
+*used for*, not from taste — no dots because of topics, lowercase because of
+env-var mangling being lossy (`envName` maps both `file.sync` and `file-sync`
+to `FILE_SYNC`), and a leading letter because an id starting with a digit reads
+badly in every one of those positions.
+
+**Where the fix fails, and the mitigation.**
+
+- **It is a breaking change for any existing deployment using a
+  non-conforming id.** *Mitigation:* every module in this repo conforms; the
+  error names the setting and explains why.
+- **`envName` is still lossy**, so `file.sync` and `file-sync` would collide —
+  except `file.sync` is now rejected outright. *Mitigation:* two ids differing
+  only by `-` vs `_` are still not expressible, since `_` is rejected too.
+
+**Refuse.** Relying on "nobody would do that" — the id is operator-supplied.
 
 ---
 
 ## KB-19
-### `store.Store` carries two unrelated responsibilities
+### `store.Store` carried two unrelated responsibilities
 
-**Symptom.** Adding a store backend means implementing events *and* module
-records; `pgstore`'s compile-time assertion breaks the build until both exist.
+**Status: FIXED.**
 
-**The fix.** Split into `EventStore` + `RecordStore`, composed into `Store`. The
-next addition is then a new interface rather than a four-place lockstep edit.
-Prefer additive migrations and struct fields over interface changes regardless.
+**Symptom.** Adding a store backend meant implementing events *and* module
+records; `pgstore`'s compile-time assertion broke the build until both existed.
 
-Related and worth doing at the same time: `module_records` still lacks
-`sync_scope` and `updated_at` from the design, omitted because nothing reads
-them. Adding them later is an additive migration plus additive struct fields —
-keep it that way.
+**The fix.** `EventStore` + `RecordStore`, composed into `Store`. No behaviour
+change, no call-site change — `Store` still has all four methods.
+
+**Why it works.** The next responsibility becomes a *new interface* rather than
+a fifth method every backend grows in lockstep. Rules already took that route
+independently (`rules.Store` is its own interface satisfied by both backends as
+a second interface on one type), so the pattern now has a worked example on
+both sides of the split.
+
+**Where the fix fails, and the mitigation.**
+
+- **Nothing yet asks for only one half**, so the split is currently
+  presentational. *Mitigation:* `rules.EventSaver` is the real precedent — the
+  rule engine asks for exactly one method and gets it.
+- **`module_records` still lacks `sync_scope` and `updated_at`** from the
+  design. *Mitigation:* additive migration plus additive struct fields when the
+  Sync Manager needs them; the interface should not change again.
 
 **Refuse.** Widening `Store` again.
 
 ---
 
 ## KB-20
-### Six near-identical modules and six near-identical harnesses
+### Six near-identical modules and seven near-identical harnesses
 
-**Symptom.** Every cross-cutting fix — KB-10, KB-11, the lifecycle, the
-env-var names — has to be made six times, and will drift.
+**Status: OPEN**, and now the blocker for two other entries.
 
-**Why.** A module may not import `core/internal/*`, and there is nowhere else to
-put shared code, so each plan copied the previous one. `modules/ping`, `discord`,
-`telegram`, `ai`, `obsidian` and `notepadpp` re-declare the spawn env-var names
-and have the same `main.go` six times; `runState`, the teardown ordering and the
-refuse-then-drain lifecycle are the same code five times. Plan H went further:
-`modules/notepadpp` is `modules/obsidian` with different nouns — a second
-complete copy of a folder watcher, a self-write guard, a path validator and an
-atomic write. The six `core/cmd/*check` harnesses are the same program six
-times.
+**Symptom.** Every cross-cutting fix — KB-10, KB-11's module half, the
+lifecycle, the env-var names — has to be made six times, and will drift.
+
+**Why.** A module may not import `core/internal/*`, and there is nowhere else
+to put shared code, so each plan copied the previous one. `modules/ping`,
+`discord`, `telegram`, `ai`, `obsidian` and `notepadpp` re-declare the spawn
+env-var names and have the same `main.go` six times; `runState`, the teardown
+ordering and the refuse-then-drain lifecycle are the same code five times.
+`modules/notepadpp` is `modules/obsidian` with different nouns. The `core/cmd/*`
+harnesses are the same program seven times over now.
 
 **The fix.** A small helper under `proto/` — the one place both sides may
 import — holding the env-var constants, a `Serve(ModuleServiceServer)` entry
-point and the lifecycle, plus a shared "stand up real Core infrastructure and
-register one out-of-process module" test helper for the harnesses. Then a second
-helper for "watch a folder, write into it safely, do not echo yourself". **Do it
-before a third folder watcher exists.**
+point, the lifecycle, and **resubscribe-with-backoff plus the
+`stream.Header()` wait**, which closes KB-10 and KB-11's remaining half for
+every module at once. Then a second helper for "watch a folder, write into it
+safely, do not echo yourself". Plus a shared "stand up real Core infrastructure
+and register one out-of-process module" test helper for the harnesses.
 
-One real constraint on the design: `proto/` currently contains only generated
-code. Putting hand-written code there is a decision to make deliberately, not to
-slide into.
+**Why it is not done.** It is a refactor of six modules with no behaviour
+change, which is a plan, not a sweep. Doing it badly in the middle of a defect
+pass would risk six working modules to save future typing.
+
+**Where the fix fails, and the mitigation.**
+
+- **`proto/` currently contains only generated code.** Putting hand-written
+  code there is a decision to make deliberately, not to slide into.
+  *Mitigation:* a separate `proto/modulekit/` package makes the distinction
+  visible, and regeneration never touches it.
+- **A shared lifecycle makes every module fail the same way.** *Mitigation:*
+  that is the point, but it means one bug reaches all six at once — which is
+  the argument for the shared helper having the best test coverage in the repo.
 
 **Refuse.** A seventh copy. Also refuse moving the shared code into
 `core/internal/*` — the import ban is what keeps modules genuinely
@@ -646,28 +1115,220 @@ out-of-process.
 ## KB-21
 ### Cosmetic
 
-- **Doubled error prefix.** `config: config: NEXUSCORE_ADMIN_TOKEN is required`
-  — `main.go` wraps an error the `config` package already labelled.
-- **An oversized `PUT /secrets/{key}` body is reported as `invalid JSON body`**
-  rather than as too large (`AUDIT.md` A-3). The 64 KiB cap itself works.
-- **`config.Config.DatabaseURL`'s doc comment still claims Core refuses to start
-  when it is set.** It does not — `pgstore` has been wired in since Plan B. Two
-  lines of stale comment that will mislead the next reader.
-- **Nine Go files cite two design documents that are not in the repo:**
-  `docs/NexusCore_Consolidated_Architecture.md` (the bus design, the secrets
-  design, "About pgstore", "what comes next") and `docs/architecture-review.md`
-  (the webhook timing-attack reasoning, the module design rationale). Neither
-  has ever been here. The reasoning they carry is load-bearing — it is why the
-  bus drops rather than blocks, and why the signature comparison is
-  constant-time — so this is a real loss, not a broken link.
-- **Stray build artefacts in the repo root:** a `telegram` binary and two empty
-  `*-go-tmp-umask` files, from someone running `go build ./modules/telegram`
-  without `-o`. Not gitignored (`.gitignore` covers `/nexuscore` and `/bin/`,
-  not other module names).
+**Status: FIXED**, all five.
 
-**The fix.** Each is a one-line change, except the missing design documents —
-find them, or replace the citations with the reasoning they were carrying. They
-are here so they stop being rediscovered.
+- **Doubled error prefix.** `config: config: NEXUSCORE_ADMIN_TOKEN is
+  required` — `main.go` wrapped an error the `config` package already
+  labelled. Now returned unwrapped.
+- **An oversized `PUT /secrets/{key}` body was reported as `invalid JSON
+  body`.** `decodeErrorMessage` now detects `*http.MaxBytesError` and says
+  `request body is too large: the limit is 65536 bytes`. Malformed bodies still
+  report as malformed. Applied to the rules routes too.
+- **`config.Config.DatabaseURL`'s doc comment claimed Core refuses to start
+  when it is set.** It has not since Plan B. Rewritten.
+- **Stray build artefacts in the repo root** — a `telegram` binary and two
+  empty `*-go-tmp-umask` files. Deleted.
+- **Nine Go files cited two design documents that were not in the repo.** The
+  reasoning they carried was load-bearing — it is why the bus drops rather than
+  blocks, and why the signature comparison is constant-time. Recovered into
+  **`docs/ARCHITECTURE.md`**, with every section marked *recovered* (the reason
+  was written down somewhere in the code) or *inferred* (it was not). Every
+  citation now points there.
+
+**Where the last one fails, and the mitigation.** `ARCHITECTURE.md` is a
+reconstruction, not the original. Anything the originals said that left no
+trace in a comment is gone — specifically the numbered problem list in
+`architecture-review.md`, of which only the subjects of "problem #1" and
+"problem #7" are recoverable. *Mitigation:* the file says so in its own closing
+section, and marks every claim's provenance. If the originals turn up they
+supersede it.
+
+---
+
+## KB-22
+### A rename is two events, and nothing correlates them
+
+**Status: OPEN.** Module-level, documented in both folder modules' READMEs.
+
+**Symptom.** Renaming a watched file produces a "removed" event for the old
+path and a "created" event for the new one, with nothing saying they are the
+same file.
+
+**Why.** The OS reports the two halves independently. `fsnotify` does not
+correlate them, and neither module tries.
+
+**The fix.** Correlate on (size, hash, timestamp proximity) within a short
+window and emit a single `moved` event carrying both paths.
+
+**Where that fails, and the mitigation.** Two identical files renamed at the
+same instant are indistinguishable, and a rename that also changes content
+looks like a delete plus an unrelated create. Files above 8 MiB carry no hash
+at all, so the correlation has nothing to match on. *Mitigation:* emit `moved`
+only on a confident match and fall back to the two events otherwise — a
+consumer must handle both shapes either way, which is most of the cost of the
+feature.
+
+**Refuse.** Guessing a rename from timing alone.
+
+---
+
+## KB-23
+### Watch coverage gaps: network shares, queue overflow, bulk moves
+
+**Status: OPEN, PARTLY INHERENT.**
+
+**Symptom.** Three ways a watched folder changes without an event:
+
+- **A folder on a network share may miss changes.** Filesystem notification is
+  an OS facility; over SMB or NFS it is unreliable or absent.
+- **An overflowed watch loses changes.** If the OS notification queue
+  overflows, the missed changes are gone. The error is logged.
+- **A folder moved into the watched tree wholesale is watched from then on, but
+  the files already inside produce no events** — nothing scanned them, and the
+  OS reports the folder's arrival, not its contents.
+
+**Why `HealthCheck` does not catch it.** It reports the folder as reachable,
+because it is. The module cannot tell a quiet folder from one whose changes it
+is not being told about.
+
+**The fix.** A periodic reconciliation scan: walk the tree, compare against
+remembered state, emit events for anything that changed while nobody was
+looking. This is the first real use for `SaveRecord`/`ListRecords` (KB-25).
+
+**Where that fails, and the mitigation.** A scan of a large tree is expensive
+and racy against live changes, and on a network share it is slow enough to be
+its own problem. It also cannot distinguish "changed while we were not looking"
+from "changed just now", so it will duplicate some events. *Mitigation:* make
+the interval configurable and default it off; make the scan's events carry a
+marker so a consumer can tell a reconciliation from a live change.
+
+**Refuse.** Polling instead of watching as the default — it trades a rare gap
+for constant I/O on every deployment.
+
+---
+
+## KB-24
+### Payload conventions disagree across modules
+
+**Status: OPEN.** Design finding.
+
+**Symptom.** Four disagreements that interact:
+
+- **Send-request field names.** `module.discord.send_request` is
+  `{channel_id, content, reply_to_message_id}`;
+  `module.telegram.send_request` is `{chat_id, text, reply_to_message_id,
+  thread_id}`, with `content` accepted as an alias for `text`.
+- **Change-event topic names.** Obsidian publishes `note_changed`, Notepad++
+  publishes `file_changed`, and the payloads are identical. A consumer wanting
+  "any watched file changed" must subscribe to two spellings of one idea.
+- **Request/response correlation.** Only the AI module has a request→result
+  pair. Neither `write_request` has one.
+- **Paths and identifiers.** A path on the bus is folder-relative and
+  forward-slash on every OS — this one *is* consistent, and is worth keeping.
+
+**Why it matters more now.** A rule's `field`/`equals` condition matches on
+payload field *names*. Two modules spelling the same idea differently means two
+rules where one should do.
+
+**The fix.** Pick one canonical spelling per idea, teach both modules the alias
+in both directions, and document it in `proto/README.md`.
+
+**Where that fails, and the mitigation.** Discord ids are snowflake **strings**
+and Telegram chat ids are **int64** (or an `@username`), so a shared field has
+to be a string or an opaque scalar, not a number — a genuine obstacle to a
+single typed message. *Mitigation:* canonicalise the *names* and accept both
+types on read; the rule engine already compares numbers by their literal text,
+so a rule matching a chat id works either way.
+
+**Refuse.** A breaking rename with no alias period.
+
+---
+
+## KB-25
+### `SaveRecord`/`ListRecords` have no real consumer
+
+**Status: OPEN.**
+
+**Symptom.** None. Six modules in, the record half of `CoreService` is exercised
+only by unit tests, so `module_records` is unproven against a real consumer.
+
+**Why it matters.** The first plan that needs durable module state will be the
+one that discovers whatever is wrong with it. Both folder modules had the most
+plausible use — remembering which files they have seen across a restart — and
+deliberately did not, because reconciliation was in neither scope.
+
+**The fix.** Be the plan that uses it on purpose. KB-23's reconciliation scan is
+the natural first consumer.
+
+**Where that fails, and the mitigation.** `module_records` has no update and no
+delete — only insert and list — so "remembered state" grows forever and the
+current state is the newest row per key, computed on read. *Mitigation:* fine
+for a modest file count; anything larger needs the interface widened, which
+KB-19's split now makes an additive change rather than a lockstep one.
+
+---
+
+## KB-26
+### The keyring secrets list only shows keys written through the API
+
+**Status: BY DESIGN.** Documented in `web/README.md`; recorded here so it is not
+rediscovered as a bug.
+
+**Symptom.** With the OS keyring backend, a credential placed in the keyring out
+of band does not appear in `GET /api/v1/secrets`.
+
+**Why.** The OS keyring APIs offer no portable enumeration, so the store keeps
+its own index of keys it wrote.
+
+**Where a fix would fail.** Platform-specific enumeration exists on some
+backends and not others, so "list everything" would work differently on Windows,
+macOS and Linux — which is worse than a consistent, documented limitation.
+*Mitigation:* write credentials through the API.
+
+---
+
+## KB-27
+### Message length is not pre-validated in either chat module
+
+**Status: OPEN, MINOR.**
+
+**Symptom.** An over-long message costs a request and comes back as a `400` in
+the module's log. Discord's limit is 2000 characters, Telegram's 4096; both
+modules only check for non-empty.
+
+**The fix.** Check the length before sending, and publish a failed-result event
+rather than logging.
+
+**Where that fails, and the mitigation.** The limits are the provider's and can
+change; a client-side limit that is stricter than the provider's silently
+refuses valid messages. *Mitigation:* validate against a constant that is
+easy to find and update, and treat the provider's `400` as authoritative when
+they disagree. Splitting a long message is a separate decision, not a fix.
+
+---
+
+## KB-28
+### AI token usage is discarded, so no spend cap can be denominated in money
+
+**Status: OPEN**, and it is what stops KB-2 being a real budget.
+
+**Symptom.** The provider's `usage` block is ignored; the result event carries
+the completion, not what it cost.
+
+**Why it matters.** KB-2's limits count *actions*. An action's cost varies by
+model and token count, sometimes by orders of magnitude, so "60 actions a
+minute" is only loosely a spending limit.
+
+**The fix.** Read `usage` from the provider response, put it on
+`module.ai.completion_result`, and let the rule engine (or whatever owns the
+budget) accumulate it against a currency ceiling.
+
+**Where that fails, and the mitigation.** Not every provider returns usage, and
+none of them return a price — the model-to-price mapping would have to live in
+configuration and would go stale. Costs are also known only *after* the spend,
+so a budget can be exceeded by one request. *Mitigation:* treat the ceiling as
+"stop after", not "never exceed", and fall back to an action count when usage is
+absent. That is still far better than what exists.
 
 ---
 
@@ -676,10 +1337,14 @@ are here so they stop being rediscovered.
 | Source | What it contributed |
 | --- | --- |
 | `AUDIT.md` | A-1→A-3, B-1→B-5, C-2/C-4/C-5, D-3 — a design review as of the Plan D merge, with reproductions |
-| `RUNBOOK.md` §4, §8 | The five traps and the defect status table, all reproduced against a running Core |
+| `RUNBOOK.md` §4, §8 | The five traps and the defect status table, reproduced against a running Core |
 | `PLAN_BDEFGH_MERGE.md` | The lineage's view: which defects each module plan collided with |
-| This session | KB-9 (Plan H), KB-12 (webhook auth), and fresh reproductions of KB-1 and KB-4 |
+| `PLAN_I_MERGE.md` | KB-1's remaining half, and KB-2/KB-9 escalating from hypothetical to reachable |
+| Module READMEs | KB-22 through KB-28 — the *Known limits* sections, which were never in this register |
+| `web/README.md` | KB-26 |
+| This sweep | Fixes and regression checks for KB-1..KB-8, KB-13, KB-14, KB-18, KB-19, KB-21; `defectcheck` |
 
-The originals are kept as history. `AUDIT.md` in particular is explicitly scoped
-"as of the Plan D merge" and its counts are stale by design — this file carries
-the current ones.
+The originals are kept at the repo root as history. `AUDIT.md` in particular is
+explicitly scoped "as of the Plan D merge" and its counts are stale by design —
+this file carries the current ones, and `core/cmd/defectcheck` keeps them
+honest.

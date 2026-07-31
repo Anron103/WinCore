@@ -2,7 +2,7 @@
 // to end — subscribe in, publish and persist out — with no external
 // dependency and no real integration. It is not a template to copy for
 // real modules once gRPC modules exist (see proto/module.proto and the
-// consolidated architecture doc §4/§11); it predates that design and
+// docs/ARCHITECTURE.md §4 and §11); it predates that design and
 // stays in-process on purpose, as the cheapest possible proof the core
 // loop works.
 package echomodule

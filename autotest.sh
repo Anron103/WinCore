@@ -8,8 +8,8 @@
 #   1. gofmt        — formatting is clean
 #   2. go vet       — static analysis across all workspace modules
 #   3. go build     — host + cross-compile for linux and windows
-#   4. go test      — unit + integration tests (store, grpcmodule, proxy loop,
-#                     Plan C CORS preflight for admin routes)
+#   4. go test      — unit + integration tests (store, rules, grpcmodule, proxy
+#                     loop, Plan C CORS preflight for admin routes)
 #   5. grpc e2e     — build ping, run pingcheck (real cross-process gRPC loop)
 #   6. discord e2e  — build discord, run discordcheck (Plan D module contract)
 #   7. telegram e2e — build telegram, run telegramcheck (Plan E module contract)
@@ -19,12 +19,20 @@
 #                     the full watch/write loop against a real folder, offline)
 #  10. notepadpp e2e— build notepadpp, run notepadppcheck (Plan H module contract
 #                     + the full watch/write loop against a real folder, offline)
-#  11. http smoke   — smoke-test.sh (admin API + CORS preflight), if curl + openssl
-#  12. web dash     — Plan C dashboard: npm unit tests + production build, if npm
+#  11. rules e2e   — run rulescheck (Plan I rule engine: matching, actions,
+#                     reload, chain bound, and Publish never blocking)
+#  12. scheduler e2e— run schedulercheck (Plan J scheduler: firing on a cron
+#                     entry, the topic convention, targeted reload, a firing
+#                     that fails without stopping the rest, and clean Stop)
+#  13. defects     — run defectcheck (docs/KNOWN_BUGS.md, executed: every fixed
+#                     defect stays fixed, every open one is still real)
+#  14. http smoke   — smoke-test.sh (admin API + CORS preflight), if curl + openssl
+#  15. web dash     — Plan C dashboard: npm unit tests + production build, if npm
 #
-# Optional: set NEXUSCORE_DATABASE_URL (with 0001_init.sql and
-# 0002_module_records.sql applied) to also run the pgstore integration test in
-# step 4 — otherwise it self-skips.
+# Optional: set NEXUSCORE_DATABASE_URL (with 0001_init.sql,
+# 0002_module_records.sql, 0003_rules.sql and 0004_schedules.sql applied) to
+# also run the pgstore integration tests in step 4 — events, module records,
+# rules and schedules — otherwise they self-skip.
 #
 # Optional: set NEXUSCORE_DISCORD_BOT_TOKEN (and optionally
 # NEXUSCORE_DISCORD_TEST_CHANNEL_ID) to also run step 6's live Discord checks
@@ -34,11 +42,13 @@
 # NEXUSCORE_AI_TEST_BASE_URL + NEXUSCORE_AI_TEST_MODEL +
 # NEXUSCORE_AI_TEST_API_KEY for step 8's live provider check.
 #
-# Steps 9 and 10 have no live half to opt into and never skip: those two
-# modules' outside dependency is the filesystem, so each harness creates a real
-# folder and the whole loop runs offline by construction.
+# Steps 9-13 have no live half to opt into and never skip: the two
+# folder modules' outside dependency is the filesystem, so each harness creates
+# a real folder, and the rule engine and the scheduler have no outside
+# dependency at all — the scheduler's only one is the clock. All of them run
+# offline by construction.
 #
-# Needs: go 1.22+. curl + openssl are only needed for step 11.
+# Needs: go 1.22+. curl + openssl are only needed for step 14.
 # Exit code is 0 only if every check passed.
 set -u
 
@@ -233,7 +243,100 @@ else
 fi
 rm -rf "$BINDIR"
 
-step "11. http smoke test"
+step "11. rule engine end-to-end (rulescheck)"
+# Plan I's rule engine. Unlike steps 5-10 there is no module and no process
+# boundary: the engine is Core code, so rulescheck stands up the real event bus
+# and the real memstore in one process and drives the engine against them.
+# Nothing to opt into and nothing to skip. It asserts that a topic-pattern rule
+# republishes the payload byte-for-byte on its action topic — on the bus and in
+# the store, so the event history matches what the stream announced; that a
+# payload field condition narrows one topic to one of three payloads; that a
+# disabled rule is stored, listed and never fires; that Reload() picks up a
+# rule created after start and drops one deleted; that the optional reload
+# interval does the same with nobody calling Reload; that a self-feeding rule
+# (its action topic matches its own pattern) stops at the chain-depth bound
+# instead of running forever; that Publish never blocks even with the engine
+# wedged inside a slow action, which is the plan's one hard constraint; that a
+# notify action reaches its callback; and that Close stops evaluation.
+BINDIR="$(mktemp -d)"
+EXE="$(go env GOEXE)"
+if go build -o "$BINDIR/rulescheck$EXE" nexuscore/core/cmd/rulescheck >/tmp/autotest.out 2>&1; then
+  if "$BINDIR/rulescheck$EXE" >/tmp/autotest.out 2>&1; then
+    ok "rulescheck end-to-end"
+    grep -E '^(topic-match|field-match|disabled|reload|poll|chain-depth|non-blocking|notify|clean-stop|PASS)' /tmp/autotest.out | sed 's/^/      /'
+  else
+    bad "rulescheck end-to-end"; sed 's/^/      /' /tmp/autotest.out
+  fi
+else
+  bad "rulescheck build"; sed 's/^/      /' /tmp/autotest.out
+fi
+rm -rf "$BINDIR"
+
+step "12. scheduler end-to-end (schedulercheck)"
+# Plan J's scheduler. Like step 11 there is no module and no process boundary:
+# the scheduler is Core code, so schedulercheck stands up the real event bus and
+# the real memstore in one process and drives it against them. Nothing to opt
+# into and nothing to skip — its only outside dependency is the clock, which is
+# also why it is the one harness here that spends most of its time waiting.
+#
+# It asserts that a stored schedule becomes a cron entry and that entry becomes
+# an event on exactly the topic the convention promises ("scheduler.<name>.fired"),
+# with the schedule's name, id, expression and firing time in the payload and a
+# distinct event id each time; that the event is persisted as well as published,
+# so the history matches what the stream announced; that a rule on "scheduler.*"
+# turns a firing into a module request, which is the composition the plan's
+# Constraints describe and the one thing neither package proves alone; that a
+# disabled schedule is stored, listed and never fires; that Reload restarts
+# **only** the affected timer, leaving an unchanged schedule's next firing time
+# exactly where it was — the plan's step 4, and the difference between a reload
+# and a day's delay; that the optional poll picks up a schedule with nobody
+# calling Reload; that a firing whose store write fails *and* one whose store
+# write panics each leave the other schedules running, which is the plan's one
+# hard constraint; that a name which would redraw the topic namespace and an
+# interval below the one-second floor are both refused on write; and that Stop
+# cancels every timer and the poll with nothing firing after it.
+BINDIR="$(mktemp -d)"
+EXE="$(go env GOEXE)"
+if go build -o "$BINDIR/schedulercheck$EXE" nexuscore/core/cmd/schedulercheck >/tmp/autotest.out 2>&1; then
+  if "$BINDIR/schedulercheck$EXE" >/tmp/autotest.out 2>&1; then
+    ok "schedulercheck end-to-end"
+    grep -E '^(fires|persisted|rule-answers|disabled|reload|poll|contained|validation|clean-stop|PASS)' /tmp/autotest.out | sed 's/^/      /'
+  else
+    bad "schedulercheck end-to-end"; sed 's/^/      /' /tmp/autotest.out
+  fi
+else
+  bad "schedulercheck build"; sed 's/^/      /' /tmp/autotest.out
+fi
+rm -rf "$BINDIR"
+
+step "13. known defects (defectcheck)"
+# docs/KNOWN_BUGS.md, executed. Every entry there makes a factual claim about
+# how this system behaves, and claims rot — some were written against an older
+# Core, some were fixed in passing, some were inherited from a superseded
+# document nobody re-checked. This provokes each one on purpose.
+#
+# Two kinds of check, and both can fail:
+#   FIXED — the defect must not happen any more. A failure means a fix was undone.
+#   OPEN  — the defect must still happen. A failure means it was fixed somewhere
+#           and KNOWN_BUGS.md now overstates what is broken, which is as
+#           misleading as understating it.
+#
+# Defects that need a real PostgreSQL, a real Windows host or a real network
+# are printed as NOT CHECKED with the reason rather than silently omitted.
+BINDIR="$(mktemp -d)"
+EXE="$(go env GOEXE)"
+if go build -o "$BINDIR/defectcheck$EXE" nexuscore/core/cmd/defectcheck >/tmp/autotest.out 2>&1; then
+  if "$BINDIR/defectcheck$EXE" >/tmp/autotest.out 2>&1; then
+    ok "defectcheck"; grep -E '^(KB-|PASS|NOT CHECKED)' /tmp/autotest.out | sed 's/^/      /'
+  else
+    bad "defectcheck"; sed 's/^/      /' /tmp/autotest.out
+  fi
+else
+  bad "defectcheck build"; sed 's/^/      /' /tmp/autotest.out
+fi
+rm -rf "$BINDIR"
+
+step "14. http smoke test"
 if command -v curl >/dev/null && command -v openssl >/dev/null; then
   if ./smoke-test.sh >/tmp/autotest.out 2>&1; then
     ok "smoke-test.sh"; grep -E '^(PASS|FAIL|== )' /tmp/autotest.out | sed 's/^/      /'
@@ -244,11 +347,11 @@ else
   echo "SKIP  smoke-test.sh (needs curl + openssl)"
 fi
 
-step "12. web dashboard (Plan C)"
+step "15. web dashboard (Plan C)"
 # The web/ dashboard is a standalone Vite + React app that talks to the Core
 # only over HTTP/SSE. Verify its own unit tests (SSE frame parser + payload
 # formatting) and that it builds to a static bundle. Self-skips without npm or
-# without web/, exactly like step 11 self-skips without curl/openssl.
+# without web/, exactly like step 14 self-skips without curl/openssl.
 if ! command -v npm >/dev/null 2>&1; then
   echo "SKIP  web dashboard (needs npm)"
 elif [ ! -d web ]; then

@@ -19,7 +19,7 @@ const defaultFileName = "secrets.enc"
 // FileStore is an AES-256-GCM encrypted JSON file. It's the fallback for
 // machines with no OS keyring available — a headless Linux VPS with no
 // Secret Service/D-Bus session is the main real-world case (see the
-// "server+aggregate" node role in the consolidated architecture doc §6).
+// "server+aggregate" node role in the docs/ARCHITECTURE.md §6).
 //
 // Each value is encrypted with its own random nonce, so writing one key
 // never requires re-encrypting the others. The file itself is plain JSON

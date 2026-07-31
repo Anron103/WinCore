@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"syscall"
 	"time"
 
 	"google.golang.org/grpc"
@@ -147,10 +148,22 @@ func (p *Proxy) Start(ctx context.Context, deps module.Deps) (err error) {
 			cmd.Stdout = os.Stdout
 			cmd.Stderr = os.Stderr
 		}
+		// Put the child somewhere the OS will clean up if Core dies without
+		// unwinding: a process group on Unix, a kill-on-close job object on
+		// Windows. See reap_unix.go / reap_windows.go.
+		superviseProcess(cmd)
 		if err = cmd.Start(); err != nil {
 			return fmt.Errorf("grpcmodule %q: spawn module: %w", p.cfg.Name, err)
 		}
 		p.cmd = cmd
+		if jobErr := attachToJob(cmd); jobErr != nil && deps.Logger != nil {
+			// Not fatal: the module is up and the graceful shutdown path still
+			// applies. What is lost is only the guarantee that covers Core
+			// being killed outright, which is worth saying out loud.
+			deps.Logger.Warn("grpcmodule: could not put the module process under OS supervision; "+
+				"it may outlive Core if Core is killed rather than shut down",
+				"module", p.cfg.Name, "error", jobErr)
+		}
 	}
 
 	// 3. Dial the module and 4. call Start, retrying only while it isn't yet
@@ -204,6 +217,29 @@ func backoff(attempt int) time.Duration {
 	return d
 }
 
+// HealthCheck asks the module whether it is actually working, satisfying
+// module.HealthChecker so the Manager's poll loop can move it between
+// "running" and "unhealthy". Every out-of-process module implements the RPC;
+// this is the Core-side half that finally calls it.
+//
+// A module that has not been started, or whose connection is gone, is not
+// working — reported as an error rather than as a plain false, so the Manager
+// can say *why* the module is unhealthy rather than only that it is.
+func (p *Proxy) HealthCheck(ctx context.Context) (bool, error) {
+	p.mu.Lock()
+	client := p.client
+	p.mu.Unlock()
+
+	if client == nil {
+		return false, fmt.Errorf("grpcmodule %q: not started", p.cfg.Name)
+	}
+	resp, err := client.HealthCheck(ctx, &modulev1.HealthCheckRequest{})
+	if err != nil {
+		return false, fmt.Errorf("grpcmodule %q: health check: %w", p.cfg.Name, err)
+	}
+	return resp.GetHealthy(), nil
+}
+
 // Stop calls the module's Stop RPC, then tears down the process and Core's
 // CoreService server. Part of module.Module.
 func (p *Proxy) Stop(ctx context.Context) error {
@@ -230,15 +266,20 @@ func (p *Proxy) teardown(ctx context.Context) {
 		p.client = nil
 	}
 	if p.cmd != nil && p.cmd.Process != nil {
-		_ = p.cmd.Process.Signal(os.Interrupt)
+		cmd := p.cmd
+		// Signal the whole process group, so a module that spawned helpers of
+		// its own does not leave them behind. On Windows there is no such
+		// signal; signalGroup says so and the 3s timeout below does the work.
+		_ = signalGroup(cmd, syscall.SIGINT)
 		done := make(chan struct{})
-		go func() { _ = p.cmd.Wait(); close(done) }()
+		go func() { _ = cmd.Wait(); close(done) }()
 		select {
 		case <-done:
 		case <-time.After(3 * time.Second):
-			_ = p.cmd.Process.Kill()
+			killProcess(cmd)
 			<-done
 		}
+		releaseSupervision(cmd)
 		p.cmd = nil
 	}
 	if p.srv != nil {
@@ -248,5 +289,9 @@ func (p *Proxy) teardown(ctx context.Context) {
 	p.lis = nil
 }
 
-// Ensure Proxy satisfies module.Module.
-var _ module.Module = (*Proxy)(nil)
+// Ensure Proxy satisfies module.Module, and the optional health interface the
+// Manager's poll loop looks for.
+var (
+	_ module.Module        = (*Proxy)(nil)
+	_ module.HealthChecker = (*Proxy)(nil)
+)

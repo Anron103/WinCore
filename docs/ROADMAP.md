@@ -15,27 +15,40 @@ nothing here is a defect report, which is `KNOWN_BUGS.md`.
 | `REFERENCE.md` | what each merged plan added, in detail |
 
 Merged from `PLAN_BDEFGH_MERGE.md` (the module/gRPC lineage: Plans B, D, E, F,
-G, H) and `PLAN_C_MERGE.md` (the web dashboard, which is independent of that
-lineage). Both are kept at the repo root as history. The lineage file's
+G, H), `PLAN_C_MERGE.md` (the web dashboard, which is independent of that
+lineage), `PLAN_I_MERGE.md` (the rule engine) and `PLAN_J_MERGE.md` (the
+scheduler). All four are kept at the repo root as history. The lineage file's
 live-defect table is not repeated here — it is `KNOWN_BUGS.md`.
 
 ## If you only do five things
 
-In the order that gets the most working system soonest. Each links to its full
-entry in `KNOWN_BUGS.md`, where the real fix and the workaround-to-refuse are
-written out:
+> **Four of the previous five are done.** A defect sweep closed KB-1, KB-2,
+> KB-3, KB-4, KB-5, KB-6, KB-13, KB-14, KB-18, KB-19 and KB-21, and made KB-7,
+> KB-8 and KB-11 partly better. `core/cmd/defectcheck` (autotest step 12) keeps
+> them closed and asserts the remaining ones are still real. The list below is
+> what is left.
 
-1. **Fix the trigger gap** (**KB-1**). One Core change makes three modules'
-   inbound halves usable and turns a monitoring pipeline into an automation
-   one. Everything else on this page is smaller.
-2. **Add spend and rate controls in the same change** (**KB-2**). Do not wire a
-   folder watcher to a paid API without them.
-3. **Guard `Manager.Start`** (**KB-4**). Small, self-contained, removes the
-   sharpest operational edge — and a prerequisite for supervised restart.
-4. **Poll `HealthCheck` and add an `unhealthy` status** (**KB-3**). Five modules
-   already answer it truthfully; nothing asks; the dashboard is ready.
-5. **Extract the shared module package** (**KB-20**). Every cross-cutting fix
-   below costs six edits until this exists.
+In the order that gets the most working system soonest. Each links to its full
+entry in `KNOWN_BUGS.md`, where the real fix, **where that fix fails**, and the
+workaround-to-refuse are written out:
+
+1. **Extract the shared module package** (**KB-20**). It is now the blocker for
+   two other entries, not just a tidiness argument: KB-10 (resubscribe) and
+   KB-11's module half both want to be written once in it, and writing them six
+   times instead is how they drift.
+2. **Supervised restart** (**KB-15**). Both its prerequisites are now in place —
+   KB-3 makes "dead" answerable and KB-4's guard means automatic restart will
+   no longer automate the wedge. It is a policy question and deserves a plan.
+3. **Decide the webhook auth question** (**KB-12**). Deliberately left open: it
+   is a security decision, and with KB-1 fixed it is now the difference between
+   "an outside service can trigger automation" and "only an admin-token holder
+   can".
+4. **Settle folder ownership** (**KB-9**). The obsidian↔notepadpp loop is now
+   *writable* through the rules API, and the engine's chain bound cannot catch
+   it because the chain leaves the engine on every pass.
+5. **Report token usage from the AI module** (**KB-28**). It is what turns
+   KB-2's action limits into a budget denominated in money rather than in
+   requests.
 
 ---
 
@@ -110,7 +123,11 @@ written out:
 
 - **Three modules now wait to be asked, and nothing in a running system can ask
   any of them. Still the single highest-value Core change; one fix unblocks all
-  three.** `coreservice.PublishEvent` enforces that a module may only publish
+  three.** *(Part 3: Plan I built option 1 below — a rule can now publish into a
+  module's namespace, and the scope check is untouched. What is left is that
+  nothing can write a rule at runtime. Read this paragraph for the reasoning,
+  then Part 3 and `KNOWN_BUGS.md` KB-1 for the current state.)*
+  `coreservice.PublishEvent` enforces that a module may only publish
   into its *own* `module.<its id>.` namespace, and the only HTTP publish route
   is `POST /api/v1/webhooks/{source}`, hard-wired to `webhook.<source>`. So no
   out-of-process module and no API caller can put a
@@ -425,3 +442,321 @@ API contract, not against any module.
   written through the API; out-of-band keyring entries won't appear. It's
   documented in `web/README.md` — keep that note wherever secrets UI evolves so
   it isn't mistaken for a bug.
+
+---
+
+# Part 3 — the rule engine (Plan I)
+
+Plan I is the first Core component that *acts* rather than observes. It blocks
+Part N (the workflow engine), and most of what follows is addressed to it.
+
+## Resolved — do not re-litigate
+
+- **The engine sits on top of the bus, and the bus was not changed to
+  accommodate it.** One function was exported (`eventbus.Matches`, previously
+  the private `matches`) so that rules match topics with the *same* matcher
+  delivery uses instead of a second copy that can drift. `Bus`, `Event`,
+  `Subscribe` and `Publish` are untouched. Keep it that way: if a later plan
+  wants another topic condition, it belongs in `rules.Rule.Match`, not in the
+  bus. There is one topic matcher in the Core and there should never be a
+  second.
+
+- **Not blocking `Publish` is structural, not a promise.** The engine is an
+  ordinary subscriber draining its own channel on its own goroutine, so
+  `Publish` drops for it exactly as it does for a slow SSE client, and the
+  engine may safely do slow work inline. `rulescheck` holds the engine inside
+  an action that never returns and then publishes 6096 events in ~4 ms. Do not
+  "improve" this by having the engine evaluate inside `Publish`; that trades
+  the whole design for a latency figure nobody asked for.
+
+- **Rule persistence is its own interface, and that was the right call.**
+  `rules.Store` (Create/List/Update/Delete) is separate from `store.Store`,
+  satisfied by `memstore.Store` and `pgstore.Store` as a second interface on
+  the same type. `store.Store` was not widened a third time. `KNOWN_BUGS.md`
+  **KB-19** asks for exactly this shape; Plan I is the worked example to copy
+  when splitting it.
+
+- **The reload mechanism is settled: explicit `Reload()`, with an optional
+  poll.** The plan left the choice open. `Engine.Reload(ctx)` re-reads and swaps
+  the rule set atomically and is what a rules API should call after every
+  write; `Config.ReloadInterval` (`NEXUSCORE_RULES_RELOAD_INTERVAL`) additionally
+  polls, for deployments where rules are written straight into Postgres with
+  nothing in-process to call it. Do not replace the explicit call with a poll —
+  a poll alone gives every rule change a staleness window nobody can shorten.
+
+- **Chaining is allowed and bounded at 3 hops.** A rule-produced event may
+  match further rules; the engine tracks depth per published event id and
+  ignores anything at the limit. It exists because the easiest rule to write
+  (`*` → republish) is an infinite loop, and because chaining is the feature
+  Part N is built on. The depth lives in the engine, not on `eventbus.Event` —
+  putting a rules concern in the type every module and the HTTP API share would
+  be a wire-visible change for a problem that is entirely internal.
+
+- **A rule action carries the payload through unchanged.** The publish action
+  changes the topic and the source, never the body, because the point is to put
+  an existing payload in front of a different consumer and that consumer
+  expects the shape its own topic documents. Any later action that *transforms*
+  a payload is a new action kind, not a change to this one.
+
+## Act on these
+
+- **The engine has no CRUD surface, and that is now the single highest-value
+  change in the repo.** `KNOWN_BUGS.md` **KB-1** went from "nothing can trigger
+  a module" to "a rule can, and nothing can write a rule". The only way to get
+  a rule in front of a running Core is `INSERT` into the `rules` table, which
+  also means `memstore` deployments can never have one. `GET/POST/PUT/DELETE
+  /api/v1/rules` behind the admin token, calling `Engine.Reload()` after each
+  write, closes it — the engine already exposes `Reload` for precisely this and
+  nothing calls it. Three things to get right when you do it:
+  - `main.go` currently constructs the engine and never keeps the handle
+    (`defer engine.Close()` only). The API needs it, so it has to be passed to
+    `api.New` — an additive parameter alongside the store and the manager.
+  - Validation already exists (`Rule.Validate`, enforced by both stores). A
+    `400` should be that error, not a second copy of the rules.
+  - Rules are the first admin resource where the *body* is interesting. Keep it
+    the JSON shape of `rules.Rule`, which already has tags.
+
+- **Spend controls are overdue, not hypothetical (KB-2).** One row pointing
+  `module.notepadpp.file_changed` at `module.ai.completion_request` is a working
+  unbounded spend path, and a folder restore is thousands of events. The
+  chain-depth bound does not help — those are distinct depth-0 events. The
+  limit belongs on whatever gains the ability to publish requests, which is now
+  a real component with a real name: a per-source rate limit and a spend
+  ceiling on the rule engine, with a documented behaviour when it trips.
+  **Do it in the same plan as the CRUD surface**, because that is the plan that
+  makes the path reachable by anyone who is not editing SQL.
+
+- **`NEXUSCORE_RULES_ENABLED` defaults to off, and should stay off until KB-2
+  is done.** It is a speed bump, not a control — it says "an operator turned
+  this on deliberately", nothing more. Once there is a rate limit and a spend
+  ceiling, revisit whether the default should flip; before that, leaving it off
+  is the only thing standing between a fresh install and an unbounded trigger
+  path.
+
+- **The two-watchers loop (KB-9) is now writable.** A rule answering
+  `module.obsidian.note_changed` with a `module.notepadpp.write_request` and a
+  rule doing the reverse is an unbounded write loop across two modules, and the
+  engine's chain bound cannot stop it: the chain leaves the engine on every pass
+  (engine → module → filesystem → module → engine), so each `note_changed`
+  arrives as a fresh depth-0 event. This was a hypothetical in Plan H's notes.
+  It is a thing someone can now do with two `INSERT`s. Settle folder ownership,
+  or refuse overlapping roots at startup, before the rules API ships.
+
+- **Decide what "who is allowed to ask" means before Part N.** KB-1 argued that
+  an orchestration component is the only fix that answers that question rather
+  than dodging it. Plan I answers half: a rule says *what* may be published, and
+  an operator says which rules exist. It has no notion of an author, a tenant,
+  a budget or a time window. Part N will want at least the last of those — the
+  plan's own Scope named a time window as an example condition and the Expected
+  result's "at minimum" list did not include it, so it was deliberately left
+  out. Adding it is one field on `Rule`, one clause in `Match`, one column, and
+  one line in each store; do it there rather than inventing a second condition
+  mechanism.
+
+- **Two rules matching one event both fire, in store order, and nothing says
+  which won.** That is fine for routing and wrong for a workflow: Part N will
+  need ordering, and probably a "stop after first match" mode. Both are
+  additive (`Rule.Priority`, an engine-level flag) and neither should be
+  retrofitted as a special case of the action.
+
+- **There is no way to see what the engine did without reading logs.**
+  `Engine.Stats()` returns two counters and nothing exposes them. Every
+  rule-published event is in the store with `"source":"rules"`, which is the
+  honest audit trail today, but "which rule fired" is only in a Debug log line.
+  A `rule_id` on the follow-on event would make the trail complete — note it
+  cannot go on `eventbus.Event` without widening the shared type, so it is a
+  payload-envelope decision, and this package deliberately does not wrap
+  payloads. Worth settling with the CRUD surface, when rules have ids anyone
+  has seen.
+
+- **The engine falls behind silently, like everything else on this bus
+  (KB-8).** It does its `Store` write and its notify callback inline on the
+  evaluation goroutine, so a slow store means dropped events — dropped by the
+  bus, with no counter and no log line, exactly as documented for every other
+  subscriber. That is deliberate (the alternative is blocking `Publish`) and it
+  is one more reason KB-8's "make the drop observable" matters: the rule engine
+  is the first subscriber whose dropped event means an action did not happen.
+
+- **The `notify` action has no user.** It calls a `NotifyFunc` the Core does not
+  configure, so today it logs a warning and does nothing. It exists because the
+  plan named "which module name to notify" as an action, and it is the seam for
+  routing to a module by *name* rather than by topic — which is what a workflow
+  step is. Part N should either use it or delete it; leaving a documented action
+  kind that does nothing is worse than either.
+
+- **`memstore` loses rules, and rules are configuration, not history.** That is
+  the memstore bargain and it should not be special-cased, but it does mean the
+  rule engine is a Postgres feature in practice. Say so wherever rules get a UI.
+
+- **Nothing has run a rule against a real Core in this repo's CI.**
+  `rulescheck` proves the engine against the real bus and store in one process;
+  `TESTING.md` §14 is the manual procedure for a real Core, and it needs
+  Postgres. The missing link is the same one KB-1 describes: with an API, the
+  whole path becomes testable in `smoke-test.sh` with no database at all
+  (create a rule, POST a webhook, assert two events). Add that step in the same
+  plan.
+
+---
+
+# Part 4 — the scheduler (Plan J)
+
+Plan J is the one event source that is not downstream of something arriving: a
+clock. It blocks nothing directly, but Part N (the chained
+rule/schedule/workflow demo) wants it, and most of what follows is addressed to
+it.
+
+## Resolved — do not re-litigate
+
+- **Cron, not a fixed-interval ticker. The plan left this open; it is now
+  closed.** The deciding argument is the plan's own Scope — *"publish a summary
+  event every morning at a fixed time"* — which an interval cannot express: 24h
+  from process start means 07:00 only until the first restart, after which the
+  schedule silently moves to whenever the Core came back up. `@every 90m` gives
+  the interval case back for free, so the choice was never symmetric. Do not
+  "simplify" this back to a ticker; the wall-clock case is the one the feature
+  exists for.
+
+- **`robfig/cron/v3` is a deliberate dependency, and it is the right kind.** It
+  has zero third-party dependencies of its own, so it adds one line to
+  `core/go.mod` and nothing transitively. The invariant this repo actually
+  holds is that **pgstore's driver** stays out of the base Core
+  (`docs/ARCHITECTURE.md`, "About pgstore"), not that Core has no dependencies
+  — it already carries gRPC and go-keyring. A hand-rolled parser was considered
+  and rejected: DST and month-end are where cron parsers are subtly wrong, and
+  being subtly wrong about "did the nightly job run" is the worst failure this
+  component has.
+
+- **Five fields, not six. No seconds column.** Adding one silently changes what
+  every five-field expression means, and `@every 30s` covers sub-minute
+  triggers without that ambiguity. If a later plan wants seconds, it is a new
+  dialect and therefore a migration, not a parser flag.
+
+- **The topic is derived from the name, not stored.** `scheduler.<name>.fired`
+  is computed by `TopicFor`. The plan lists "a topic to publish on firing"
+  among the minimum fields *and* states the convention; those are one
+  requirement, and deriving it is what makes the convention a convention rather
+  than a default someone can opt out of. The consequence is that the name is
+  load-bearing and validated exactly the way a module id is (**KB-18**):
+  lowercase letters, digits and hyphens. Do not add a free-form topic column
+  later — two schedules able to contend for one topic is the thing this
+  prevents.
+
+- **A schedule has no action, no condition and no operator-supplied payload.**
+  Its entire effect is one event; what happens next is a rule's business or a
+  module's own subscription. That is the plan's constraint and it is also what
+  keeps the scheduler from becoming a second, weaker orchestrator beside the
+  rule engine. A trigger that could also carry arbitrary content is two
+  features, and the second belongs to whatever reacts to the event.
+
+- **Persistence is its own interface, copied from `rules.Store` deliberately.**
+  `scheduler.Store` (`Create/List/Update/DeleteSchedule`) is separate from both
+  `store.Store` and `rules.Store`, satisfied by `memstore.Store` and
+  `pgstore.Store` as a third interface on the same type. `store.Store` was not
+  widened a fourth time. **KB-19** asks for this shape; Plan I was the worked
+  example and Plan J is the confirmation that it composes.
+
+- **Reload restarts one timer, not all of them.** `Reload` diffs the stored set
+  against the running one on (name, expression) and leaves an unchanged
+  schedule's cron entry alone. Rebuilding everything would be *correct* and
+  would also reset every schedule's phase — a daily schedule reloaded at 06:59
+  waits another 24 hours, and a Core that reloads on every write would have
+  daily schedules that never fire at all. `schedulercheck`'s `reload` check
+  asserts the untouched schedule's exact next firing time survives.
+
+- **An `@every` below one second is refused, not rounded.** The cron library
+  silently rounds sub-second intervals up, so `@every 100ms` would parse
+  cleanly and then fire ten times slower than it reads. Refusing it is the same
+  call this system makes for `NEXUSCORE_RULES_ENABLED=yes`.
+
+- **Off by default, but not for the rule engine's reason.** A schedule can only
+  publish into `scheduler.<its name>.fired`, which nothing acts on until a rule
+  says so — the capability is not what needs an operator's consent.
+  `NEXUSCORE_SCHEDULER_ENABLED` is off because switching it on against a
+  database without `0004_schedules.sql` is a boot failure, and an upgrade
+  should not break a running Core by default. When migrations stop being manual
+  (**KB-16**), revisit the default — the argument for keeping it off goes away
+  with the reason.
+
+## Act on these
+
+- **The scheduler has no CRUD surface, and it is now the *second* component
+  with a `Reload` nothing calls.** With `memstore` there is no way to get a
+  schedule in front of a running Core at all; with `pgstore` it is an `INSERT`.
+  This is KB-1's shape repeating, and the fix is the one Plan I already worked
+  out — `GET/POST/PUT/DELETE /api/v1/schedules` behind the admin token, calling
+  `Scheduler.Reload()` after each write. Two things that differ from the rules
+  API:
+  - `main.go` constructs the Scheduler and keeps no handle (`defer
+    sched.Stop()` only), exactly as it did for the engine before the rules API.
+    The handle has to reach `api.New`.
+  - **`GET` should return `Scheduler.Entries()`, not just the stored rows.**
+    Rules have no equivalent: "when does this next fire" is derived state that
+    only the running process knows, and it is the first question anyone asks. A
+    schedules API that returns rows and not next-firing times answers the less
+    useful half. `Entries()` exists and nothing calls it.
+
+- **Decide the misfire policy before anyone depends on a schedule.** A Core
+  that is down at 07:00 simply misses that day's firing — there is no catch-up,
+  no "run it late", and no record that it was missed. That is a defensible v1
+  and it is also a decision nobody has made explicitly, which is the dangerous
+  kind. The options are the usual three (skip, run-once-on-startup, run-every-
+  missed) and they are not equivalent for a summary job versus a cleanup job.
+  Whatever is chosen, it belongs on the `Schedule`, not in the Scheduler.
+
+- **A schedule plus a rule is an unattended recurring spend path (KB-2's next
+  chapter).** `scheduler.nightly.fired` → `module.ai.completion_request` is two
+  rows and costs money every night with nobody watching. The rule engine's
+  limits *do* apply — the fired event goes through the engine like any other —
+  which is worth knowing, but note the interaction: `MaxActionsTotal` is a
+  **process-lifetime** ceiling, so a long-running Core with a daily schedule
+  will hit it eventually and then stop firing with only a log line to say so.
+  A ceiling that is correct for a burst is wrong for a heartbeat. Either make
+  it a rolling window or exempt scheduler-sourced events and bound them
+  separately.
+
+- **Nothing bounds overlapping firings, and the Scheduler is the wrong place to
+  fix it.** cron starts each job on its own goroutine and does not skip a
+  firing because the previous one is still running. For the Scheduler itself
+  that is fine — publishing is microseconds — but the *consumer* has no such
+  guarantee: `@every 1m` pointed at a five-minute AI completion is five
+  overlapping requests by minute five. The bound belongs on whatever does the
+  work, which today means the rule engine's rate limit, and it should be stated
+  wherever schedules get a UI.
+
+- **DST is handled by the library, and nobody has decided whether that is what
+  this system wants.** With `Config.Location` set to a zone that observes
+  daylight saving, a schedule at 02:30 does not fire on the spring-forward day
+  and fires once on the fall-back day. That is `robfig/cron`'s behaviour, not a
+  choice made here. It is almost certainly right for a summary and wrong for a
+  billing job. Write it down before someone finds out in March.
+
+- **The timezone is process-wide, with `CRON_TZ=` as the per-schedule escape
+  hatch.** `NEXUSCORE_SCHEDULER_TIMEZONE` sets one zone for the whole Core and a
+  single schedule overrides it inline. That is right for one operator and wrong
+  the moment schedules have owners: a zone belongs on the row, not in the
+  expression, once "whose morning is this" has more than one answer. It is one
+  column and one `cron.WithLocation` per entry when that day comes.
+
+- **`memstore` loses schedules, and that is sharper than losing rules.** A rule
+  that vanishes on restart means automation stops; a schedule that vanishes on
+  restart means a Core running `memstore` can never fire anything, ever,
+  because the store is empty at every boot and there is no API to fill it. Say
+  so wherever schedules get a UI, and treat "schedules are a Postgres feature"
+  as the honest description rather than a caveat.
+
+- **Part N gets the composition for free, and should not reinvent it.**
+  `schedulercheck`'s `rule-answers` check drives schedule → rule → module
+  request end to end on the real bus. A time trigger is a workflow trigger, and
+  the seam is already the topic convention: a workflow that wants to start at
+  07:00 subscribes to `scheduler.<name>.fired` rather than growing its own
+  clock. The open question Plan I raised — *who is allowed to ask* — is
+  unchanged and now has a second asker.
+
+- **Neither the dashboard nor `smoke-test.sh` knows schedules exist.** The web
+  UI has no schedules view, and the HTTP smoke test cannot reach a schedule
+  because there is no route. Both close in the same plan as the CRUD surface,
+  and the smoke test is the cheaper win: create a schedule on `@every 1s`,
+  assert an event on `scheduler.<name>.fired` appears in `GET /api/v1/events`
+  within two seconds, with no database at all. That is the first end-to-end
+  proof of Plan J against a *running* Core, which is the gap `schedulercheck`
+  cannot close on its own.

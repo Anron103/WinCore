@@ -9,7 +9,9 @@ import (
 	"strings"
 	"time"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"nexuscore/core/internal/eventbus"
@@ -24,6 +26,12 @@ import (
 // bound to exactly one module's identity (moduleID), which is the trust
 // anchor for all scoping — the caller never gets to assert who it is, because
 // each module talks to its own coreService instance over its own gRPC server.
+// SubscribeReadyHeader is the gRPC response-header key Core sets on a
+// SubscribeEvents stream once the bus subscription actually exists. A module
+// that wants to know when it is safe to expect events blocks on
+// stream.Header() and looks for it; a module that does not is unaffected.
+const SubscribeReadyHeader = "nexuscore-subscribe-ready"
+
 type coreService struct {
 	modulev1.UnimplementedCoreServiceServer
 
@@ -154,6 +162,22 @@ func (c *coreService) SetSecret(ctx context.Context, req *modulev1.SetSecretRequ
 func (c *coreService) SubscribeEvents(req *modulev1.SubscribeEventsRequest, stream modulev1.CoreService_SubscribeEventsServer) error {
 	sub := c.deps.Bus.Subscribe(req.GetPattern())
 	defer c.deps.Bus.Unsubscribe(sub)
+
+	// Readiness signal. The module's SubscribeEvents call returns a stream as
+	// soon as the RPC is *sent* — this handler, which is what actually takes
+	// out the bus subscription, may not have run yet — so an event published
+	// in that window reached nobody, and three check harnesses independently
+	// worked around it by republishing on a timer. Sending headers here, after
+	// Subscribe, gives a module something real to wait for: block on
+	// stream.Header() and the subscription is guaranteed to exist.
+	//
+	// It is opt-in by construction: a module that never reads the header is
+	// completely unaffected, which is why this was preferred over a sentinel
+	// first Event that every module would have to know to skip.
+	// docs/KNOWN_BUGS.md KB-11.
+	if err := grpc.SendHeader(stream.Context(), metadata.Pairs(SubscribeReadyHeader, "1")); err != nil {
+		return err
+	}
 
 	ctx := stream.Context()
 	for {

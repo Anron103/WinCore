@@ -20,6 +20,11 @@ func (s *Server) handleEventStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Register before writing the header, so a shutdown that starts right now
+	// ends this stream rather than waiting on it.
+	shutdown, release := s.registerStream()
+	defer release()
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -33,6 +38,10 @@ func (s *Server) handleEventStream(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-shutdown:
+			// Core is shutting down. Returning here lets the connection
+			// close, which is what http.Server.Shutdown is waiting for.
 			return
 		case evt, ok := <-sub.C():
 			if !ok {

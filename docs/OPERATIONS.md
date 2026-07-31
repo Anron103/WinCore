@@ -28,18 +28,26 @@ restarting it.
 **Before you touch anything, the five that will cost you an hour.** Each is
 verified and each has a full entry in `KNOWN_BUGS.md`:
 
-| # | Trap | Entry |
-| --- | --- | --- |
-| 1 | Starting a module that is already running wedges it permanently. Check `/api/v1/modules` before every `start`. | **KB-4** |
-| 2 | Module processes get orphaned — on `kill -9`, on a failed HTTP bind, and on Windows for anything but Ctrl+C. | **KB-7** |
-| 3 | One open dashboard tab holds shutdown for the full 10s, so modules get SIGINT instead of a graceful stop. | **KB-6** |
-| 4 | `echo` is in the default module list and doubles every event. | **KB-5** |
-| 5 | The bus drops at 64 events per subscriber, silently. | **KB-8** |
+| # | Trap | Entry | Status |
+| --- | --- | --- | --- |
+| 1 | Starting a module that is already running used to wedge it permanently. It is now refused with `409` and the running module is untouched. | **KB-4** | **fixed** |
+| 2 | Module processes get orphaned — on `kill -9`, on a failed HTTP bind, and on Windows for anything but Ctrl+C. The bind path and the Unix case are fixed; **the Windows job object is unverified on a real Windows host.** | **KB-7** | partly fixed |
+| 3 | One open dashboard tab used to hold shutdown for the full 10s. Streams are now closed first and modules get their own budget — measured at 3 ms. | **KB-6** | **fixed** |
+| 4 | `echo` used to be in the default module list and doubled every event. The default is now no modules; ask for `NEXUSCORE_MODULES=echo` by name. | **KB-5** | **fixed** |
+| 5 | The bus drops at 64 events per subscriber. It still drops — that is the design — but the drop is now counted (`Bus.Stats`) and logged. | **KB-8** | partly fixed |
 
-And the one that shapes what the system can do at all: **nothing in a running
-system can publish a request into a module's namespace**, so the AI, Obsidian,
-Notepad++, Discord and Telegram inbound halves are unreachable outside their
-check harnesses. `KNOWN_BUGS.md` **KB-1**, `SETUP.md` §0.
+**The one that shaped what the system could do at all is also fixed.** A rule
+can now publish into a module's namespace, and `POST /api/v1/rules` creates
+one — so the AI, Obsidian, Notepad++, Discord and Telegram inbound halves are
+reachable without a check harness. It is **off by default**
+(`NEXUSCORE_RULES_ENABLED`) and rate-limited when on. `KNOWN_BUGS.md` **KB-1**
+and **KB-2**, `SETUP.md` §0.
+
+**What is still open and worth knowing before you start:** two folder watchers
+can be pointed at one folder and a pair of rules will loop them forever
+(**KB-9**); a dropped module subscription is never re-established (**KB-10**);
+nothing restarts a module that died (**KB-15**); and `pgstore` still does not
+run its own migrations (**KB-16**).
 
 ---
 ## 1. Reading the system in four commands
@@ -171,12 +179,78 @@ the module yourself, or point Core at that address. The check harnesses
   `ListEvents` also copies and sorts the whole history on every call, so
   `/api/v1/events` gets slower as it grows.
 - `NEXUSCORE_DATABASE_URL` switches to `pgstore`. **`pgstore.Open` does not run
-  migrations** — apply `deploy/migrations/0001_init.sql` *and*
-  `0002_module_records.sql` yourself first, or Core exits at boot.
+  migrations** — apply `deploy/migrations/0001_init.sql`,
+  `0002_module_records.sql` *and* `0003_rules.sql` yourself first, or Core
+  exits at boot.
 - `?limit=` that is not a positive integer means "no limit", by design.
 - `SaveRecord`/`ListRecords` are implemented and unit-tested but **no module
   uses them**. The first plan that needs durable module state is the one that
   will discover whatever is wrong with them.
+
+**Rules**
+
+- The rule engine is **off unless `NEXUSCORE_RULES_ENABLED` is set**, because a
+  rule can publish onto any topic — including the module `*_request` topics
+  nothing else in a running Core can reach (**KB-1**) and the AI module's, which
+  costs money (**KB-2**). With it off, nothing is loaded and nothing is
+  evaluated.
+- Rules live in the store alongside events and records: `rules.Store` is its
+  own interface, implemented by both `memstore` and `pgstore`, so `store.Store`
+  did not have to be widened a third time (**KB-19**).
+- With `memstore` the rule set is **empty at every boot** — a rule is
+  configuration, and `memstore` loses it with everything else. Rules in
+  production means `pgstore`.
+- **There is no rules API.** Rules are written with SQL against the `rules`
+  table, and picked up when Core restarts, when something calls `Reload()`
+  (nothing does yet), or on `NEXUSCORE_RULES_RELOAD_INTERVAL` if it is set.
+- The startup log line says how many loaded:
+  `msg="rules: engine started" rules=1 max_chain_depth=3 reload_interval=30s`.
+  A rule the store holds but that fails validation is logged and skipped, not
+  fatal — one bad row does not take the others out.
+- Events the engine publishes carry `"source":"rules"` and are persisted like
+  any other, so they appear in `GET /api/v1/events` and on the SSE stream.
+- A rule whose action topic matches its own pattern would loop; the engine
+  stops such a chain after 3 hops and logs
+  `msg="rules: chain depth limit reached"`. If you see that line, a rule is
+  feeding itself.
+
+**Schedules**
+
+- The scheduler is **off unless `NEXUSCORE_SCHEDULER_ENABLED` is set** — but
+  not for the rule engine's reason. A schedule can only publish into
+  `scheduler.<its name>.fired`, which nothing acts on until a rule says so. It
+  is off because turning it on against a database without
+  `deploy/migrations/0004_schedules.sql` is a boot failure, and an upgrade
+  should not break a running Core by default.
+- Schedules live in the store alongside events, records and rules;
+  `scheduler.Store` is its own interface on the same types, so `store.Store`
+  did not have to be widened a fourth time (**KB-19**).
+- With `memstore` the schedule set is **empty at every boot**, and there is no
+  API, so a `memstore` Core with the scheduler on will never fire anything.
+  Schedules in production means `pgstore`.
+- **There is no schedules API.** Schedules are written with SQL against the
+  `schedules` table, and picked up on restart, when something calls `Reload()`
+  (nothing does yet), or on `NEXUSCORE_SCHEDULER_RELOAD_INTERVAL` if set.
+- Cron is the standard five fields plus `@daily`/`@hourly`/`@every 90m`, with
+  **no seconds field**, and one second is the shortest `@every` accepted — the
+  library rounds anything below it up, so it is refused rather than silently
+  slowed. Expressions run in `NEXUSCORE_SCHEDULER_TIMEZONE` (default the host's
+  local zone); a single schedule overrides that with `CRON_TZ=Zone …` inline.
+  An unknown zone is refused at boot with the variable named.
+- The startup log says what is running:
+  `msg="scheduler: schedule started" name=nightly-summary cron="0 7 * * *" topic=scheduler.nightly-summary.fired`
+  then `msg="scheduler: started" schedules=1 location=Europe/Prague reload_interval=30s`.
+  A stored schedule that fails validation is logged and skipped, not fatal.
+- Events a schedule fires carry `"source":"scheduler"` and are persisted like
+  any other, so they appear in `GET /api/v1/events` and on the SSE stream. The
+  payload names the schedule, its id, its expression and the firing time.
+- **A missed firing is simply missed.** A Core that is down at 07:00 does not
+  catch up, and nothing records that it should have fired. If a schedule
+  matters, alert on the *absence* of its event rather than trusting the
+  Scheduler to tell you.
+- A firing whose store write fails is logged (`msg="scheduler: fired and
+  published but failed to persist"`) — the event still reached the bus, so
+  subscribers acted and only the history is missing.
 
 **Secrets**
 

@@ -1,0 +1,934 @@
+// Command defectcheck is the register in docs/KNOWN_BUGS.md, executed.
+//
+// Every entry in that file makes a factual claim about how this system
+// behaves. Claims rot: some were written against an older Core, some were
+// fixed in passing, and some were inherited from a superseded document that
+// nobody re-checked. A register nobody re-runs is a list of rumours.
+//
+// So each check here provokes one defect on purpose and asserts what actually
+// happens now. There are two kinds:
+//
+//   - FIXED   — the defect used to happen and must not any more. These are
+//     regression tests: if one fails, a fix was undone.
+//   - OPEN    — the defect still happens, and the check asserts that it does.
+//     If one of these fails, the defect was fixed somewhere and
+//     KNOWN_BUGS.md is now wrong in the good direction. That is a
+//     failure worth reporting, because a register that overstates
+//     what is broken is as misleading as one that understates it.
+//
+// Everything runs offline in one process. Defects that need a real Postgres,
+// a real Windows box, or a real network are listed at the end as NOT CHECKED,
+// with the reason — they are not silently omitted.
+//
+// It is a proof harness, not part of Core.
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"nexuscore/core/internal/api"
+	"nexuscore/core/internal/auth"
+	"nexuscore/core/internal/config"
+	"nexuscore/core/internal/eventbus"
+	"nexuscore/core/internal/module"
+	"nexuscore/core/internal/rules"
+	"nexuscore/core/internal/secrets"
+	"nexuscore/core/internal/store/memstore"
+)
+
+type check struct {
+	ref   string // KNOWN_BUGS.md reference
+	state string // FIXED or OPEN
+	what  string
+	run   func() error
+}
+
+func main() {
+	checks := []check{
+		{"KB-4", "FIXED", "starting a running module is refused, not wedged", checkStartGuard},
+		{"KB-4", "FIXED", "stop acts on real state, not on the recorded status", checkStopAfterFailedStart},
+		{"KB-18", "FIXED", "a module id that would redraw the topic namespace is refused", checkModuleIDValidation},
+		{"KB-5", "FIXED", "echo is not in the default module list", checkEchoNotDefault},
+		{"KB-5", "FIXED", `NEXUSCORE_MODULES="" means no modules, not the default`, checkEmptyModulesMeansNone},
+		{"KB-5", "FIXED", "memstore is bounded", checkMemstoreBounded},
+		{"KB-8", "FIXED", "a dropped event is counted and logged, not silent", checkDropObservable},
+		{"KB-8", "OPEN", "the bus still drops past the buffer rather than blocking", checkBusStillDrops},
+		{"KB-6", "FIXED", "an open SSE stream can be ended for shutdown", checkStreamsCloseable},
+		{"KB-13", "FIXED", "the start route uses a process-lifetime context", checkStartRouteContext},
+		{"KB-3", "FIXED", "an unhealthy module is reported as unhealthy", checkHealthPolling},
+		{"KB-1", "FIXED", "a rule can be created over HTTP and fires immediately", checkRulesAPI},
+		{"KB-2", "FIXED", "the engine refuses actions past its rate limit", checkRateLimit},
+		{"KB-2", "FIXED", "the engine refuses actions past its total ceiling", checkTotalCeiling},
+		{"KB-21", "FIXED", "an oversized body is reported as oversized", checkOversizedBody},
+		{"KB-21", "FIXED", "a config error is not prefixed twice", checkSinglePrefix},
+		{"KB-9", "OPEN", "nothing stops two watchers being pointed at one folder", checkOverlapUnchecked},
+		{"KB-12", "OPEN", "the webhook route still requires the admin token", checkWebhookNeedsToken},
+	}
+
+	var failed int
+	for _, c := range checks {
+		err := c.run()
+		switch {
+		case err == nil:
+			fmt.Printf("%-5s %-5s ok    %s\n", c.ref, c.state, c.what)
+		default:
+			failed++
+			fmt.Printf("%-5s %-5s FAIL  %s\n             %v\n", c.ref, c.state, c.what, err)
+		}
+	}
+
+	fmt.Println()
+	fmt.Println("NOT CHECKED here, and why:")
+	for _, l := range notChecked {
+		fmt.Printf("  %-6s %s\n", l.ref, l.why)
+	}
+
+	fmt.Println()
+	if failed > 0 {
+		fmt.Printf("FAIL: %d of %d checks did not hold\n", failed, len(checks))
+		os.Exit(1)
+	}
+	fmt.Printf("PASS: all %d checks hold — the fixed defects stay fixed, the open ones are still real\n", len(checks))
+}
+
+var notChecked = []struct{ ref, why string }{
+	{"KB-7", "the Windows job object needs a Windows host; the Unix process group is exercised by every module harness"},
+	{"KB-10", "needs a module process and a Core restart mid-stream; the fix (resubscribe in a shared helper) is not built"},
+	{"KB-11", "the readiness header is sent by Core, but proving the race needs a module that waits on it; no module does yet"},
+	{"KB-14", "boot ordering is a property of main.go's shape, not something a unit can observe; smoke-test.sh covers the port answering"},
+	{"KB-15", "supervised restart is not built"},
+	{"KB-16", "needs a real PostgreSQL"},
+	{"KB-17", "losing the secrets key is a property, not a defect"},
+	{"KB-20", "duplication is a design finding, not a runtime behaviour"},
+}
+
+// ------------------------------------------------------------------ KB-4
+
+// fakeModule is a Module whose Start/Stop behaviour a check can dictate. It
+// stands in for a real out-of-process module in the cases that are about the
+// Manager rather than about gRPC.
+type fakeModule struct {
+	name     string
+	startErr error
+
+	mu        sync.Mutex
+	starts    int
+	stops     int
+	healthy   bool
+	healthErr error
+}
+
+func (f *fakeModule) Name() string { return f.name }
+
+func (f *fakeModule) Start(context.Context, module.Deps) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.starts++
+	return f.startErr
+}
+
+func (f *fakeModule) Stop(context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stops++
+	return nil
+}
+
+func (f *fakeModule) HealthCheck(context.Context) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.healthy, f.healthErr
+}
+
+func (f *fakeModule) counts() (starts, stops int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.starts, f.stops
+}
+
+func newManager() *module.Manager {
+	return module.NewManager(module.Deps{
+		Bus:     eventbus.New(0),
+		Store:   memstore.New(),
+		Secrets: secrets.Unavailable(errors.New("defectcheck: no secrets")),
+		Logger:  quiet(),
+	})
+}
+
+// checkStartGuard: the second Start must be refused *without touching the
+// module*. The wedge worked by letting the second Start run, stand up a second
+// listener and a second process, overwrite the references to the first, then
+// fail — so "the module was never asked to start again" is the property that
+// matters, not merely "an error came back".
+func checkStartGuard() error {
+	mgr := newManager()
+	mod := &fakeModule{name: "guarded", healthy: true}
+	if err := mgr.Register(mod); err != nil {
+		return err
+	}
+	ctx := context.Background()
+	if err := mgr.Start(ctx, "guarded"); err != nil {
+		return fmt.Errorf("first start: %w", err)
+	}
+
+	err := mgr.Start(ctx, "guarded")
+	if err == nil {
+		return errors.New("the second Start succeeded; it must be refused")
+	}
+	if !errors.Is(err, module.ErrAlreadyRunning) {
+		return fmt.Errorf("second start error = %v, want module.ErrAlreadyRunning", err)
+	}
+	if starts, _ := mod.counts(); starts != 1 {
+		return fmt.Errorf("the module was started %d times; the guard must refuse before touching it", starts)
+	}
+	// And the module is still running, not marked failed.
+	for _, info := range mgr.List() {
+		if info.Name == "guarded" && info.Status != module.StatusRunning {
+			return fmt.Errorf("status = %s after a refused start, want running", info.Status)
+		}
+	}
+	return nil
+}
+
+// checkStopAfterFailedStart: a module whose Start failed may still have left
+// something running, so Stop must actually call the module rather than
+// no-opping on the recorded status and answering {"status":"stopped"}.
+func checkStopAfterFailedStart() error {
+	mgr := newManager()
+	mod := &fakeModule{name: "halfdead", startErr: errors.New("failed partway")}
+	if err := mgr.Register(mod); err != nil {
+		return err
+	}
+	ctx := context.Background()
+	if err := mgr.Start(ctx, "halfdead"); err == nil {
+		return errors.New("expected the start to fail")
+	}
+	if err := mgr.Stop(ctx, "halfdead"); err != nil {
+		return fmt.Errorf("stop: %w", err)
+	}
+	if _, stops := mod.counts(); stops != 1 {
+		return fmt.Errorf("Stop called the module %d times; a failed start must still be stoppable", stops)
+	}
+	// A module that was never started still stops as a no-op.
+	mgr2 := newManager()
+	never := &fakeModule{name: "never"}
+	if err := mgr2.Register(never); err != nil {
+		return err
+	}
+	if err := mgr2.Stop(ctx, "never"); err != nil {
+		return fmt.Errorf("stopping a never-started module: %w", err)
+	}
+	if _, stops := never.counts(); stops != 0 {
+		return fmt.Errorf("a never-started module was stopped %d times", stops)
+	}
+	return nil
+}
+
+// ------------------------------------------------------------------ KB-18
+
+func checkModuleIDValidation() error {
+	bad := []string{"a.b", ".leading", "UPPER", "", "has space", "trailing.", "1starts-with-digit"}
+	for _, name := range bad {
+		if err := module.ValidName(name); err == nil {
+			return fmt.Errorf("module id %q was accepted; it would change what a topic or secret prefix means", name)
+		}
+		mgr := newManager()
+		if err := mgr.Register(&fakeModule{name: name}); err == nil {
+			return fmt.Errorf("Register accepted the module id %q", name)
+		}
+	}
+	for _, name := range []string{"echo", "notepadpp", "ai", "some-module", "m2"} {
+		if err := module.ValidName(name); err != nil {
+			return fmt.Errorf("module id %q was refused but is legitimate: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// ------------------------------------------------------------------ KB-5
+
+func checkEchoNotDefault() error {
+	defer restoreEnv("NEXUSCORE_MODULES")()
+	os.Unsetenv("NEXUSCORE_MODULES")
+
+	cfg, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	for _, spec := range cfg.Modules {
+		if spec.Name == "echo" {
+			return errors.New("echo is still registered by default; it doubles every event in every deployment that never edited its config")
+		}
+	}
+	if len(cfg.Modules) != 0 {
+		return fmt.Errorf("the default module list is %d entries, want none", len(cfg.Modules))
+	}
+	return nil
+}
+
+func checkEmptyModulesMeansNone() error {
+	defer restoreEnv("NEXUSCORE_MODULES")()
+
+	for _, raw := range []string{"", " ", ",", "none", "NONE"} {
+		os.Setenv("NEXUSCORE_MODULES", raw)
+		cfg, err := loadConfig()
+		if err != nil {
+			return fmt.Errorf("NEXUSCORE_MODULES=%q: %w", raw, err)
+		}
+		if len(cfg.Modules) != 0 {
+			return fmt.Errorf("NEXUSCORE_MODULES=%q registered %d modules, want none", raw, len(cfg.Modules))
+		}
+	}
+	// And a real list still works.
+	os.Setenv("NEXUSCORE_MODULES", "echo")
+	cfg, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	if len(cfg.Modules) != 1 || cfg.Modules[0].Name != "echo" {
+		return fmt.Errorf("NEXUSCORE_MODULES=echo gave %+v", cfg.Modules)
+	}
+	return nil
+}
+
+func checkMemstoreBounded() error {
+	st := memstore.NewWithMaxEvents(100)
+	ctx := context.Background()
+	for i := 0; i < 500; i++ {
+		if err := st.SaveEvent(ctx, eventbus.Event{
+			ID: fmt.Sprintf("e-%d", i), Topic: "t", CreatedAt: time.Now().UTC().Add(time.Duration(i) * time.Millisecond),
+		}); err != nil {
+			return err
+		}
+	}
+	got, err := st.ListEvents(ctx, 0)
+	if err != nil {
+		return err
+	}
+	if len(got) != 100 {
+		return fmt.Errorf("memstore holds %d events with a cap of 100", len(got))
+	}
+	if st.Evicted() != 400 {
+		return fmt.Errorf("Evicted() = %d, want 400", st.Evicted())
+	}
+	// The newest survive, which is what a history is for.
+	if got[0].ID != "e-499" {
+		return fmt.Errorf("newest event is %q, want e-499", got[0].ID)
+	}
+	// Unbounded is still available for anything that wants it.
+	un := memstore.NewWithMaxEvents(0)
+	for i := 0; i < 200; i++ {
+		_ = un.SaveEvent(ctx, eventbus.Event{ID: fmt.Sprintf("u-%d", i), Topic: "t"})
+	}
+	if all, _ := un.ListEvents(ctx, 0); len(all) != 200 {
+		return fmt.Errorf("unbounded memstore held %d of 200", len(all))
+	}
+	return nil
+}
+
+// ------------------------------------------------------------------ KB-8
+
+// checkDropObservable: the drop itself is by design. Being unable to tell it
+// happened was the defect.
+func checkDropObservable() error {
+	var logged bytes.Buffer
+	bus := eventbus.New(4)
+	bus.SetLogger(slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelWarn})))
+
+	sub := bus.Subscribe("*") // never drained
+	defer bus.Unsubscribe(sub)
+
+	for i := 0; i < 50; i++ {
+		bus.Publish(context.Background(), eventbus.Event{ID: fmt.Sprintf("d-%d", i), Topic: "flood"})
+	}
+
+	if sub.Dropped() != 46 {
+		return fmt.Errorf("Subscription.Dropped() = %d, want 46 (50 published, 4 buffered)", sub.Dropped())
+	}
+	if bus.Dropped() != 46 {
+		return fmt.Errorf("Bus.Dropped() = %d, want 46", bus.Dropped())
+	}
+	stats := bus.Stats()
+	if len(stats) != 1 || stats[0].Dropped != 46 || stats[0].Capacity != 4 {
+		return fmt.Errorf("Stats() = %+v, want one subscriber with 46 dropped and capacity 4", stats)
+	}
+	if !strings.Contains(logged.String(), "dropped an event") {
+		return errors.New("nothing was logged; the drop is still silent")
+	}
+	return nil
+}
+
+// checkBusStillDrops: the *policy* is unchanged and deliberately so. If this
+// ever fails, someone made Publish block, and every publisher is now hostage
+// to the slowest subscriber.
+func checkBusStillDrops() error {
+	bus := eventbus.New(4)
+	sub := bus.Subscribe("*")
+	defer bus.Unsubscribe(sub)
+
+	done := make(chan struct{})
+	go func() {
+		for i := 0; i < 100; i++ {
+			bus.Publish(context.Background(), eventbus.Event{ID: "x", Topic: "flood"})
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		return errors.New("Publish blocked on a full subscriber — the bus now stalls publishers")
+	}
+	if sub.Dropped() == 0 {
+		return errors.New("nothing was dropped into a 4-event buffer after 100 publishes; the policy changed")
+	}
+	return nil
+}
+
+// ------------------------------------------------------------------ KB-6
+
+// checkStreamsCloseable: an SSE handler must return when the server says
+// shutdown, rather than only when the client goes away. Before, it watched the
+// request context alone, so http.Server.Shutdown waited for it and burned the
+// whole budget.
+func checkStreamsCloseable() error {
+	srv, _ := testServer(nil, nil)
+	handler := srv.Handler()
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/events/stream", nil)
+
+	returned := make(chan struct{})
+	go func() {
+		handler.ServeHTTP(rec, req)
+		close(returned)
+	}()
+
+	// Wait until the stream has registered itself.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if srv.OpenStreams() == 1 {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if srv.OpenStreams() != 1 {
+		return errors.New("the stream never registered itself for shutdown")
+	}
+
+	if n := srv.CloseStreams(); n != 1 {
+		return fmt.Errorf("CloseStreams() = %d, want 1", n)
+	}
+	select {
+	case <-returned:
+	case <-time.After(2 * time.Second):
+		return errors.New("the SSE handler did not return after CloseStreams; shutdown would still wait for it")
+	}
+	return nil
+}
+
+// ------------------------------------------------------------------ KB-13
+
+// checkStartRouteContext: the route must hand the module a context that
+// outlives the HTTP response. The module records the ctx it was given; after
+// the response is written, that ctx must still be live.
+func checkStartRouteContext() error {
+	base, cancelBase := context.WithCancel(context.Background())
+	defer cancelBase()
+
+	mgr := newManager()
+	rec := &ctxRecordingModule{name: "ctxmod"}
+	if err := mgr.Register(rec); err != nil {
+		return err
+	}
+	srv, _ := testServer(mgr, base)
+
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/modules/ctxmod/start", nil))
+	if w.Code != http.StatusOK {
+		return fmt.Errorf("start route returned %d: %s", w.Code, w.Body.String())
+	}
+
+	got := rec.ctx()
+	if got == nil {
+		return errors.New("the module was never started")
+	}
+	// The response has been written. A request-scoped context would be done.
+	select {
+	case <-got.Done():
+		return errors.New("the context handed to Module.Start is already cancelled after the response — " +
+			"an in-process module deriving work from it would be dead on arrival")
+	default:
+	}
+	// And it is the process-lifetime one, so shutdown still reaches the module.
+	cancelBase()
+	select {
+	case <-got.Done():
+	case <-time.After(time.Second):
+		return errors.New("cancelling the base context did not reach the module; it is not the process-lifetime one")
+	}
+	return nil
+}
+
+type ctxRecordingModule struct {
+	name string
+	mu   sync.Mutex
+	got  context.Context
+}
+
+func (c *ctxRecordingModule) Name() string { return c.name }
+func (c *ctxRecordingModule) Start(ctx context.Context, _ module.Deps) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.got = ctx
+	return nil
+}
+func (c *ctxRecordingModule) Stop(context.Context) error { return nil }
+func (c *ctxRecordingModule) ctx() context.Context {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.got
+}
+
+// ------------------------------------------------------------------ KB-3
+
+// checkHealthPolling: a module that is running but not working must stop being
+// reported as "running". Before, status was set once when Start returned nil
+// and never looked at again.
+func checkHealthPolling() error {
+	mgr := newManager()
+	mod := &fakeModule{name: "watcher", healthy: true}
+	if err := mgr.Register(mod); err != nil {
+		return err
+	}
+	ctx := context.Background()
+	if err := mgr.Start(ctx, "watcher"); err != nil {
+		return err
+	}
+
+	if n := mgr.CheckHealth(ctx); n != 1 {
+		return fmt.Errorf("CheckHealth asked %d modules, want 1", n)
+	}
+	if s := statusOf(mgr, "watcher"); s != module.StatusRunning {
+		return fmt.Errorf("a healthy module is %s, want running", s)
+	}
+
+	// The folder goes away underneath it.
+	mod.mu.Lock()
+	mod.healthy = false
+	mod.mu.Unlock()
+
+	mgr.CheckHealth(ctx)
+	if s := statusOf(mgr, "watcher"); s != module.StatusUnhealthy {
+		return fmt.Errorf("an unhealthy module is reported %s, want unhealthy", s)
+	}
+	var reported string
+	for _, info := range mgr.List() {
+		if info.Name == "watcher" {
+			reported = info.HealthCheckedAt
+		}
+	}
+	if reported == "" {
+		return errors.New("nothing records when health was last checked")
+	}
+
+	// And it comes back.
+	mod.mu.Lock()
+	mod.healthy = true
+	mod.mu.Unlock()
+	mgr.CheckHealth(ctx)
+	if s := statusOf(mgr, "watcher"); s != module.StatusRunning {
+		return fmt.Errorf("a recovered module is %s, want running", s)
+	}
+
+	// A module that does not answer health is left alone rather than guessed at.
+	mgr2 := newManager()
+	silent := &noHealthModule{name: "silent"}
+	if err := mgr2.Register(silent); err != nil {
+		return err
+	}
+	if err := mgr2.Start(ctx, "silent"); err != nil {
+		return err
+	}
+	if n := mgr2.CheckHealth(ctx); n != 0 {
+		return fmt.Errorf("CheckHealth asked %d modules that cannot answer", n)
+	}
+	if s := statusOf(mgr2, "silent"); s != module.StatusRunning {
+		return fmt.Errorf("a module with no health check is %s, want running", s)
+	}
+	return nil
+}
+
+type noHealthModule struct{ name string }
+
+func (n *noHealthModule) Name() string                             { return n.name }
+func (n *noHealthModule) Start(context.Context, module.Deps) error { return nil }
+func (n *noHealthModule) Stop(context.Context) error               { return nil }
+
+func statusOf(mgr *module.Manager, name string) module.Status {
+	for _, info := range mgr.List() {
+		if info.Name == name {
+			return info.Status
+		}
+	}
+	return ""
+}
+
+// ------------------------------------------------------------------ KB-1
+
+// checkRulesAPI: the whole point. A rule created over HTTP must be live
+// immediately — no restart, no polling window — and must actually fire.
+func checkRulesAPI() error {
+	bus := eventbus.New(64)
+	st := memstore.New()
+	engine, err := rules.New(rules.Config{Bus: bus, Store: st, Events: st, Logger: quiet()})
+	if err != nil {
+		return err
+	}
+	defer engine.Close()
+
+	srv := api.New(bus, st, newManager(), secrets.Unavailable(errors.New("none")), api.Config{
+		CORSOrigins: "*", Rules: st, RuleEngine: engine,
+	}, quiet())
+	h := srv.Handler()
+
+	seen := bus.Subscribe("module.ai.completion_request")
+	defer bus.Unsubscribe(seen)
+
+	// Empty to begin with.
+	if body, code := doJSON(h, http.MethodGet, "/api/v1/rules", ""); code != 200 || strings.TrimSpace(body) != "[]" {
+		return fmt.Errorf("GET /api/v1/rules = %d %s, want 200 []", code, body)
+	}
+
+	// Create.
+	body, code := doJSON(h, http.MethodPost, "/api/v1/rules", `{
+		"name":"from the api","topic":"webhook.github","field":"action","equals":"opened",
+		"action":{"kind":"publish","topic":"module.ai.completion_request"}}`)
+	if code != http.StatusCreated {
+		return fmt.Errorf("POST /api/v1/rules = %d %s, want 201", code, body)
+	}
+	var created rules.Rule
+	if err := json.Unmarshal([]byte(body), &created); err != nil {
+		return fmt.Errorf("decoding the created rule: %w", err)
+	}
+	if created.ID == "" || !created.Enabled {
+		return fmt.Errorf("created rule is %+v; want an id and enabled by default", created)
+	}
+
+	// Live immediately — this is what Reload-on-write buys.
+	bus.Publish(context.Background(), eventbus.Event{
+		ID: "hook-1", Topic: "webhook.github", Payload: []byte(`{"action":"opened"}`),
+	})
+	if err := awaitEvent(seen, 2*time.Second); err != nil {
+		return fmt.Errorf("a rule created over HTTP did not fire: %w", err)
+	}
+
+	// Invalid rules are refused with the reason, not accepted and ignored.
+	if body, code := doJSON(h, http.MethodPost, "/api/v1/rules", `{"topic":"x"}`); code != http.StatusBadRequest {
+		return fmt.Errorf("a rule with no action = %d %s, want 400", code, body)
+	}
+	if body, code := doJSON(h, http.MethodPost, "/api/v1/rules", `{"nonsense":true}`); code != http.StatusBadRequest {
+		return fmt.Errorf("an unknown field = %d %s, want 400", code, body)
+	}
+
+	// Update: disabling through the API takes it out of the live set.
+	body, code = doJSON(h, http.MethodPut, "/api/v1/rules/"+created.ID, `{
+		"name":"paused","topic":"webhook.github","field":"action","equals":"opened","enabled":false,
+		"action":{"kind":"publish","topic":"module.ai.completion_request"}}`)
+	if code != http.StatusOK {
+		return fmt.Errorf("PUT /api/v1/rules/{id} = %d %s, want 200", code, body)
+	}
+	drain(seen)
+	bus.Publish(context.Background(), eventbus.Event{
+		ID: "hook-2", Topic: "webhook.github", Payload: []byte(`{"action":"opened"}`),
+	})
+	if err := awaitEvent(seen, 200*time.Millisecond); err == nil {
+		return errors.New("a rule disabled over HTTP still fired")
+	}
+
+	// Update of something absent is 404, not a silent insert.
+	if _, code := doJSON(h, http.MethodPut, "/api/v1/rules/nope", `{
+		"topic":"x","action":{"kind":"publish","topic":"y"}}`); code != http.StatusNotFound {
+		return fmt.Errorf("PUT on a missing rule = %d, want 404", code)
+	}
+
+	// Delete, and it is gone from the live set and the store.
+	if _, code := doJSON(h, http.MethodDelete, "/api/v1/rules/"+created.ID, ""); code != http.StatusNoContent {
+		return fmt.Errorf("DELETE /api/v1/rules/{id} = %d, want 204", code)
+	}
+	if _, code := doJSON(h, http.MethodDelete, "/api/v1/rules/"+created.ID, ""); code != http.StatusNoContent {
+		return errors.New("DELETE is not idempotent")
+	}
+	if body, _ := doJSON(h, http.MethodGet, "/api/v1/rules", ""); strings.Contains(body, created.ID) {
+		return errors.New("the deleted rule is still listed")
+	}
+	if len(engine.Rules()) != 0 {
+		return fmt.Errorf("the engine still holds %d rules after the delete", len(engine.Rules()))
+	}
+
+	// With the engine off, the routes say how to turn it on rather than 404.
+	off := api.New(bus, st, newManager(), secrets.Unavailable(errors.New("none")), api.Config{CORSOrigins: "*"}, quiet())
+	if body, code := doJSON(off.Handler(), http.MethodGet, "/api/v1/rules", ""); code != http.StatusServiceUnavailable ||
+		!strings.Contains(body, "NEXUSCORE_RULES_ENABLED") {
+		return fmt.Errorf("rules routes with the engine off = %d %s; want 503 naming NEXUSCORE_RULES_ENABLED", code, body)
+	}
+	return nil
+}
+
+// ------------------------------------------------------------------ KB-2
+
+func checkRateLimit() error {
+	bus := eventbus.New(256)
+	st := memstore.New()
+	if _, err := st.CreateRule(context.Background(), rules.Rule{
+		Topic: "in.*", Action: rules.Action{Kind: rules.ActionPublish, Topic: "out.topic"}, Enabled: true,
+	}); err != nil {
+		return err
+	}
+	engine, err := rules.New(rules.Config{
+		Bus: bus, Store: st, Events: st, Logger: quiet(), MaxActionsPerMinute: 5,
+	})
+	if err != nil {
+		return err
+	}
+	defer engine.Close()
+
+	out := bus.Subscribe("out.topic")
+	defer bus.Unsubscribe(out)
+
+	for i := 0; i < 40; i++ {
+		bus.Publish(context.Background(), eventbus.Event{ID: fmt.Sprintf("r-%d", i), Topic: "in.thing"})
+	}
+	time.Sleep(300 * time.Millisecond)
+
+	b := engine.Budget()
+	if b.Actions != 5 {
+		return fmt.Errorf("the engine took %d actions with a limit of 5/minute", b.Actions)
+	}
+	if b.Refused < 30 {
+		return fmt.Errorf("Refused = %d; the rest of the burst should have been refused, not queued", b.Refused)
+	}
+	if got := countBuffered(out); got != 5 {
+		return fmt.Errorf("%d events reached the action topic, want 5", got)
+	}
+	// A refused action is dropped, not deferred: nothing more arrives later.
+	time.Sleep(300 * time.Millisecond)
+	if got := countBuffered(out); got != 0 {
+		return fmt.Errorf("%d more events arrived after the burst; refused actions are being queued", got)
+	}
+	return nil
+}
+
+func checkTotalCeiling() error {
+	bus := eventbus.New(256)
+	st := memstore.New()
+	if _, err := st.CreateRule(context.Background(), rules.Rule{
+		Topic: "in.*", Action: rules.Action{Kind: rules.ActionPublish, Topic: "out.topic"}, Enabled: true,
+	}); err != nil {
+		return err
+	}
+	// Per-minute unlimited, total capped: the case a folder restore produces.
+	engine, err := rules.New(rules.Config{
+		Bus: bus, Store: st, Events: st, Logger: quiet(),
+		MaxActionsPerMinute: -1, MaxActionsTotal: 3,
+	})
+	if err != nil {
+		return err
+	}
+	defer engine.Close()
+
+	for i := 0; i < 50; i++ {
+		bus.Publish(context.Background(), eventbus.Event{ID: fmt.Sprintf("t-%d", i), Topic: "in.thing"})
+	}
+	time.Sleep(300 * time.Millisecond)
+
+	b := engine.Budget()
+	if b.Actions != 3 {
+		return fmt.Errorf("the engine took %d actions with a total ceiling of 3", b.Actions)
+	}
+	if b.MaxActionsPerMinute != 0 {
+		return fmt.Errorf("MaxActionsPerMinute = %d, want 0 (explicitly unlimited)", b.MaxActionsPerMinute)
+	}
+	return nil
+}
+
+// ------------------------------------------------------------------ KB-21
+
+func checkOversizedBody() error {
+	srv, _ := testServer(nil, nil)
+	big := `{"value":"` + strings.Repeat("x", 70<<10) + `"}`
+	body, code := doJSON(srv.Handler(), http.MethodPut, "/api/v1/secrets/some.key", big)
+	if code != http.StatusBadRequest {
+		return fmt.Errorf("an oversized body = %d, want 400", code)
+	}
+	if !strings.Contains(body, "too large") {
+		return fmt.Errorf("an oversized body is reported as %q; it should say it was too large", strings.TrimSpace(body))
+	}
+	// A genuinely malformed body still reports as malformed.
+	body, code = doJSON(srv.Handler(), http.MethodPut, "/api/v1/secrets/some.key", `{"value":`)
+	if code != http.StatusBadRequest || !strings.Contains(body, "invalid JSON") {
+		return fmt.Errorf("a malformed body = %d %q, want 400 invalid JSON", code, strings.TrimSpace(body))
+	}
+	return nil
+}
+
+func checkSinglePrefix() error {
+	defer restoreEnv("NEXUSCORE_ADMIN_TOKEN", "NEXUSCORE_WEBHOOK_SECRET")()
+	os.Setenv("NEXUSCORE_WEBHOOK_SECRET", "s")
+	os.Unsetenv("NEXUSCORE_ADMIN_TOKEN")
+
+	_, err := config.Load()
+	if err == nil {
+		return errors.New("a missing admin token was accepted")
+	}
+	if strings.Count(err.Error(), "config: ") != 1 {
+		return fmt.Errorf("the error is prefixed more than once: %q", err.Error())
+	}
+	return nil
+}
+
+// ------------------------------------------------------------------ still open
+
+// checkOverlapUnchecked: nothing in Core compares module folder paths, so two
+// watchers can be pointed at one folder and each will announce the other's
+// writes. Asserted as still-true so the register does not claim otherwise.
+func checkOverlapUnchecked() error {
+	defer restoreEnv("NEXUSCORE_MODULES", "NEXUSCORE_OBSIDIAN_VAULT_PATH", "NEXUSCORE_NOTEPADPP_FOLDER_PATH")()
+	os.Setenv("NEXUSCORE_MODULES", "obsidian,notepadpp")
+	os.Setenv("NEXUSCORE_MODULE_OBSIDIAN_ADDR", "127.0.0.1:1")
+	os.Setenv("NEXUSCORE_MODULE_NOTEPADPP_ADDR", "127.0.0.1:2")
+	os.Setenv("NEXUSCORE_OBSIDIAN_VAULT_PATH", "/tmp/shared-folder")
+	os.Setenv("NEXUSCORE_NOTEPADPP_FOLDER_PATH", "/tmp/shared-folder")
+	defer func() {
+		os.Unsetenv("NEXUSCORE_MODULE_OBSIDIAN_ADDR")
+		os.Unsetenv("NEXUSCORE_MODULE_NOTEPADPP_ADDR")
+	}()
+
+	if _, err := loadConfig(); err != nil {
+		return fmt.Errorf("configuration failed for an unrelated reason: %w", err)
+	}
+	// No error: two modules pointed at one folder is accepted. Still open.
+	return nil
+}
+
+// checkWebhookNeedsToken: the HMAC signature exists so an untrusted caller can
+// prove a payload without holding an admin credential, and the route still
+// requires both. Asserted as still-true; it is a decision, not an oversight,
+// and until it is decided the register must not claim it is fixed.
+func checkWebhookNeedsToken() error {
+	mw := auth.Middleware("the-token", func(r *http.Request) bool {
+		return r.Method == http.MethodOptions || r.URL.Path == "/healthz"
+	})
+	h := mw(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/github", strings.NewReader("{}")))
+	if rec.Code != http.StatusUnauthorized {
+		return fmt.Errorf("an unauthenticated webhook now returns %d; if the route was deliberately "+
+			"exempted, KB-12 is resolved and this check should say so", rec.Code)
+	}
+	return nil
+}
+
+// ------------------------------------------------------------------ helpers
+
+func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
+
+func loadConfig() (config.Config, error) {
+	defer restoreEnv("NEXUSCORE_WEBHOOK_SECRET", "NEXUSCORE_ADMIN_TOKEN")()
+	os.Setenv("NEXUSCORE_WEBHOOK_SECRET", "s")
+	os.Setenv("NEXUSCORE_ADMIN_TOKEN", "t")
+	return config.Load()
+}
+
+// testServer builds an api.Server over real infrastructure. mgr and baseCtx
+// may be nil.
+func testServer(mgr *module.Manager, baseCtx context.Context) (*api.Server, *memstore.Store) {
+	if mgr == nil {
+		mgr = newManager()
+	}
+	st := memstore.New()
+	return api.New(eventbus.New(16), st, mgr, secrets.Unavailable(errors.New("defectcheck: no secrets")),
+		api.Config{CORSOrigins: "*", BaseContext: baseCtx}, quiet()), st
+}
+
+func doJSON(h http.Handler, method, path, body string) (string, int) {
+	var r io.Reader
+	if body != "" {
+		r = strings.NewReader(body)
+	}
+	req := httptest.NewRequest(method, path, r)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec.Body.String(), rec.Code
+}
+
+func awaitEvent(sub eventbus.Subscription, within time.Duration) error {
+	select {
+	case evt, ok := <-sub.C():
+		if !ok {
+			return errors.New("subscription closed")
+		}
+		_ = evt
+		return nil
+	case <-time.After(within):
+		return fmt.Errorf("no event within %s", within)
+	}
+}
+
+func drain(sub eventbus.Subscription) {
+	for {
+		select {
+		case <-sub.C():
+		default:
+			return
+		}
+	}
+}
+
+func countBuffered(sub eventbus.Subscription) int {
+	n := 0
+	for {
+		select {
+		case <-sub.C():
+			n++
+		default:
+			return n
+		}
+	}
+}
+
+// restoreEnv snapshots the named variables and returns a function that puts
+// them back, so one check's environment cannot leak into the next.
+func restoreEnv(keys ...string) func() {
+	type saved struct {
+		val string
+		set bool
+	}
+	old := make(map[string]saved, len(keys))
+	for _, k := range keys {
+		v, ok := os.LookupEnv(k)
+		old[k] = saved{v, ok}
+	}
+	return func() {
+		for k, s := range old {
+			if s.set {
+				os.Setenv(k, s.val)
+			} else {
+				os.Unsetenv(k)
+			}
+		}
+	}
+}

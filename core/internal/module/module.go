@@ -6,9 +6,12 @@ package module
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"sync"
+	"time"
 
 	"nexuscore/core/internal/eventbus"
 	"nexuscore/core/internal/secrets"
@@ -17,20 +20,28 @@ import (
 
 // Module is the interface every NexusCore module implements — both the
 // in-process echomodule this batch ships, and (once the gRPC contract in
-// proto/module.proto is wired in — see the consolidated architecture doc
-// §4/§11) a thin local proxy standing in for an out-of-process module
+// proto/module.proto is wired in — see docs/ARCHITECTURE.md §4 and §11) a thin local proxy standing in for an out-of-process module
 // written in Go, C++, or C#.
 type Module interface {
 	// Name returns the module's unique id, e.g. "echo", "discord". This
 	// is the module_id namespacing key used throughout the rest of the
-	// system (secrets keys, module_records rows — see the consolidated
-	// architecture doc §7 and §9).
+	// system (secrets keys, module_records rows — see docs/ARCHITECTURE.md
+	// §7 and §9).
 	Name() string
 
 	// Start is called once, at Core startup, after every module for this
 	// run has been registered. It should return once the module is
 	// ready — a long-running module spawns its own goroutines and
 	// returns promptly, rather than blocking Start itself.
+	//
+	// ctx bounds *starting up*, not the module's lifetime. It is a
+	// process-lifetime context today from both callers (main.go and the
+	// admin start route), but a module must not assume that: derive
+	// anything long-lived from context.Background() and cancel it in
+	// Stop, which is what every out-of-process module does. Deriving a
+	// watch loop from this ctx is how an in-process module ends up
+	// reporting "running" while doing nothing — see docs/KNOWN_BUGS.md
+	// KB-13, which is exactly this mistake made once already.
 	Start(ctx context.Context, deps Deps) error
 
 	// Stop is called once, at Core shutdown, and should release
@@ -59,7 +70,32 @@ const (
 	StatusRunning    Status = "running"
 	StatusStopped    Status = "stopped"
 	StatusFailed     Status = "failed"
+
+	// StatusUnhealthy is "started, still running, and not working" — the
+	// module's own HealthCheck says no. It is deliberately distinct from
+	// StatusFailed (never got going) and from StatusRunning (Start returned
+	// nil), because those two used to be the only answers available and a
+	// dead Gateway or an unmounted folder looked exactly like a healthy
+	// module. See Manager.StartHealthPolling.
+	StatusUnhealthy Status = "unhealthy"
 )
+
+// HealthChecker is implemented by a module that can be asked whether it is
+// actually working, as opposed to merely started. It is an optional interface
+// rather than a Module method on purpose: adding a method to Module would
+// force every in-process module to answer a question it may have no way to
+// answer, and the honest default for such a module is "don't ask me" rather
+// than a hardcoded true.
+//
+// Every out-of-process module answers it — grpcmodule.Proxy implements this by
+// calling the module's HealthCheck RPC — so in practice this covers everything
+// except echomodule.
+type HealthChecker interface {
+	// HealthCheck reports whether the module is working right now. An error
+	// means the question could not be asked (the module is unreachable),
+	// which the Manager treats the same as unhealthy but reports differently.
+	HealthCheck(ctx context.Context) (bool, error)
+}
 
 // Info is the read-only snapshot returned by Manager.List, and what GET
 // /api/v1/modules serializes.
@@ -67,12 +103,26 @@ type Info struct {
 	Name   string `json:"name"`
 	Status Status `json:"status"`
 	Error  string `json:"error,omitempty"`
+
+	// HealthCheckedAt is when the Manager last asked this module whether it
+	// was working, RFC3339, or empty if it never has (health polling off, or
+	// the module does not implement HealthChecker). Additive field: a client
+	// that does not know about it is unaffected.
+	HealthCheckedAt string `json:"health_checked_at,omitempty"`
 }
 
 type entry struct {
 	mod    Module
 	status Status
 	err    error
+
+	// started records that Start was called and the module was not
+	// subsequently stopped. Stop acts on this rather than on status,
+	// because a module whose Start failed partway may still have left a
+	// process running — the case that used to make Stop a no-op lie.
+	started bool
+
+	healthAt time.Time
 }
 
 // Manager owns every registered Module's lifecycle.
@@ -82,14 +132,52 @@ type Manager struct {
 	mu      sync.RWMutex
 	entries map[string]*entry
 	order   []string // registration order, so List() output is stable
+
+	pollOnce sync.Once
+	pollStop chan struct{}
+	pollDone chan struct{}
 }
 
 // NewManager creates a Manager that hands deps to every module it starts.
 func NewManager(deps Deps) *Manager {
 	return &Manager{
-		deps:    deps,
-		entries: make(map[string]*entry),
+		deps:     deps,
+		entries:  make(map[string]*entry),
+		pollStop: make(chan struct{}),
+		pollDone: make(chan struct{}),
 	}
+}
+
+// nameRE is the shape a module id must have. Lowercase letters, digits and
+// hyphens, starting with a letter.
+//
+// It matters because the id is not just a label: it is interpolated into
+// environment variable names (NEXUSCORE_MODULE_<NAME>_COMMAND), event topic
+// prefixes (module.<id>.), and secret key prefixes (<id>.). A dot in an id
+// would silently redraw the topic namespace it is meant to scope — "a.b"
+// publishing "module.a.b.thing" is indistinguishable from module "a"
+// publishing "b.thing" — and an empty or leading-dot id produces keys that do
+// not mean what they look like. The id is operator-supplied through
+// NEXUSCORE_MODULES, so "nobody would do that" is not a guarantee.
+var nameRE = regexp.MustCompile(`^[a-z][a-z0-9-]{0,63}$`)
+
+// ValidName reports whether name is a usable module id, with an error naming
+// what is wrong when it is not. Called from config (so a bad id is a boot
+// error naming the setting) and from Register (so no other path can slip one
+// past).
+func ValidName(name string) error {
+	if name == "" {
+		return fmt.Errorf("module: id is empty")
+	}
+	if !nameRE.MatchString(name) {
+		return fmt.Errorf(
+			"module: id %q is not usable: it must be 1-64 characters of lowercase "+
+				"letters, digits and hyphens, starting with a letter. The id becomes an "+
+				"environment variable name, an event topic prefix (module.%s.) and a "+
+				"secret key prefix (%s.), so a dot or an uppercase letter would change "+
+				"what those mean", name, name, name)
+	}
+	return nil
 }
 
 // Register adds mod to the Manager. It does not start mod — call
@@ -100,8 +188,8 @@ func (m *Manager) Register(mod Module) error {
 	defer m.mu.Unlock()
 
 	name := mod.Name()
-	if name == "" {
-		return fmt.Errorf("module: refusing to register a module with an empty Name()")
+	if err := ValidName(name); err != nil {
+		return err
 	}
 	if _, exists := m.entries[name]; exists {
 		return fmt.Errorf("module: %q is already registered", name)
@@ -115,7 +203,7 @@ func (m *Manager) Register(mod Module) error {
 // module fails to start, StartAll records the failure on that module's
 // status and continues starting the rest — one broken module shouldn't
 // take the whole Core down at startup, matching the isolation principle
-// the rest of this system is built around (see docs/architecture-review.md
+// the rest of this system is built around (see docs/ARCHITECTURE.md
 // problem #1).
 func (m *Manager) StartAll(ctx context.Context) error {
 	m.mu.RLock()
@@ -134,20 +222,45 @@ func (m *Manager) StartAll(ctx context.Context) error {
 	return nil
 }
 
+// ErrAlreadyRunning is returned by Start when the module is already running.
+// It is its own error so the admin route can answer 409 Conflict rather than
+// 500 — the request was understood and refused, not broken.
+var ErrAlreadyRunning = errors.New("module: already running")
+
 // Start starts a single already-registered module by name.
+//
+// Starting a module that is already running is **refused**, not attempted.
+// Without this guard the second Start stands up a second CoreService listener
+// and spawns a second process, overwrites the references to the first, then
+// fails (the running module answers "already started") — and the unwind kills
+// the second while leaking the first, leaving the module marked failed with
+// its original process still running and unreachable through the API. That was
+// docs/KNOWN_BUGS.md KB-13's sibling KB-4, and it had no recovery short of
+// restarting Core.
 func (m *Manager) Start(ctx context.Context, name string) error {
-	m.mu.RLock()
+	m.mu.Lock()
 	e, ok := m.entries[name]
-	m.mu.RUnlock()
 	if !ok {
+		m.mu.Unlock()
 		return fmt.Errorf("module: %q is not registered", name)
 	}
+	if e.status == StatusRunning || e.status == StatusUnhealthy {
+		m.mu.Unlock()
+		return fmt.Errorf("%w: %q is already %s; stop it first", ErrAlreadyRunning, name, e.status)
+	}
+	// Claim the start before releasing the lock, so two concurrent Starts
+	// cannot both get past the guard.
+	e.status = StatusRegistered
+	e.started = true
+	m.mu.Unlock()
 
 	err := e.mod.Start(ctx, m.deps)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err != nil {
+		// started stays true: a Start that failed partway may have left a
+		// process behind, and Stop is how it gets cleaned up.
 		e.status, e.err = StatusFailed, err
 		return fmt.Errorf("module: %q failed to start: %w", name, err)
 	}
@@ -156,23 +269,30 @@ func (m *Manager) Start(ctx context.Context, name string) error {
 }
 
 // Stop stops a single already-registered module by name, mirroring Start.
-// Stopping a module that isn't running is a no-op success — the caller
-// asked for it to be stopped and it is — matching the isNotRunning guard
-// StopAll already uses. On a stop error the module's status is left as-is
-// (it may well still be running) with the error recorded, the same way
-// StopAll treats a module that fails to stop cleanly.
+//
+// It acts on whether the module was ever **started**, not on its recorded
+// status. Guarding on status made Stop a no-op — returning
+// {"status":"stopped"} — for a module recorded as failed whose process was
+// still running, which is precisely the state a partly-failed Start leaves
+// behind and precisely when an operator needs Stop to work. Module.Stop is
+// required to be safe on a module that is not running (both echomodule and
+// grpcmodule.Proxy already are), so the worst case of calling it once too
+// often is that it does nothing.
+//
+// Stopping a module that was never started is still a no-op success — the
+// caller asked for it to be stopped and it is.
 func (m *Manager) Stop(ctx context.Context, name string) error {
 	m.mu.RLock()
 	e, ok := m.entries[name]
-	status := StatusRegistered
+	started := false
 	if ok {
-		status = e.status
+		started = e.started
 	}
 	m.mu.RUnlock()
 	if !ok {
 		return fmt.Errorf("module: %q is not registered", name)
 	}
-	if status != StatusRunning {
+	if !started {
 		return nil
 	}
 
@@ -184,7 +304,7 @@ func (m *Manager) Stop(ctx context.Context, name string) error {
 		e.err = err
 		return fmt.Errorf("module: %q failed to stop: %w", name, err)
 	}
-	e.status, e.err = StatusStopped, nil
+	e.status, e.err, e.started = StatusStopped, nil, false
 	return nil
 }
 
@@ -201,7 +321,10 @@ func (m *Manager) StopAll(ctx context.Context) error {
 		m.mu.RLock()
 		e, ok := m.entries[name]
 		m.mu.RUnlock()
-		if !ok || e.status != StatusRunning {
+		// Same rule as Stop: anything that was started gets stopped, even if
+		// its recorded status says it failed — that is the case where a
+		// process is most likely to have been left behind.
+		if !ok || !e.started {
 			continue
 		}
 
@@ -213,7 +336,7 @@ func (m *Manager) StopAll(ctx context.Context) error {
 			continue
 		}
 		m.mu.Lock()
-		e.status = StatusStopped
+		e.status, e.started = StatusStopped, false
 		m.mu.Unlock()
 	}
 	if len(failed) > 0 {
@@ -235,7 +358,139 @@ func (m *Manager) List() []Info {
 		if e.err != nil {
 			info.Error = e.err.Error()
 		}
+		if !e.healthAt.IsZero() {
+			info.HealthCheckedAt = e.healthAt.UTC().Format(time.RFC3339)
+		}
 		out = append(out, info)
 	}
 	return out
+}
+
+// DefaultHealthInterval is how often StartHealthPolling asks each module
+// whether it is working, when no other interval is given. Fast enough that a
+// dead Gateway or an unmounted folder shows up while someone is still looking
+// at the dashboard; slow enough that it is not itself a load.
+const DefaultHealthInterval = 15 * time.Second
+
+// healthTimeout bounds one HealthCheck call. A module that cannot answer in
+// this long is not working, whatever it would eventually have said.
+const healthTimeout = 5 * time.Second
+
+// StartHealthPolling asks every running module that implements HealthChecker
+// whether it is actually working, every interval, and moves it between
+// StatusRunning and StatusUnhealthy accordingly. It returns immediately; call
+// StopHealthPolling (or cancel ctx) to end it. Calling it twice is a no-op.
+//
+// This exists because "running" used to mean only "Start returned nil, once",
+// which is a memory rather than an observation: five modules implement
+// HealthCheck against real state — a live Gateway, a poll loop, a provider, a
+// watch loop plus a stat of the folder — and nothing in Core ever asked.
+// docs/KNOWN_BUGS.md KB-3.
+//
+// What it deliberately does not do is act on the answer. An unhealthy module
+// is reported, not restarted: restart policy needs a failure budget and a
+// definition of dead, and bolting it on here would make every transient blip
+// a restart. That is KB-15, and this is its prerequisite.
+func (m *Manager) StartHealthPolling(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = DefaultHealthInterval
+	}
+	m.pollOnce.Do(func() {
+		go func() {
+			defer close(m.pollDone)
+			t := time.NewTicker(interval)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-m.pollStop:
+					return
+				case <-t.C:
+					m.CheckHealth(ctx)
+				}
+			}
+		}()
+	})
+}
+
+// StopHealthPolling ends the poll loop started by StartHealthPolling and waits
+// for it to exit. Safe to call when polling was never started.
+func (m *Manager) StopHealthPolling() {
+	select {
+	case <-m.pollStop:
+		return // already stopped
+	default:
+	}
+	close(m.pollStop)
+	select {
+	case <-m.pollDone:
+	case <-time.After(healthTimeout + time.Second):
+		// The loop is inside a HealthCheck that is not coming back. Nothing
+		// useful to do but stop waiting; the process is going away anyway.
+	}
+}
+
+// CheckHealth runs one round of health checks immediately, and reports how
+// many modules were asked. Exported so a caller can force a round (a test, a
+// harness, or a future GET /api/v1/modules?refresh=1) rather than waiting for
+// the tick.
+func (m *Manager) CheckHealth(ctx context.Context) int {
+	m.mu.RLock()
+	type target struct {
+		name string
+		hc   HealthChecker
+	}
+	var targets []target
+	for _, name := range m.order {
+		e := m.entries[name]
+		if e.status != StatusRunning && e.status != StatusUnhealthy {
+			continue
+		}
+		hc, ok := e.mod.(HealthChecker)
+		if !ok {
+			continue
+		}
+		targets = append(targets, target{name: name, hc: hc})
+	}
+	m.mu.RUnlock()
+
+	for _, t := range targets {
+		callCtx, cancel := context.WithTimeout(ctx, healthTimeout)
+		healthy, err := t.hc.HealthCheck(callCtx)
+		cancel()
+
+		m.mu.Lock()
+		e, ok := m.entries[t.name]
+		if !ok {
+			m.mu.Unlock()
+			continue
+		}
+		// Do not overwrite a status that changed underneath us — a module
+		// stopped while its health check was in flight is stopped, not
+		// unhealthy.
+		if e.status != StatusRunning && e.status != StatusUnhealthy {
+			m.mu.Unlock()
+			continue
+		}
+		e.healthAt = time.Now()
+		switch {
+		case err != nil:
+			e.status = StatusUnhealthy
+			e.err = fmt.Errorf("health check failed: %w", err)
+		case !healthy:
+			e.status = StatusUnhealthy
+			e.err = errors.New("module reports it is not working")
+		default:
+			e.status = StatusRunning
+			e.err = nil
+		}
+		newStatus, newErr := e.status, e.err
+		m.mu.Unlock()
+
+		if m.deps.Logger != nil && newStatus == StatusUnhealthy {
+			m.deps.Logger.Warn("module: unhealthy", "module", t.name, "error", newErr)
+		}
+	}
+	return len(targets)
 }

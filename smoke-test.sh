@@ -33,6 +33,12 @@ export NEXUSCORE_LISTEN_ADDR=":8099"
 export NEXUSCORE_CORS_ORIGINS="*"
 export NEXUSCORE_SECRETS_KEY="$(openssl rand -base64 32)"
 export XDG_CONFIG_HOME="$TMP/cfg"          # keep the secrets file in TMP
+# echo is no longer registered by default (KB-5 — it doubled every event in
+# every deployment that never edited its config), so this asks for it by name.
+# The module start/stop checks below need something to start and stop.
+export NEXUSCORE_MODULES="echo"
+# The rule engine is off by default too; the rules routes are checked below.
+export NEXUSCORE_RULES_ENABLED=true
 "$BIN" >"$TMP/server.log" 2>&1 &
 SRV=$!
 trap 'kill $SRV 2>/dev/null; rm -rf "$TMP"' EXIT
@@ -62,6 +68,34 @@ echo "== modules =="
 check "stop echo -> 200"       200 -X POST -H "$AUTH" "$ADDR/api/v1/modules/echo/stop"
 check "start echo -> 200"      200 -X POST -H "$AUTH" "$ADDR/api/v1/modules/echo/start"
 check "unknown -> 500"         500 -X POST -H "$AUTH" "$ADDR/api/v1/modules/nope/start"
+
+echo "== modules: the start guard (KB-4) =="
+# Starting a module that is already running must be refused with 409, not
+# attempted. Attempting it used to stand up a second listener, fail, and leave
+# the module marked failed with its original process still running.
+check "start twice -> 409"     409 -X POST -H "$AUTH" "$ADDR/api/v1/modules/echo/start"
+check "still running -> 200"   200 -H "$AUTH" "$ADDR/api/v1/modules"
+if body -H "$AUTH" "$ADDR/api/v1/modules" | grep -q '"status":"running"'; then
+  echo "PASS  echo survived the refused start"; pass=$((pass+1))
+else
+  echo "FAIL  echo is no longer running after a refused start"; fail=$((fail+1))
+fi
+
+echo "== rules (KB-1) =="
+check "list rules -> 200"      200 -H "$AUTH" "$ADDR/api/v1/rules"
+check "budget -> 200"          200 -H "$AUTH" "$ADDR/api/v1/rules/budget"
+check "create rule -> 201"     201 -X POST -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"name":"smoke","topic":"webhook.smoke","action":{"kind":"publish","topic":"module.smoke.request"}}' \
+  "$ADDR/api/v1/rules"
+check "invalid rule -> 400"    400 -X POST -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"topic":"webhook.smoke"}' "$ADDR/api/v1/rules"
+RULE_ID="$(curl -s -H "$AUTH" "$ADDR/api/v1/rules" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p' | head -1)"
+if [ -n "$RULE_ID" ]; then
+  check "delete rule -> 204"   204 -X DELETE -H "$AUTH" "$ADDR/api/v1/rules/$RULE_ID"
+  check "delete again -> 204"  204 -X DELETE -H "$AUTH" "$ADDR/api/v1/rules/$RULE_ID"
+else
+  echo "FAIL  could not read back the created rule's id"; fail=$((fail+1))
+fi
 
 echo "== cors preflight (Plan C browser dashboard) =="
 # The web/ dashboard calls PUT/DELETE on the secrets routes with an

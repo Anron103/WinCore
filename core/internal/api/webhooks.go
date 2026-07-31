@@ -71,8 +71,8 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 // webhook secret and compares it to sig in constant time. A plain ==
 // comparison here would leak timing information an attacker could use to
 // forge a valid signature one byte at a time — see the security notes in
-// docs/architecture-review.md problem #7 and
-// docs/NexusCore_Consolidated_Architecture.md §10.
+// docs/ARCHITECTURE.md §10 and
+// docs/ARCHITECTURE.md §10.
 func (s *Server) verifySignature(body []byte, sig string) bool {
 	if sig == "" {
 		return false

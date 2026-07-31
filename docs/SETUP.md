@@ -28,12 +28,19 @@ have an **inbound** half (it acts on events published by someone else).
 
 | Module | Outbound — works today | Inbound — works today? |
 | --- | --- | --- |
-| `discord` | ✅ `module.discord.message_received` | ⚠️ `module.discord.send_request` — only from inside Core |
-| `telegram` | ✅ `module.telegram.message_received` | ⚠️ `module.telegram.send_request` — only from inside Core |
-| `obsidian` | ✅ `module.obsidian.note_changed` | ⚠️ `module.obsidian.write_request` — only from inside Core |
-| `notepadpp` | ✅ `module.notepadpp.file_changed` | ⚠️ `module.notepadpp.write_request` — only from inside Core |
-| `ai` | — (it has no outbound half of its own) | ⚠️ `module.ai.completion_request` — only from inside Core |
+| `discord` | ✅ `module.discord.message_received` | ✅ `module.discord.send_request` — via a rule |
+| `telegram` | ✅ `module.telegram.message_received` | ✅ `module.telegram.send_request` — via a rule |
+| `obsidian` | ✅ `module.obsidian.note_changed` | ✅ `module.obsidian.write_request` — via a rule |
+| `notepadpp` | ✅ `module.notepadpp.file_changed` | ✅ `module.notepadpp.write_request` — via a rule |
+| `ai` | — (it has no outbound half of its own) | ✅ `module.ai.completion_request` — via a rule |
 | `echo` | ✅ republishes everything as `echo.<topic>` | — |
+
+"Via a rule" means: turn the rule engine on with
+`NEXUSCORE_RULES_ENABLED=true`, then `POST /api/v1/rules` saying which incoming
+topic (and optionally which payload field) should produce which request topic.
+§13a has a worked example. Two things to know before you do: the engine is
+**off by default** on purpose, and it caps itself at 60 actions per minute by
+default — see below.
 
 **So what works end to end right now:** Core boots, every module starts,
 messages arriving in Discord and Telegram become events, changes in a watched
@@ -41,30 +48,61 @@ folder become events, all of it lands in the store, and all of it shows up live
 in the web dashboard. That is a real, useful observability pipeline and it works
 today.
 
-**What does not:** nothing in a running system can *publish* a request into a
-module's namespace, so you cannot make it send a Discord message, write a note,
-or ask the AI module for a completion. `CoreService.PublishEvent` refuses any
-topic outside the calling module's own `module.<its id>.` prefix, and the only
-HTTP publish route is `POST /api/v1/webhooks/{source}`, hard-wired to
-`webhook.<source>`. Verified — this is the whole gap in one exchange:
+**And now something can happen on a clock, not only in reaction to something.**
+`NEXUSCORE_SCHEDULER_ENABLED=true` turns on the scheduler: a row in the
+`schedules` table (a name and a cron expression) fires
+`scheduler.<name>.fired` on the bus, and a rule matching that topic turns it
+into any of the requests above. "Summarise yesterday's notes every morning at
+seven" is one schedule plus one rule. Two caveats before you build on it: there
+is **no schedules API**, so it needs `pgstore` — `memstore` starts empty at
+every boot, so a `memstore` Core with the scheduler on never fires anything —
+and a Core that is down when a schedule was due simply misses that firing,
+with no catch-up. §3 has the configuration and `TESTING.md` §15 the worked
+example.
+
+**What bridges the two halves:** a rule. `CoreService.PublishEvent` still
+refuses any topic outside the calling module's own `module.<its id>.` prefix —
+that boundary is intact — and the only HTTP publish route is still
+`POST /api/v1/webhooks/{source}`, hard-wired to `webhook.<source>`. The rule
+engine runs *inside* Core, so it is the one component that may legitimately
+turn one topic into another:
 
 ```console
+$ curl -s -X POST -H "$AUTH" -H 'Content-Type: application/json' -d '{
+    "name":"webhook -> notepadpp",
+    "topic":"webhook.notepadpp",
+    "action":{"kind":"publish","topic":"module.notepadpp.write_request"}}' \
+    $U/api/v1/rules
+{"id":"rule-1", ... ,"enabled":true}
+
 $ curl -s -X POST -H "$AUTH" -H "X-NexusCore-Signature: $SIG" \
     -d '{"path":"from-webhook.txt","content":"can a webhook drive a write?"}' \
-    http://127.0.0.1:8097/api/v1/webhooks/notepadpp
+    $U/api/v1/webhooks/notepadpp
 {"id":"63cf1065618ba2c0ee9aca761376507c","topic":"webhook.notepadpp"}
 
-$ ls /tmp/nx/npp3/        # no file was written, and none ever will be
-$
+$ ls /tmp/nx/npp3/
+from-webhook.txt
 ```
 
-The event landed on `webhook.notepadpp`. The module subscribes to
-`module.notepadpp.write_request`. Nothing bridges the two.
+**Three things to know before you switch it on.**
 
-`KNOWN_BUGS.md` **KB-1** has the three candidate fixes and the trade-off of
-each. Until one lands, treat the inbound halves as proven-but-unreachable: their
-check harnesses drive them from inside Core, which is why `./autotest.sh` passes
-while a deployment cannot use them.
+- **It is off by default.** A rule can publish onto *any* topic, which is a
+  capability nothing else in a running Core has. `NEXUSCORE_RULES_ENABLED=true`.
+- **It caps itself at 60 actions per minute.** One rule pointing a folder
+  watcher at `module.ai.completion_request` is otherwise an unbounded spend
+  path, and a folder restore is thousands of events. Tune with
+  `NEXUSCORE_RULES_MAX_ACTIONS_PER_MINUTE`; check
+  `GET /api/v1/rules/budget` when a rule stops firing. `KNOWN_BUGS.md` **KB-2**.
+- **With `memstore` (the default) rules do not survive a restart.** They are
+  configuration, and the in-memory store discards them with everything else.
+  Rules in production means `NEXUSCORE_DATABASE_URL` and
+  `deploy/migrations/0003_rules.sql`.
+
+**And one loop to avoid.** Do not write a rule answering
+`module.obsidian.note_changed` with a `module.notepadpp.write_request` while
+both modules watch the same folder — it runs forever, and the engine's
+chain-depth bound cannot stop it because the chain leaves the engine on every
+pass. `KNOWN_BUGS.md` **KB-9**.
 
 ---
 
@@ -131,6 +169,47 @@ Core refuses to start without them:
 | `NEXUSCORE_DATABASE_URL` | no | — | PostgreSQL DSN; unset means in-memory |
 | `NEXUSCORE_MODULES` | no | `echo` | Comma-separated module ids to register |
 | `NEXUSCORE_SECRETS_KEY` | see §4 | — | base64 32-byte key for the file secrets backend |
+| `NEXUSCORE_RULES_ENABLED` | no | `false` | Turn on the in-Core rule engine (see below) |
+| `NEXUSCORE_RULES_RELOAD_INTERVAL` | no | off | e.g. `30s` — also re-read rules on this interval |
+| `NEXUSCORE_SCHEDULER_ENABLED` | no | `false` | Turn on the in-Core scheduler (see below) |
+| `NEXUSCORE_SCHEDULER_RELOAD_INTERVAL` | no | off | e.g. `30s` — also re-read schedules on this interval |
+| `NEXUSCORE_SCHEDULER_TIMEZONE` | no | host local | e.g. `Europe/Prague` — what `0 7 * * *` means |
+
+**Why the rule engine is off by default,** when nothing else here is: a rule
+can republish an event onto **any** topic, including a module's inbound
+`*_request` topics that nothing else in a running Core can reach. That is the
+capability the system has been missing (`KNOWN_BUGS.md` **KB-1**) and it is
+also the one that can spend money without asking (**KB-2**). Switch it on when
+you mean to. With it off, no rule is loaded and none is evaluated, whatever the
+`rules` table contains.
+
+Two things to know before switching it on. There is **no rules API yet**, so a
+rule gets into the store with SQL against the `rules` table — which means
+`memstore` (the default) can never have one, since it starts empty every boot.
+And with `pgstore`, `deploy/migrations/0003_rules.sql` has to be applied like
+the other two. `TESTING.md` §14 is the worked example.
+
+**Why the scheduler is off by default,** for a different reason: a schedule can
+only publish into `scheduler.<its name>.fired`, which nothing acts on until a
+rule says so — so unlike the rule engine, the capability is not what needs your
+consent. It is off because switching it on against a `NEXUSCORE_DATABASE_URL`
+that has not had `deploy/migrations/0004_schedules.sql` applied is a boot
+failure, and an upgrade should not break a running Core by default.
+
+The same "no API yet" caveat applies: a schedule gets into the store with SQL
+against the `schedules` table, so `memstore` can never have one. A schedule is
+a name and a cron expression —
+
+```sql
+INSERT INTO schedules (name, cron_expr, enabled)
+VALUES ('nightly-summary', '0 7 * * *', true);
+```
+
+— and it fires on `scheduler.nightly-summary.fired`, which is the topic a rule
+matches to make something happen. Standard five-field cron plus `@daily`,
+`@hourly` and `@every 90m`; the name must be lowercase letters, digits and
+hyphens because it *is* the topic. `TESTING.md` §15 is the worked example, and
+`core/internal/scheduler/README.md` has the dialect in full.
 
 Generate real values — do not ship the examples:
 

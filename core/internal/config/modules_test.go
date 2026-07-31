@@ -1,20 +1,30 @@
 package config
 
 import (
+	"fmt"
+	"os"
 	"reflect"
+	"strings"
 	"testing"
 )
 
-// Unset NEXUSCORE_MODULES must keep Core doing exactly what it did before
-// this setting existed: register the built-in echo module and nothing else.
+// Unset NEXUSCORE_MODULES registers **nothing**.
+//
+// It used to register echo, which subscribes to "*" and republishes
+// everything — so every deployment that never edited its configuration paid a
+// doubled event rate and a doubled store forever, for a demo. A default that
+// costs something in production is not a good default. docs/KNOWN_BUGS.md
+// KB-5.
 func TestLoadModulesDefault(t *testing.T) {
+	t.Setenv("NEXUSCORE_MODULES", "") // t.Setenv then Unsetenv: restored either way
+	os.Unsetenv("NEXUSCORE_MODULES")
+
 	got, err := loadModules()
 	if err != nil {
 		t.Fatalf("loadModules: %v", err)
 	}
-	want := []ModuleSpec{{Name: "echo"}}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("loadModules() = %+v, want %+v", got, want)
+	if len(got) != 0 {
+		t.Fatalf("loadModules() = %+v, want no modules by default", got)
 	}
 }
 
@@ -72,16 +82,40 @@ func TestLoadModulesSkipsBlanks(t *testing.T) {
 	}
 }
 
-// An empty list is legal: Core runs with no modules at all.
-func TestLoadModulesEmpty(t *testing.T) {
-	t.Setenv("NEXUSCORE_MODULES", "")
-	got, err := loadModules()
-	if err != nil {
-		t.Fatalf("loadModules: %v", err)
+// "No modules" is expressible, and every spelling of it means the same thing.
+//
+// It used to be folklore: NEXUSCORE_MODULES="" fell back to the default and
+// silently gave you echo, while NEXUSCORE_MODULES=" " — a single space —
+// worked, purely because the parser skipped blank entries after the
+// empty-means-default check. Nobody who had not read loadModules could have
+// known that. docs/KNOWN_BUGS.md KB-5.
+func TestLoadModulesNone(t *testing.T) {
+	for _, raw := range []string{"", " ", ",", " , ", "none", "NONE", " none "} {
+		t.Run(fmt.Sprintf("%q", raw), func(t *testing.T) {
+			t.Setenv("NEXUSCORE_MODULES", raw)
+			got, err := loadModules()
+			if err != nil {
+				t.Fatalf("loadModules: %v", err)
+			}
+			if len(got) != 0 {
+				t.Fatalf("loadModules() = %+v, want no modules", got)
+			}
+		})
 	}
-	// An empty value falls back to the default, matching every other setting.
-	if len(got) != 1 || got[0].Name != "echo" {
-		t.Fatalf("loadModules() = %+v, want the default echo module", got)
+}
+
+// A module id that would redraw the topic or secret namespace is refused at
+// the point it is configured, naming the setting. docs/KNOWN_BUGS.md KB-18.
+func TestLoadModulesRejectsBadIDs(t *testing.T) {
+	for _, raw := range []string{"a.b", "UPPER", ".leading", "1digit"} {
+		t.Run(raw, func(t *testing.T) {
+			t.Setenv("NEXUSCORE_MODULES", raw)
+			if _, err := loadModules(); err == nil {
+				t.Fatalf("loadModules accepted the module id %q", raw)
+			} else if !strings.Contains(err.Error(), "NEXUSCORE_MODULES") {
+				t.Fatalf("the error does not name the setting to fix: %v", err)
+			}
+		})
 	}
 }
 

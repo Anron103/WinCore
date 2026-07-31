@@ -68,7 +68,7 @@ func (s *Store) Close() error {
 
 // SaveEvent persists evt. ON CONFLICT DO NOTHING makes SaveEvent
 // idempotent on evt.ID, which matters once modules and the Sync Manager
-// (consolidated architecture doc §7) can both attempt to write the same
+// (docs/ARCHITECTURE.md §7) can both attempt to write the same
 // event during a retry or a re-sync.
 func (s *Store) SaveEvent(ctx context.Context, evt eventbus.Event) error {
 	payload := evt.Payload
