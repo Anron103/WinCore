@@ -8,9 +8,12 @@ nothing here is a defect report, which is `KNOWN_BUGS.md`.
 | Document | Holds |
 | --- | --- |
 | `SETUP.md` | getting it running and connected |
-| `KNOWN_BUGS.md` | what is broken, how to reproduce it, and the real fix |
+| `FIXING.md` | the procedure for closing one of these without leaving it half-done |
+| `KNOWN_BUGS.md` | what is still broken, how to reproduce it, and the real fix |
+| `FIXED_BUGS.md` | what is closed, and the reasoning that keeps it closed |
 | `OPERATIONS.md` | running it day to day |
 | `TESTING.md` | the automated suite and the manual test guide |
+| `MANUAL_TESTS.md` | the seven things the suite cannot reach, and how to check them by hand |
 | `ROADMAP.md` (this file) | what the next plan should act on |
 | `REFERENCE.md` | what each merged plan added, in detail |
 
@@ -19,8 +22,8 @@ G, H), `PLAN_C_MERGE.md` (the web dashboard, which is independent of that
 lineage), `PLAN_I_MERGE.md` (the rule engine), `PLAN_J_MERGE.md` (the
 scheduler), `PLAN_K_MERGE.md` (the task manager), `PLAN_L_MERGE.md` (the
 cluster manager scaffolding), `PLAN_M_MERGE.md` (the Sync Manager) and
-`PLAN_N_MERGE.md` (the workflow engine). All eight are kept at the repo root as
-history. The lineage file's live-defect table is
+`PLAN_N_MERGE.md` (the workflow engine). All eight are kept in
+[`history/`](history/). The lineage file's live-defect table is
 not repeated here — it is `KNOWN_BUGS.md`.
 
 ## If you only do five things

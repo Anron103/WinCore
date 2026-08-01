@@ -1,6 +1,6 @@
 # NexusCore documentation
 
-Six documents, split by what you are trying to do. Start at the top.
+Nine documents, split by what you are trying to do. Start at the top.
 
 *Latest merge: Plan N, the Workflow Engine — a stored `Workflow` turns one
 triggering event into an ordered, branching sequence of module requests, where
@@ -11,9 +11,9 @@ that names a result topic waits for the *correlated* answer, with a per-step
 timeout, and one that does not is fire-and-forget. Off by default
 (`NEXUSCORE_WORKFLOWS_ENABLED`), needs migration `0007_workflows.sql`, and it
 shipped with its own API — `GET/POST/PUT/DELETE /api/v1/workflows` plus
-read-only `/runs` and `/stats`.
+read-only `/runs` and `/stats`.*
 
-Two things to know before you use it. **A step against Discord, Telegram,
+*Two things to know before you use it. **A step against Discord, Telegram,
 Obsidian or Notepad++ always reports success**, because those four publish no
 result event (KB-34) — only the AI module gives a real answer today. And
 **workflow steps are not counted by the rule engine's spend limits** (KB-33).
@@ -24,11 +24,34 @@ ROADMAP.md part 8 for what to do next.*
 | If you want to… | Read |
 | --- | --- |
 | Get it running and connect Discord, Telegram, Obsidian, Notepad++, AI or the dashboard | **[SETUP.md](SETUP.md)** |
-| Understand what is broken and what actually fixes it | **[KNOWN_BUGS.md](KNOWN_BUGS.md)** |
+| **Fix something without leaving it half-fixed** | **[FIXING.md](FIXING.md)** |
+| Understand what is still broken and what actually fixes it | **[KNOWN_BUGS.md](KNOWN_BUGS.md)** |
+| Check whether a defect that is closed has come back | **[FIXED_BUGS.md](FIXED_BUGS.md)** |
 | Restart, upgrade, roll back, or work out what a running Core is doing | **[OPERATIONS.md](OPERATIONS.md)** |
 | Verify a change — the automated suite and the manual guide | **[TESTING.md](TESTING.md)** |
+| Verify the seven things the suite cannot reach | **[MANUAL_TESTS.md](MANUAL_TESTS.md)** |
 | Decide what to build next | **[ROADMAP.md](ROADMAP.md)** |
 | Look up exactly what a merged plan added, and why | **[REFERENCE.md](REFERENCE.md)** |
+| Understand why the bus, secrets and webhooks are shaped as they are | **[ARCHITECTURE.md](ARCHITECTURE.md)** |
+| Read the per-plan documents these were built from | **[history/](history/)** — *not maintained* |
+
+## The project is feature-done; what is left is stabilisation
+
+If you are picking work up today, the path is:
+[FIXING.md](FIXING.md) for the procedure → [KNOWN_BUGS.md](KNOWN_BUGS.md) for
+the twenty live entries → [MANUAL_TESTS.md](MANUAL_TESTS.md) for anything the
+suite cannot reach.
+
+`./autotest.sh` is 19 steps and currently passes all 19 — **run it from the
+repository root**, because `defectcheck` opens source files by relative path and
+reports a missing file as a regression from anywhere else.
+
+A green run covers less than it looks like: nine register entries are declared
+unreachable, three module harnesses skip their live half without credentials,
+and replication is not exercised at all. That difference is exactly the size of
+[MANUAL_TESTS.md](MANUAL_TESTS.md), and it is not a gap in the suite — it is a
+gap in what any automated run on one Linux box with no database, no container
+runtime and no API keys can observe.
 
 ## Read this before you start
 
@@ -44,7 +67,7 @@ streams live to the dashboard. That is a working observability pipeline today.
 **The inbound halves are reachable through a rule.** A rule published into a
 module's namespace is what makes the system *send* a Discord message, *write* a
 note, or *ask* the AI module for a completion — see
-[`KNOWN_BUGS.md` KB-1](KNOWN_BUGS.md#kb-1) for what that closed and what it did
+[`FIXED_BUGS.md` KB-1](FIXED_BUGS.md#kb-1) for what that closed and what it did
 not. The rule engine is off by default (`NEXUSCORE_RULES_ENABLED`).
 
 **And a schedule is what starts one without an inbound event.** With
@@ -77,28 +100,43 @@ inspecting one means `psql` against a Postgres Core.
 Knowing that before you configure anything saves an afternoon of thinking you
 got the configuration wrong.
 
+## How the defect register is split
+
+One register, two files, because "what is broken now" and "what must not come
+back" are different questions and mixing them makes the first one unreadable.
+
+| File | Holds | Why it exists |
+| --- | --- | --- |
+| [KNOWN_BUGS.md](KNOWN_BUGS.md) | 20 live entries — open, partly fixed, and two properties that look like defects | The worklist |
+| [FIXED_BUGS.md](FIXED_BUGS.md) | 14 closed entries, verbatim | Each still has a `defectcheck` regression case and a *Refuse* section that stops it being reintroduced |
+
+**The index in `KNOWN_BUGS.md` lists all 34** and says which file holds each
+body. Around twenty Go files cite `docs/KNOWN_BUGS.md KB-N` in comments; the
+index is what keeps every one of those citations landing somewhere true. Do not
+delete a row from it.
+
+Both are executable: `core/cmd/defectcheck` provokes each entry and asserts what
+happens now. A **FIXED** entry whose check fails means a fix was undone. An
+**OPEN** entry whose check fails means the defect was fixed somewhere and the
+register is now wrong in the good direction — which misleads exactly as much as
+being wrong in the bad one.
+
 ## Where these came from
 
-The repo root holds the per-plan documents these were built from. They are kept
-as history and are **not** maintained:
-
-| Root file | Now lives in |
-| --- | --- |
-| `RUNBOOK.md` | `OPERATIONS.md` (operations) + `KNOWN_BUGS.md` (§4 traps, §8 defect table) |
-| `AUDIT.md` | `KNOWN_BUGS.md` (§A defects, §B risks, §C duplication) |
-| `TESTING.md` | `TESTING.md` |
-| `mention.md` | `REFERENCE.md` |
-| `PLAN_BDEFGH_MERGE.md` | `ROADMAP.md` part 1 + `KNOWN_BUGS.md` (its defect table) |
-| `PLAN_C_MERGE.md` | `ROADMAP.md` part 2 |
-| `PLAN_I_MERGE.md` | `ROADMAP.md` part 3 |
-| `PLAN_J_MERGE.md` | `ROADMAP.md` part 4 |
-| `PLAN_K_MERGE.md` | `ROADMAP.md` part 5 |
-| `PLAN_L_MERGE.md` | `ROADMAP.md` part 6 |
-| `PLAN_M_MERGE.md` | `ROADMAP.md` part 7 |
-| `PLAN_N_MERGE.md` | `ROADMAP.md` part 8 |
+[`history/`](history/) holds the twelve per-plan documents these were built
+from — `AUDIT.md`, `RUNBOOK.md`, the old `TESTING.md`, `mention.md` and the
+eight `PLAN_*_MERGE.md` files. They are kept as history and are **not**
+maintained; [`history/README.md`](history/README.md) maps each one to its
+successor.
 
 `AUDIT.md` in particular is explicitly scoped "as of the Plan D merge" and its
-counts are stale by design. `KNOWN_BUGS.md` carries the current ones.
+counts are stale by design. `KNOWN_BUGS.md` and `FIXED_BUGS.md` carry the
+current ones.
+
+Source comments and module READMEs still cite several of those files by bare
+filename, from when they sat at the repository root. Those names were left alone
+rather than rewritten across thirty files — see
+[`history/README.md`](history/README.md) for the citation map.
 
 Per-module detail — event payload shapes, what a `write_request` refuses and
 why, each module's own known limits — stays in that module's own README under
