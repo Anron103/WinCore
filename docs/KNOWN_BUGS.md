@@ -164,8 +164,6 @@ pkill -f 'bin/(obsidian|notepadpp|ai|discord|telegram|ping)'
 
 ---
 
----
-
 ## KB-8
 ### The bus dropped at 64 events per subscriber, silently
 
@@ -214,8 +212,6 @@ made it feel handled. Documented is not observable.
 **Refuse.** Raising the buffer to a big number and calling it done — a bigger
 buffer is a bigger cliff. And refuse making `Publish` block: that trades this
 problem for a worse one, and `defectcheck` asserts the policy has *not* changed.
-
----
 
 ---
 
@@ -272,8 +268,6 @@ nothing for two Cores.
 
 ---
 
----
-
 ## KB-10
 ### A dropped `SubscribeEvents` stream is never re-established
 
@@ -312,8 +306,6 @@ reading KB-4; with the guard in place you must `stop` first.
 **Refuse.** Widening each module's `HealthCheck` to cover its subscription.
 That converts a silent failure into a visible one without fixing it, and
 multiplies the work by the number of modules.
-
----
 
 ---
 
@@ -362,8 +354,6 @@ as KB-10 — worth doing in the KB-20 helper.
 **Refuse.** Sleeping after `Start`. And refuse treating "every publisher
 republishes forever" as the design — that is a harness affordance for a gap in
 the contract.
-
----
 
 ---
 
@@ -419,8 +409,6 @@ the route.
 
 ---
 
----
-
 ## KB-15
 ### Nothing restarts a module that failed at start, and nothing notices one that dies
 
@@ -458,8 +446,6 @@ asked for.
 **Refuse.** Retry loops bolted into individual modules. Plans D–H were each
 explicitly told not to, and the reason holds: a module cannot know whether
 restarting is safe.
-
----
 
 ---
 
@@ -519,8 +505,6 @@ drift between deployments.
 
 ---
 
----
-
 ## KB-17
 ### Losing `NEXUSCORE_SECRETS_KEY` is unrecoverable
 
@@ -543,8 +527,6 @@ Discord developer portal, the provider console) as the system of record.
 
 **Refuse.** Deriving the key from something "convenient" like the hostname or
 the admin token. That trades an unrecoverable key for a guessable one.
-
----
 
 ---
 
@@ -592,8 +574,6 @@ out-of-process.
 
 ---
 
----
-
 ## KB-22
 ### A rename is two events, and nothing correlates them
 
@@ -618,8 +598,6 @@ consumer must handle both shapes either way, which is most of the cost of the
 feature.
 
 **Refuse.** Guessing a rename from timing alone.
-
----
 
 ---
 
@@ -655,8 +633,6 @@ marker so a consumer can tell a reconciliation from a live change.
 
 **Refuse.** Polling instead of watching as the default — it trades a rare gap
 for constant I/O on every deployment.
-
----
 
 ---
 
@@ -697,8 +673,6 @@ so a rule matching a chat id works either way.
 
 ---
 
----
-
 ## KB-25
 ### `SaveRecord`/`ListRecords` have no real consumer
 
@@ -723,8 +697,6 @@ KB-19's split now makes an additive change rather than a lockstep one.
 
 ---
 
----
-
 ## KB-26
 ### The keyring secrets list only shows keys written through the API
 
@@ -741,8 +713,6 @@ its own index of keys it wrote.
 backends and not others, so "list everything" would work differently on Windows,
 macOS and Linux — which is worse than a consistent, documented limitation.
 *Mitigation:* write credentials through the API.
-
----
 
 ---
 
@@ -763,8 +733,6 @@ change; a client-side limit that is stricter than the provider's silently
 refuses valid messages. *Mitigation:* validate against a constant that is
 easy to find and update, and treat the provider's `400` as authoritative when
 they disagree. Splitting a long message is a separate decision, not a fix.
-
----
 
 ---
 
@@ -790,8 +758,6 @@ configuration and would go stale. Costs are also known only *after* the spend,
 so a budget can be exceeded by one request. *Mitigation:* treat the ceiling as
 "stop after", not "never exceed", and fall back to an action count when usage is
 absent. That is still far better than what exists.
-
----
 
 ---
 
@@ -877,8 +843,6 @@ silence, which is the part that matters.
 
 ---
 
----
-
 ## KB-33
 ### A workflow step bypasses the rule engine's spend limits entirely
 
@@ -951,8 +915,6 @@ environment variable. Two independent budgets do not add up to a budget: the
 question an operator has is "how much will this Core spend", and two numbers
 that each refuse separately cannot answer it. Equally refuse treating
 `MAX_CONCURRENT_RUNS` as the spend control and documenting it as one.
-
----
 
 ---
 

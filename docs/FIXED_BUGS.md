@@ -142,8 +142,6 @@ calling the loops "proven".
 
 ---
 
----
-
 ## KB-2
 ### A rule-driven action costs money and nothing bounded how many got taken
 
@@ -217,8 +215,6 @@ was inconvenient once.
 
 ---
 
----
-
 ## KB-3
 ### `status: running` only meant `Start` returned nil
 
@@ -283,8 +279,6 @@ nearly the outcome, and it is the only thing in the system that knows the
 truth. Also refuse treating process liveness as health: every module
 deliberately reports unhealthy *before* `Start`, precisely so a running process
 cannot be mistaken for a working one.
-
----
 
 ---
 
@@ -368,8 +362,6 @@ precondition out of a routine operation on a remote-control API.
 
 ---
 
----
-
 ## KB-5
 ### `echo` doubled every event, and the store was unbounded
 
@@ -428,8 +420,6 @@ refuse leaving `NEXUSCORE_MODULES=" "` as folklore.
 
 ---
 
----
-
 ## KB-6
 ### One open dashboard tab cost you a clean shutdown
 
@@ -485,8 +475,6 @@ remove it — one stream still consumes whatever the new number is.
 
 ---
 
----
-
 ## KB-13
 ### An in-process module's `Start` context died when the HTTP response was written
 
@@ -530,8 +518,6 @@ same mistake for the same reason.
 
 ---
 
----
-
 ## KB-14
 ### Startup was serial and preceded the listener
 
@@ -567,8 +553,6 @@ down.
   intended, and strictly better than a closed port.
 
 **Refuse.** Trimming the dial timeout. It trades a slow boot for a flaky one.
-
----
 
 ---
 
@@ -610,8 +594,6 @@ badly in every one of those positions.
 
 ---
 
----
-
 ## KB-19
 ### `store.Store` carried two unrelated responsibilities
 
@@ -639,8 +621,6 @@ both sides of the split.
   Sync Manager needs them; the interface should not change again.
 
 **Refuse.** Widening `Store` again.
-
----
 
 ---
 
@@ -674,8 +654,6 @@ trace in a comment is gone — specifically the numbered problem list in
 "problem #7" are recoverable. *Mitigation:* the file says so in its own closing
 section, and marks every claim's provenance. If the originals turn up they
 supersede it.
-
----
 
 ---
 
@@ -766,8 +744,6 @@ having each delete the other's file mid-run.
 
 ---
 
----
-
 ## KB-30
 ### `OPERATIONS.md` described a Core that had not existed for three plans
 
@@ -833,8 +809,6 @@ for as long as nobody re-derives it.
 **Refuse.** Deleting the paragraphs instead of correcting them. The operational
 facts underneath — history *is* lost, migrations *are* manual — are real and
 still need saying; it is the specifics that rotted.
-
----
 
 ---
 
