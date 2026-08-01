@@ -10,7 +10,7 @@ still has a regression check in `core/cmd/defectcheck`, and each still carries
 the reasoning a future change needs in order not to undo it. They moved so that
 this file answers one question only: *what is broken right now.*
 
-**The index below stays complete.** All 34 entries are listed, fixed and live
+**The index below stays complete.** All 36 entries are listed, fixed and live
 alike, and the last column says which file holds the body. Source comments
 across the tree cite `docs/KNOWN_BUGS.md KB-N`; every one of those still lands
 here and is forwarded from this table, so nothing was orphaned by the split.
@@ -23,10 +23,11 @@ defect *still happens*; if one of those fails, the defect was fixed somewhere
 and this register is now wrong in the good direction, which is as misleading as
 being wrong in the bad one. Entries marked **NOT CHECKED** say why.
 
-> `defectcheck` reads source files by relative path and **must be run from the
-> repository root**. Run from anywhere else it reports `FIXED FAIL` on KB-29 and
-> KB-30 — a missing file rendered as a regression. See
-> [FIXING.md](FIXING.md) §0.
+> `defectcheck` reads source files, so it needs to know where the repository
+> is. Run it from the repository root, or set `NEXUSCORE_REPO_ROOT`. Run from
+> anywhere else it now **refuses with exit 2 and says so**; it used to report
+> the missing files as `FIXED FAIL` on KB-29 and KB-30, which read as three
+> fixes having been undone. That was [KB-35](FIXED_BUGS.md#kb-35).
 
 Each entry has the same seven parts, because every one of these has a tempting
 non-fix next to it:
@@ -44,7 +45,7 @@ non-fix next to it:
 
 Ordered by how much they block the system doing what it was built for.
 
-## Index — all 34, fixed and live
+## Index — all 36, fixed and live
 
 | Ref | What | Status | Verified by | Body |
 | --- | --- | --- | --- | --- |
@@ -82,6 +83,8 @@ Ordered by how much they block the system doing what it was built for.
 | [KB-32](FIXED_BUGS.md#kb-32) | Migrations added after the first `docker compose up` are never applied | **FIXED** (docs) | not checked — needs Docker | FIXED_BUGS |
 | [KB-33](#kb-33) | A workflow step bypasses the rule engine's spend limits | **OPEN** | `defectcheck` asserts it is still open | here |
 | [KB-34](#kb-34) | A fire-and-forget step reports success for a stopped module | **OPEN, BY DECISION** | `defectcheck` asserts it is still open | here |
+| [KB-35](FIXED_BUGS.md#kb-35) | `defectcheck` reported a missing file as a regression | **FIXED** | `root_test.go` ×5, `autotest.sh` step 17 ×2 | FIXED_BUGS |
+| [KB-36](FIXED_BUGS.md#kb-36) | A crash mid-write to the secrets file lost every credential | **FIXED** | `secrets` package tests ×13 | FIXED_BUGS |
 
 ## The live worklist
 

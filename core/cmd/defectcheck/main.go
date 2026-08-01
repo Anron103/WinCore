@@ -58,6 +58,21 @@ type check struct {
 }
 
 func main() {
+	// Resolve the repository before any check runs. Failing here — loudly,
+	// once, with an exit status distinct from "a check did not hold" — is what
+	// keeps a missing file from being reported as a regression. KB-35.
+	wd, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "defectcheck: cannot determine the working directory: %v\n", err)
+		os.Exit(2)
+	}
+	root, err := findRepoRoot(wd, os.Getenv("NEXUSCORE_REPO_ROOT"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "defectcheck: %v\n", err)
+		os.Exit(2)
+	}
+	resolvedRoot = root
+
 	checks := []check{
 		{"KB-4", "FIXED", "starting a running module is refused, not wedged", checkStartGuard},
 		{"KB-4", "FIXED", "stop acts on real state, not on the recorded status", checkStopAfterFailedStart},
@@ -281,18 +296,44 @@ func checkLimitSilentlyDefaults() error {
 	return nil
 }
 
-// repoFile resolves a repo-relative path from the directory defectcheck is run
-// in. autotest.sh runs it from the repo root; `go run` from anywhere else walks
-// up until it finds go.work, so the checks that read source files work either
-// way rather than failing with a confusing "no such file".
-func repoFile(rel string) string {
-	dir, err := os.Getwd()
-	if err != nil {
-		return rel
+// resolvedRoot is the repository root, resolved once in main before any check
+// runs. Checks read it through repoFile rather than resolving per call, so
+// either every file-reading check has a real path or none of them run.
+var resolvedRoot string
+
+// findRepoRoot locates the repository containing from, or returns an error
+// explaining how to proceed. override, when non-empty, is used instead of the
+// walk — but it is still verified, because an override pointing at the wrong
+// place fails exactly like no override at all.
+//
+// It returns an error rather than falling back to a relative path, and that is
+// the entire point of the function. The fallback is what KB-35 was: when the
+// walk failed, `os.ReadFile("autotest.sh")` ran in whatever directory the
+// process happened to start in, and its "no such file or directory" surfaced
+// under the heading `KB-29 FIXED FAIL` — which reads as *a fix was undone*.
+// Three checks that were passing appeared to be regressions. A harness that
+// fails a green tree and blames the wrong thing is KB-29's own defect, so
+// having it in the tool that adjudicates KB-29 was worse than a crash: a crash
+// is not mistaken for evidence.
+func findRepoRoot(from, override string) (string, error) {
+	if override != "" {
+		abs, err := filepath.Abs(override)
+		if err != nil {
+			return "", fmt.Errorf("NEXUSCORE_REPO_ROOT=%q is not a usable path: %w", override, err)
+		}
+		if _, err := os.Stat(filepath.Join(abs, "go.work")); err != nil {
+			return "", fmt.Errorf("NEXUSCORE_REPO_ROOT=%q does not contain go.work, so it is not the repository root", abs)
+		}
+		return abs, nil
 	}
-	for i := 0; i < 8; i++ {
-		if _, err := os.Stat(dir + "/go.work"); err == nil {
-			return dir + "/" + rel
+
+	dir, err := filepath.Abs(from)
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve the working directory: %w", err)
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.work")); err == nil {
+			return dir, nil
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
@@ -300,7 +341,17 @@ func repoFile(rel string) string {
 		}
 		dir = parent
 	}
-	return rel
+	return "", fmt.Errorf(
+		"no go.work in %s or any directory above it, so the repository root could not be found.\n"+
+			"       Several checks read source files (autotest.sh, api/server.go, pgstore.go) and cannot run without it.\n"+
+			"       Run defectcheck from the repository root, or set NEXUSCORE_REPO_ROOT to it.", from)
+}
+
+// repoFile resolves a repo-relative path against the root found at startup.
+// It is always absolute: a relative result would mean the checks silently read
+// whatever happened to be in the working directory, which is KB-35.
+func repoFile(rel string) string {
+	return filepath.Join(resolvedRoot, filepath.FromSlash(rel))
 }
 
 // ------------------------------------------------------------------ KB-4

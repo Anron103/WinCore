@@ -1,7 +1,9 @@
 # FIXED_BUGS — defects that are closed, and why they stay closed
 
-Fourteen entries, split out of `KNOWN_BUGS.md` so that file could answer *what
-is broken now* without fourteen closed cases in front of it.
+Sixteen entries: fourteen split out of `KNOWN_BUGS.md`, plus KB-35 and KB-36,
+both found and closed during the same verification sweep. Split out so that
+file could answer *what is broken now* without a dozen closed cases in front
+of it.
 
 **Do not delete these.** Each one is load-bearing in three ways:
 
@@ -34,6 +36,8 @@ and then its `defectcheck` case goes with it, in the same change.
 | [KB-29](#kb-29) | `autotest.sh` failed a green tree and blamed another run's output | **FIXED** | reproduced live, then `defectcheck` |
 | [KB-30](#kb-30) | `OPERATIONS.md` described a Core that had not existed for three plans | **FIXED** | `defectcheck` ×2 |
 | [KB-32](#kb-32) | Migrations added after the first `docker compose up` are never applied | **FIXED** (docs) | not checked — needs Docker |
+| [KB-35](#kb-35) | `defectcheck` reported a missing file as a regression | **FIXED** | `root_test.go` ×5, `autotest.sh` step 17 ×2 |
+| [KB-36](#kb-36) | A crash mid-write to the secrets file lost every credential | **FIXED** | `secrets` package tests ×13 |
 
 Bodies are verbatim from the register; nothing was rewritten in the move.
 
@@ -894,3 +898,183 @@ database up from nothing, and for them it works perfectly.
 command, and the problem was the sentence describing it, not the mount.
 
 ---
+
+## KB-35
+### `defectcheck` reported a missing file as a regression, in the tool that adjudicates every other entry
+
+**Status: FIXED.** Found by running `defectcheck` from `/tmp` during a
+verification sweep, not by a check — nothing was looking at this.
+
+**Symptom.** Run from anywhere other than the repository root, `defectcheck`
+prints three failures against fixes that are not broken:
+
+```console
+$ cd /tmp && ./defectcheck
+KB-29 FIXED FAIL  autotest.sh gives each run its own output file
+             read autotest.sh: open autotest.sh: no such file or directory
+KB-30 FIXED FAIL  the rules API exists, so OPERATIONS.md may not say otherwise
+KB-30 FIXED FAIL  pgstore.Open touches no table, so a missing one is not a boot failure
+FAIL: 3 of 24 checks did not hold
+```
+
+`FIXED FAIL` has exactly one documented meaning: *a fix was undone*. Three green
+fixes therefore looked like regressions, and the tree looked like it had rotted.
+
+**Reproduce.** `go build -o /tmp/dc nexuscore/core/cmd/defectcheck && cd /tmp && ./dc`
+
+**Why.** Four checks read repository files — `autotest.sh`,
+`core/internal/api/server.go`, `core/internal/store/pgstore/pgstore.go`,
+`docs/OPERATIONS.md` — through a `repoFile` helper that walked up from the
+working directory looking for `go.work`. The walk was right. Its **fallback**
+was not:
+
+```go
+	return rel   // walk failed: hand back the bare relative path
+```
+
+`os.ReadFile("autotest.sh")` then ran against whatever directory the process
+started in. The resulting `no such file or directory` was returned as a check
+*error*, and a check error is rendered as `FAIL` — a verdict about the code,
+not about the harness. The helper's own comment said the walk existed "rather
+than failing with a confusing `no such file`", which is precisely what the
+fallback produced. It had been true since the helper was written.
+
+**The fix.** Resolve the root **once, in `main`, before any check runs**, and
+refuse to continue without it:
+
+- `findRepoRoot(from, override)` returns `(string, error)` — never a fallback.
+- `main` calls it first and, on failure, prints an actionable message and exits
+  **2**, distinct from `1` = "a check did not hold".
+- `NEXUSCORE_REPO_ROOT` overrides the walk, and is itself validated: an
+  override with no `go.work` in it is rejected by name rather than used.
+- `repoFile` joins against the resolved root and is now always absolute.
+
+**Why it works.** It removes the state in which a check can run against the
+wrong filesystem. Either the root is known and all four file-reading checks are
+meaningful, or it is not and none of them run. The distinct exit status is what
+lets `autotest.sh` tell "defectcheck refused" apart from "a defect came back" —
+a distinction the caller could not previously make, because both were exit 1.
+
+**Why it was not done sooner.** `autotest.sh` always ran it from the repository
+root, so the fallback was never taken in the one path anybody exercised. It
+surfaced the first time someone built the binary into a temp directory and ran
+it by hand, which is the natural way to run a single check while working on it.
+
+**Where the fix fails, and the mitigation.**
+
+- **A `go.work` in an unrelated parent directory is still accepted.** Someone
+  with `~/go.work` gets `~` as the root and four checks read files that are not
+  there — the same class of failure, one directory further out. *Mitigation:*
+  the failure is now loud (`read autotest.sh` against an absolute path that is
+  visibly wrong) instead of relative and ambiguous. A stricter check — require
+  `core/`, `docs/` and `autotest.sh` alongside `go.work` — would close it, and
+  is worth doing if it ever bites.
+- **It does not make the checks independent of the filesystem.** Four of them
+  still assert things about source text, so they still need a checkout.
+  *Mitigation:* that is inherent — KB-29 and KB-30 are defects *in the tooling
+  and the prose*, and the only way to check prose is to read it.
+- **Exit 2 is a convention, not an enforced type.** Anything parsing exit
+  statuses has to know it. *Mitigation:* `autotest.sh` asserts the exact value,
+  so a change to it fails the suite rather than silently reinterpreting a
+  refusal as a pass.
+
+**Refuse.** Making the four file-reading checks "skip when the file is missing".
+That converts a loud wrong answer into a quiet one: the suite would go green
+having checked twenty of twenty-four things, and KB-29 and KB-30 — both of
+which exist *because* nothing was executing the prose — would rot again with
+nothing to notice. Equally refuse hard-coding the root at build time with
+`-ldflags`, which makes the binary non-relocatable and breaks `go run`.
+
+**Verified by** `go test nexuscore/core/cmd/defectcheck` (five cases in
+`root_test.go`) and two assertions in `autotest.sh` step 17, which run the
+built binary from a temporary directory and require exit 2 with an actionable
+message, then require the `NEXUSCORE_REPO_ROOT` escape hatch to work from the
+same place.
+
+---
+
+## KB-36
+### A crash mid-write to the secrets file loses every credential, not one
+
+**Status: FIXED.** Found by reading `FileStore.save` while writing this
+package's first tests, not by a failure — the window is small and nothing was
+watching for it.
+
+**Symptom.** `FileStore.save` replaced the encrypted file with
+`os.WriteFile`, which truncates the target and then writes into it. Between
+those two operations the file on disk is short or empty. A crash, a power loss,
+or an out-of-space error in that window does not lose the value being written —
+it loses **all** of them, because every credential lives in that one file. The
+same applied to `nameIndex.save`, the keyring backend's list of key names.
+
+**Reproduce.** Read the file from another process while writing it:
+
+```console
+$ go test -run TestSaveIsAtomic ./core/internal/secrets/
+--- FAIL: TestSaveIsAtomic
+    concurrent readers saw the secrets file in 37 unparseable states;
+    save must write to a temp file and rename over the target, never truncate in place
+```
+
+Each of those states is an instant at which a crash would have left that file
+on disk permanently.
+
+**Why.** `os.WriteFile` opens with `O_TRUNC`. The whole file becomes the write
+window, so the exposure grows with the number of secrets stored — the more
+credentials a deployment has, the wider the window in which it can lose them
+all. Nothing about it is wrong for a cache or a log; it is wrong for the only
+copy of something unrecoverable.
+
+**The fix.** A shared `writeFileAtomic` in the package: write to a temp file in
+the *same directory*, `Sync` it, `Chmod` it to `0600`, then `os.Rename` over
+the target. Every failure path removes the temp file. Both `FileStore.save` and
+`nameIndex.save` now go through it.
+
+**Why it works.** `rename(2)` is atomic within a filesystem, and `MoveFileEx`
+with `MOVEFILE_REPLACE_EXISTING` is the Windows equivalent, so a reader sees
+either the whole old file or the whole new one. The `Sync` before the rename is
+what stops a power loss leaving the file renamed into place but empty — which
+would be worse than damage, because an empty secrets file reads as *no secrets
+are configured*. The temp file must share the directory because a rename is
+only atomic within one filesystem, and on Windows within one volume.
+
+**Why it was not done sooner.** The project had already worked this out —
+`modules/notepadpp/folder.go` does exactly this for notes, with the comment *"A
+direct write would truncate the file first, and a crash in that instant would
+lose it"*, and both folder-watching module harnesses assert it. The reasoning
+never crossed to `secrets`, which had no tests at all and so had never had
+anyone look at its write path. The note got the careful write; the credentials
+did not.
+
+**Where the fix fails, and the mitigation.**
+
+- **It does not survive a filesystem that reorders rename before data.** `Sync`
+  covers the file's contents, not the directory entry; a crash immediately
+  after the rename can, on some filesystems, leave the directory entry
+  unflushed. *Mitigation:* the outcome is the *old* file, which is the safe
+  direction. Syncing the directory too would close it and is cheap to add if
+  anyone ever sees it.
+- **It is a second copy of the notepad++ helper.** That is KB-20's complaint.
+  *Mitigation:* deliberate — `secrets` and `modules/notepadpp` share no
+  dependency, and inventing a package to hold six lines is the worse trade.
+  Both copies now cite each other, so a fix to one is findable from the other.
+- **`os.Rename` fails on Windows if another process holds the target open
+  without `FILE_SHARE_DELETE`.** *Mitigation:* it fails rather than corrupts,
+  and the old file is left intact — the outcome to prefer for this file above
+  all others. The error names the path.
+- **It does not make concurrent multi-process writers safe.** Two Cores sharing
+  one secrets file will still lose one of the two updates, last-writer-wins.
+  *Mitigation:* out of scope here; that needs a lock, and no deployment does it
+  today.
+
+**Refuse.** Writing a `.bak` copy before truncating. It doubles the number of
+files holding credentials, and the failure it covers is narrower than the one
+`rename` covers, for more disk exposure. Equally refuse "the window is tiny, so
+it does not matter" — the window scales with the number of secrets, and KB-17
+already establishes that what is in this file cannot be regenerated.
+
+**Verified by** `go test nexuscore/core/internal/secrets` —
+`TestSaveIsAtomic` (which fails on the truncating implementation in 6 runs out
+of 6) and `TestSaveLeavesNoTempFiles`, alongside eleven other cases covering
+round-trip, wrong-key rejection, tamper detection, nonce freshness and file
+permissions.

@@ -553,6 +553,35 @@ if go build -o "$BINDIR/defectcheck$EXE" nexuscore/core/cmd/defectcheck >"$OUT" 
   else
     bad "defectcheck"; sed 's/^/      /' "$OUT"
   fi
+
+  # KB-35, and it has to be asserted from outside defectcheck because it is
+  # about what defectcheck does when it cannot find the repository at all.
+  #
+  # Four checks read repository files by relative path. When the go.work walk
+  # failed, those reads ran in whatever directory the process started in and
+  # their "no such file" was printed under `KB-29 FIXED FAIL` — which reads as
+  # *a fix was undone*. Three green fixes looked like regressions. That is
+  # KB-29's own defect (a harness that fails a green tree and blames the wrong
+  # thing) inside the tool that adjudicates KB-29.
+  #
+  # So: run it somewhere with no repository above it and require a refusal —
+  # exit 2, distinct from 1 = "a check did not hold" — that names the fix.
+  ELSEWHERE="$(mktemp -d)"
+  REPO_ROOT="$PWD"   # captured before any cd; $PWD inside the subshell is ELSEWHERE
+  ( cd "$ELSEWHERE" && env -u NEXUSCORE_REPO_ROOT "$BINDIR/defectcheck$EXE" ) >"$OUT" 2>&1
+  rc=$?
+  if [ "$rc" -eq 2 ] && grep -q 'NEXUSCORE_REPO_ROOT' "$OUT" && ! grep -q 'FIXED FAIL' "$OUT"; then
+    ok "defectcheck refuses to run without a repository root, instead of reporting fake regressions"
+  else
+    bad "defectcheck outside the repo: exit $rc, want 2 with an actionable message and no FAIL lines"
+    sed 's/^/      /' "$OUT"
+  fi
+
+  # And the escape hatch works, so the refusal is not a dead end.
+  ( cd "$ELSEWHERE" && NEXUSCORE_REPO_ROOT="$REPO_ROOT" "$BINDIR/defectcheck$EXE" ) >"$OUT" 2>&1 \
+    && ok "defectcheck honours NEXUSCORE_REPO_ROOT from an unrelated directory" \
+    || { bad "defectcheck with NEXUSCORE_REPO_ROOT set"; sed 's/^/      /' "$OUT"; }
+  rm -rf "$ELSEWHERE"
 else
   bad "defectcheck build"; sed 's/^/      /' "$OUT"
 fi

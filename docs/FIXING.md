@@ -33,23 +33,33 @@ Go 1.22.x. Do not set `GOFLAGS=-mod=mod` — workspace mode rejects it.
 
 ### 0.2 Run from the repository root. Always.
 
-`core/cmd/defectcheck` opens `autotest.sh`, `core/internal/api/server.go` and
-`core/internal/store/pgstore/pgstore.go` **by relative path**. Run it from
-anywhere else and it prints:
+`core/cmd/defectcheck` opens `autotest.sh`, `core/internal/api/server.go`,
+`core/internal/store/pgstore/pgstore.go` and `docs/OPERATIONS.md`, so it has to
+know where the repository is. It finds it by walking up for `go.work`, or you
+can name it with `NEXUSCORE_REPO_ROOT`.
 
-```
-KB-29 FIXED FAIL  autotest.sh gives each run its own output file
-             read autotest.sh: open autotest.sh: no such file or directory
-KB-30 FIXED FAIL  the rules API exists, so OPERATIONS.md may not say otherwise
-KB-30 FIXED FAIL  pgstore.Open touches no table, so a missing one is not a boot failure
-FAIL: 3 of 24 checks did not hold
+Run it from somewhere with neither and it refuses:
+
+```console
+$ cd /tmp && ./defectcheck
+defectcheck: no go.work in /tmp or any directory above it, so the repository root could not be found.
+       Several checks read source files (autotest.sh, api/server.go, pgstore.go) and cannot run without it.
+       Run defectcheck from the repository root, or set NEXUSCORE_REPO_ROOT to it.
+$ echo $?
+2
 ```
 
-Three fixes appear to have been undone. Nothing was undone. **A missing file is
-being rendered as a regression**, which is precisely the class of defect KB-29
-was filed for — a test that fails a green tree and blames the wrong thing. It
-is the first trap in this file because it costs an hour and teaches you to
-distrust the one tool that tells you the truth.
+**Exit 2 means "could not run"; exit 1 means "a check did not hold".** Keep
+them apart — anything that treats every non-zero status the same will read a
+refusal as a regression.
+
+It did not always refuse. It used to fall back to a bare relative path and
+report the missing files as `KB-29 FIXED FAIL` and `KB-30 FIXED FAIL ×2` —
+three green fixes rendered as regressions, which is the class of defect KB-29
+itself was filed for, occurring in the tool that adjudicates KB-29. That was
+[KB-35](FIXED_BUGS.md#kb-35), and it is the first trap in this file because the
+lesson generalises: **a harness that cannot do its job must say so, not produce
+a verdict.**
 
 From the repository root the same binary prints `PASS: all 24 checks hold`.
 
@@ -62,14 +72,14 @@ From the repository root the same binary prints `PASS: all 24 checks hold`.
 | 1–4 | `gofmt`, `go vet`, build (host + `GOOS=linux` + `GOOS=windows`), `go test` | pass, 0 unformatted |
 | 5–10 | one end-to-end harness per module: ping, discord, telegram, ai, obsidian, notepadpp | pass; the live half of discord/telegram/ai **skips** without real credentials |
 | 11–16 | rule engine, scheduler, task manager, cluster, sync, workflow engine | pass; sync's two-node half **skips** without two PostgreSQL databases |
-| 17 | `defectcheck` — the register, executed | pass, 24 checks, 9 declared NOT CHECKED with reasons |
+| 17 | `defectcheck` — the register, executed, plus two KB-35 assertions | pass, 24 checks + 2, 9 declared NOT CHECKED with reasons |
 | 18 | `smoke-test.sh` — HTTP surface against a live Core | pass, 26 assertions |
 | 19 | web: `node --test` then `vite build` | pass, 14 tests, 43 modules |
 
-**A green run means less than it looks like.** Of `defectcheck`'s 33 register
-entries, 9 are declared unreachable and skipped by design; three module
-harnesses skip their live half; sync skips replication entirely. That is where
-regressions hide, and it is what §4 is for.
+**A green run means less than it looks like.** Of the register's 36 entries, 9
+are declared unreachable and skipped by design; three module harnesses skip
+their live half; sync skips replication entirely. That is where regressions
+hide, and it is what §4 is for.
 
 `clustercheck` and `synccheck` both need `-core <binary>` and exit 2 without it.
 `autotest.sh` passes it; running them by hand you must too.

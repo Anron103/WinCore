@@ -84,15 +84,16 @@ func (f *FileStore) load() (encryptedFile, error) {
 	return ef, nil
 }
 
+// save replaces the encrypted file. It goes through writeFileAtomic rather
+// than os.WriteFile because every credential lives in this one file: a
+// truncating write that is interrupted loses all of them, not just the one
+// being written. See writeFileAtomic for the reasoning.
 func (f *FileStore) save(ef encryptedFile) error {
-	if err := os.MkdirAll(filepath.Dir(f.path), 0o700); err != nil {
-		return err
-	}
 	data, err := json.MarshalIndent(ef, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(f.path, data, 0o600)
+	return writeFileAtomic(f.path, data)
 }
 
 func (f *FileStore) cipher() (cipher.AEAD, error) {

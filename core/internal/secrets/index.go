@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"sync"
 )
@@ -64,14 +63,15 @@ func (n *nameIndex) save(set map[string]struct{}) error {
 		names = append(names, k)
 	}
 	sort.Strings(names)
-	if err := os.MkdirAll(filepath.Dir(n.path), 0o700); err != nil {
-		return err
-	}
 	data, err := json.MarshalIndent(names, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(n.path, data, 0o600)
+	// Atomic for the same reason FileStore.save is: a truncated index is not a
+	// lost credential, but it is a Store.List that under-reports what the
+	// keyring holds, and the index cannot be rebuilt — the OS keyring has no
+	// enumeration to back-fill from. See writeFileAtomic.
+	return writeFileAtomic(n.path, data)
 }
 
 // add records key in the index. It's a no-op if key is already present.
