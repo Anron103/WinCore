@@ -1,4 +1,4 @@
-# windows_test.ps1 — the Windows half of KB-7, which nothing on Linux can check.
+﻿# windows_test.ps1 — the Windows half of KB-7, which nothing on Linux can check.
 #
 # WHY THIS FILE EXISTS
 #   KB-7 is "module processes got orphaned", and it is marked PARTLY FIXED:
@@ -55,8 +55,8 @@ function Bad ($m, $d) { Write-Host "FAIL  $m"; if ($d) { Write-Host "        $d"
 
 if (-not (Test-Path 'go.work')) { Write-Error 'windows_test: run me from the repository root'; exit 2 }
 if (-not (Get-Command go -ErrorAction SilentlyContinue)) { Write-Error 'windows_test: go is not on PATH'; exit 2 }
+#error here in {} after powershell -ExecutionPolicy Bypass -File .\scripts\manual\windows_test.ps1
 if ((go env GOOS) -ne 'windows') { Write-Error "windows_test: GOOS is $(go env GOOS), not windows — this is the wrong host"; exit 2 }
-
 $bin = Join-Path $env:TEMP "nexuscore-wintest-$PID"
 New-Item -ItemType Directory -Force -Path $bin | Out-Null
 
