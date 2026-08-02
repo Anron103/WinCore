@@ -55,7 +55,7 @@ command -v psql >/dev/null 2>&1 || { echo "docker_test: psql is not on PATH" >&2
   echo "             re-run with ALLOW_DESTROY=1 if that is fine." >&2
   exit 2; }
 
-q() { psql "$URL" -tAX -c "$1" 2>&1; }
+q() { psql -d "$URL" -tAX -c "$1" 2>&1; }
 wait_ready() {
   for _ in $(seq 1 30); do
     [ "$($DC ps --format '{{.Health}}' postgres 2>/dev/null | head -1)" = "healthy" ] && return 0
@@ -118,7 +118,7 @@ echo
 echo "== 6. the documented recovery does recover it =="
 # This is the instruction in deploy/docker-compose.dev.yml and KB-32. If this
 # check fails, the documented fix is wrong and people will follow it anyway.
-for f in deploy/migrations/*.sql; do psql "$URL" -qX -v ON_ERROR_STOP=1 -f "$f" >/dev/null 2>&1; done
+for f in deploy/migrations/*.sql; do psql -d "$URL" -qX -v ON_ERROR_STOP=1 -f "$f" >/dev/null 2>&1; done
 probe="$(q "SELECT to_regclass('public.kb32_probe') IS NOT NULL")"
 if [ "$probe" = "t" ]; then ok "hand-applying deploy/migrations/*.sql recovered the table"
 else bad "the documented recovery did not work" "KB-32's fix section is wrong"; fi

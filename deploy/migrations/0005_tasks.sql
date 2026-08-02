@@ -4,7 +4,7 @@
 -- database for the first time (see the note at the foot of this file), so on any
 -- database that already exists, run it by hand:
 --
---   psql "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0005_tasks.sql
+--   psql -d "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0005_tasks.sql
 --
 -- Core does not run migrations itself, as with the four before it. Unlike
 -- 0004, though, a Core started against a database missing this table still

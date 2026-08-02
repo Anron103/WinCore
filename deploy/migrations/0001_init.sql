@@ -2,7 +2,7 @@
 -- docker compose (via Postgres's own init-script mechanism, since this
 -- file lives in the compose-mounted migrations directory) or by hand:
 --
---   psql "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0001_init.sql
+--   psql -d "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0001_init.sql
 
 CREATE TABLE IF NOT EXISTS events (
     id         TEXT PRIMARY KEY,

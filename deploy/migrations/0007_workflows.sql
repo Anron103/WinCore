@@ -4,7 +4,7 @@
 -- it creates the database for the first time (see the note at the foot of this
 -- file), so on any database that already exists, run it by hand:
 --
---   psql "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0007_workflows.sql
+--   psql -d "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0007_workflows.sql
 --
 -- Core does not run migrations itself, as with the six before it. A Core
 -- started with NEXUSCORE_WORKFLOWS_ENABLED against a database without these

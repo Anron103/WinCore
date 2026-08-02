@@ -37,7 +37,7 @@ services:
       #
       # To apply what a running database is missing:
       #   for f in deploy/migrations/*.sql; do
-      #     psql "$NEXUSCORE_DATABASE_URL" -f "$f"
+      #     psql -d "$NEXUSCORE_DATABASE_URL" -f "$f"
       #   done
       # Every file is idempotent (CREATE TABLE / CREATE INDEX IF NOT EXISTS),
       # so re-running the whole set is safe.

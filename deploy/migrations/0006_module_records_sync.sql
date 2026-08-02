@@ -5,7 +5,7 @@
 -- for the first time (see the note at the foot of this file), so on any database
 -- that already exists, run it by hand:
 --
---   psql "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0006_module_records_sync.sql
+--   psql -d "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0006_module_records_sync.sql
 --
 -- It must be applied on **every node that participates in sync, publisher and
 -- subscriber alike**. Logical replication matches by column name, so a

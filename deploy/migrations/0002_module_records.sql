@@ -4,7 +4,7 @@
 -- only when it creates the database for the first time (see the note at the
 -- foot of this file), so on any database that already exists, run it by hand:
 --
---   psql "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0002_module_records.sql
+--   psql -d "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0002_module_records.sql
 --
 -- This is the application-level "typed dataset" from docs/ARCHITECTURE.md §7:
 -- one flexible table, "typed" by (module_id, record_type)

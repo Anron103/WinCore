@@ -50,7 +50,7 @@ fi
 command -v psql >/dev/null 2>&1 || { echo "pg_test: psql is not on PATH" >&2; exit 2; }
 [ -d deploy/migrations ] || { echo "pg_test: run me from the repository root" >&2; exit 2; }
 
-q() { psql "$NEXUSCORE_DATABASE_URL" -tAX -c "$1" 2>&1; }
+q() { psql -d "$NEXUSCORE_DATABASE_URL" -tAX -c "$1" 2>&1; }
 
 echo "== 1. the server answers, and is new enough =="
 ver="$(q 'SHOW server_version_num')"
@@ -89,7 +89,7 @@ echo "== 4. migrations are idempotent =="
 # If this fails, the recovery instruction printed above is not safe to follow.
 rerun_ok=yes
 for f in deploy/migrations/*.sql; do
-  if ! psql "$NEXUSCORE_DATABASE_URL" -qX -v ON_ERROR_STOP=1 -f "$f" >/dev/null 2>/tmp/pgm.err; then
+  if ! psql -d "$NEXUSCORE_DATABASE_URL" -qX -v ON_ERROR_STOP=1 -f "$f" >/dev/null 2>/tmp/pgm.err; then
     rerun_ok=no; bad "re-applying $(basename "$f")" "$(head -2 /tmp/pgm.err)"
   fi
 done
