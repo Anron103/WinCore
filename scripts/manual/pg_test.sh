@@ -80,7 +80,7 @@ for t in events module_records rules schedules tasks workflows workflow_runs; do
   got="$(q "SELECT to_regclass('public.$t') IS NOT NULL")"
   if [ "$got" = "t" ]; then ok "table $t exists"
   else bad "table $t is MISSING" \
-           "fix: for f in deploy/migrations/*.sql; do psql \"\$NEXUSCORE_DATABASE_URL\" -f \"\$f\"; done"; fi
+           "fix: for f in deploy/migrations/*.sql; do psql -d \"\$NEXUSCORE_DATABASE_URL\" -f \"\$f\"; done"; fi
 done
 
 echo

@@ -55,7 +55,6 @@ function Bad ($m, $d) { Write-Host "FAIL  $m"; if ($d) { Write-Host "        $d"
 
 if (-not (Test-Path 'go.work')) { Write-Error 'windows_test: run me from the repository root'; exit 2 }
 if (-not (Get-Command go -ErrorAction SilentlyContinue)) { Write-Error 'windows_test: go is not on PATH'; exit 2 }
-#error here in {} after powershell -ExecutionPolicy Bypass -File .\scripts\manual\windows_test.ps1
 if ((go env GOOS) -ne 'windows') { Write-Error "windows_test: GOOS is $(go env GOOS), not windows — this is the wrong host"; exit 2 }
 $bin = Join-Path $env:TEMP "nexuscore-wintest-$PID"
 New-Item -ItemType Directory -Force -Path $bin | Out-Null
@@ -73,6 +72,15 @@ function Ping-Procs { Get-Process -Name 'ping' -ErrorAction SilentlyContinue | W
 # --- graceful half -----------------------------------------------------------
 Write-Host ''
 Write-Host '== 2-3. graceful stop =='
+# This test is about process reaping, not storage: it runs on memstore and
+# needs no database. Clear every ambient NEXUSCORE_* first, so a shell that
+# has been used for pg_test.sh cannot point Core at a database and make the
+# whole run fail before a module is ever started. Then set exactly what Core
+# requires to boot.
+Get-ChildItem Env: | Where-Object Name -like 'NEXUSCORE_*' | ForEach-Object {
+    Remove-Item "Env:$($_.Name)" -ErrorAction SilentlyContinue
+}
+$env:NEXUSCORE_WEBHOOK_SECRET   = 'wintest-secret'
 $env:NEXUSCORE_LISTEN_ADDR      = '127.0.0.1:8241'
 $env:NEXUSCORE_ADMIN_TOKEN      = 'wintest-token'
 $env:NEXUSCORE_MODULES          = 'ping'

@@ -55,7 +55,7 @@ Ordered by how much they block the system doing what it was built for.
 | [KB-4](FIXED_BUGS.md#kb-4) | Starting a running module wedged it permanently | **FIXED** | `defectcheck` ×2, `smoke-test.sh` | FIXED_BUGS |
 | [KB-5](FIXED_BUGS.md#kb-5) | `echo` doubled every event; the store was unbounded | **FIXED** | `defectcheck` ×3 | FIXED_BUGS |
 | [KB-6](FIXED_BUGS.md#kb-6) | One SSE client ate the whole shutdown budget | **FIXED** | `defectcheck`, measured live | FIXED_BUGS |
-| [KB-7](#kb-7) | Module processes got orphaned | **FIXED** | manual: scripts/manual/windows_test.ps1 |  Windows 11, PostgreSQL 16.14 |
+| [KB-7](#kb-7) | Module processes got orphaned | **FIXED** | manual: scripts/manual/windows_test.ps1 — Windows 11, native PowerShell 5.1, 2026-08-02 | here |
 | [KB-8](#kb-8) | The bus dropped at 64 events per subscriber, silently | **PARTLY FIXED** | `defectcheck` ×2 | here |
 | [KB-9](#kb-9) | Two folder watchers can be pointed at one folder | **OPEN** | `defectcheck` asserts it is still open | here |
 | [KB-10](#kb-10) | A dropped subscription is never re-established | **OPEN** | not checked — needs KB-20 | here |
@@ -64,7 +64,7 @@ Ordered by how much they block the system doing what it was built for.
 | [KB-13](FIXED_BUGS.md#kb-13) | An in-process module's `Start` context died with the response | **FIXED** | `defectcheck` | FIXED_BUGS |
 | [KB-14](FIXED_BUGS.md#kb-14) | Startup was serial and preceded the listener | **FIXED** | measured live: 13 ms vs 15 s | FIXED_BUGS |
 | [KB-15](#kb-15) | Nothing restarts a module that failed or died | **OPEN** | not checked — not built | here |
-| [KB-16](#kb-16) | `pgstore` does not run its own migrations | **OPEN** | not checked — needs PostgreSQL | here |
+| [KB-16](#kb-16) | `pgstore` does not run its own migrations | **OPEN** | manual: scripts/manual/pg_test.sh — Windows 11, PostgreSQL 16.14, 2026-08-02 | here |
 | [KB-17](#kb-17) | Losing `NEXUSCORE_SECRETS_KEY` is unrecoverable | **BY DESIGN** | n/a | here |
 | [KB-18](FIXED_BUGS.md#kb-18) | Module ids were unvalidated | **FIXED** | `defectcheck` | FIXED_BUGS |
 | [KB-19](FIXED_BUGS.md#kb-19) | `store.Store` carried two unrelated responsibilities | **FIXED** | compiles; no behaviour to check | FIXED_BUGS |
@@ -80,7 +80,7 @@ Ordered by how much they block the system doing what it was built for.
 | [KB-29](FIXED_BUGS.md#kb-29) | `autotest.sh` failed a green tree and blamed another run's output | **FIXED** | reproduced live, then `defectcheck` | FIXED_BUGS |
 | [KB-30](FIXED_BUGS.md#kb-30) | `OPERATIONS.md` described a Core that had not existed for three plans | **FIXED** | `defectcheck` ×2 | FIXED_BUGS |
 | [KB-31](#kb-31) | `?limit=` silently returns 100 while three other places promise "no limit" | **PARTLY FIXED** | `defectcheck` | here |
-| [KB-32](FIXED_BUGS.md#kb-32) | Migrations added after the first `docker compose up` are never applied | **FIXED** (docs) | not checked — needs Docker | FIXED_BUGS |
+| [KB-32](FIXED_BUGS.md#kb-32) | Migrations added after the first `docker compose up` are never applied | **FIXED** (docs) | manual: scripts/manual/docker_test.sh — Windows 11, Docker Desktop, postgres:16, 2026-08-02 | FIXED_BUGS |
 | [KB-33](#kb-33) | A workflow step bypasses the rule engine's spend limits | **OPEN** | `defectcheck` asserts it is still open | here |
 | [KB-34](#kb-34) | A fire-and-forget step reports success for a stopped module | **OPEN, BY DECISION** | `defectcheck` asserts it is still open | here |
 | [KB-35](FIXED_BUGS.md#kb-35) | `defectcheck` reported a missing file as a regression | **FIXED** | `root_test.go` ×5, `autotest.sh` step 17 ×2 | FIXED_BUGS |

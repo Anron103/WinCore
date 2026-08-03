@@ -49,6 +49,11 @@ been applied at all (KB-16).
 - Go 1.22.x.
 - `NEXUSCORE_DATABASE_URL` pointing at a database you can write to. The script
   inserts and deletes its own rows; it drops nothing.
+- Nothing else in the environment. Check 7 boots Core, and Core refuses to start
+  without `NEXUSCORE_WEBHOOK_SECRET` and `NEXUSCORE_ADMIN_TOKEN`; the script
+  supplies both itself, so an otherwise-empty shell is enough. If you export
+  `NEXUSCORE_*` variables of your own, Core inherits them — clear them first
+  rather than debugging the result.
 
 **How to get one**
 
@@ -90,7 +95,15 @@ This is the only way that fix stays honest.
 **Required**
 
 - `docker compose version` must work.
-- ~400 MB for `postgres:16` on first pull, port 5432 free, `psql` on `PATH`.
+- ~400 MB for `postgres:16` on first pull, `psql` on `PATH`.
+- **Port 5432 must belong to the container and nothing else.** Every check
+  queries `127.0.0.1:5432` from the host; a native PostgreSQL bound there answers
+  in the container's place, and the failures then read as compose defects (*"the
+  compose `command:` line was lost"*) rather than as a port collision. This is
+  the normal layout on Windows, where §1 is usually satisfied by an installed
+  service — stop it for the duration. Check 2 asserts the cluster identity seen
+  over the published port matches the one seen inside the container, so a
+  collision now fails by name instead of by accusation.
 
 **Destructive.** Step 3 runs `docker compose down -v`, dropping the
 `nexuscore-postgres-data` volume. Set `ALLOW_DESTROY=1` to confirm.
@@ -101,7 +114,7 @@ This is the only way that fix stays honest.
 ALLOW_DESTROY=1 ./scripts/manual/docker_test.sh
 ```
 
-**Expect** — six `PASS` lines and `== docker_test: 6 passed, 0 failed ==`.
+**Expect** — eight `PASS` lines and `== docker_test: 8 passed, 0 failed ==`.
 
 Check 5 is the interesting one: it **expects the new migration to be missing**.
 That is KB-32 reproducing on purpose. Check 6 then asserts the documented
@@ -268,6 +281,11 @@ replication itself was checked."*
 
 **Two databases, quickly**
 
+Pick ports nothing else holds. 5433 is what the PostgreSQL installer falls back
+to when 5432 is taken, so on a machine that satisfied §1 with a native install,
+`pg-a` below will collide with it and the harness will read the wrong server —
+use 5443/5444 there instead, and change the two `export` lines to match.
+
 ```bash
 docker run -d --name pg-a -e POSTGRES_PASSWORD=x -p 5433:5432 postgres:16 -c wal_level=logical
 docker run -d --name pg-b -e POSTGRES_PASSWORD=x -p 5434:5432 postgres:16 -c wal_level=logical
@@ -322,7 +340,8 @@ Three claims depend on it:
   decision nobody verified is indistinguishable from an accident.
 
 **Required:** §1 green, `NEXUSCORE_DATABASE_URL` set, Go 1.22.x, `curl`, port
-8251 free.
+8251 free. As in §1, the script supplies Core's own required configuration; any
+`NEXUSCORE_*` you export yourself is inherited by the Core it starts.
 
 **Run**
 

@@ -75,6 +75,21 @@ $DC up -d >/dev/null 2>&1
 if wait_ready; then ok "postgres reported healthy"
 else bad "postgres never became healthy" "$($DC logs --tail 5 postgres 2>&1)"; fi
 
+# Every check below queries 127.0.0.1:5432 from the host. If a native PostgreSQL
+# is also bound there it answers instead of the container, and the failures read
+# as compose defects ("the compose 'command:' line was lost") rather than as a
+# port collision. Compare the cluster identity seen from inside the container
+# with the one seen over the published port; they must be the same server.
+cid_in="$($DC exec -T postgres psql -U nexuscore -d nexuscore -tAX \
+  -c 'SELECT system_identifier FROM pg_control_system()' 2>/dev/null | tr -dc '0-9')"
+cid_out="$(q 'SELECT system_identifier FROM pg_control_system()' | tr -dc '0-9')"
+if [ -n "$cid_in" ] && [ "$cid_in" = "$cid_out" ]; then
+  ok "127.0.0.1:5432 is the compose container"
+else
+  bad "127.0.0.1:5432 is NOT the compose container" \
+      "container=$cid_in host=$cid_out — another PostgreSQL owns 5432; stop it, or every check below tests the wrong server"
+fi
+
 missing=""
 for t in events module_records rules schedules tasks workflows workflow_runs; do
   [ "$(q "SELECT to_regclass('public.$t') IS NOT NULL")" = "t" ] || missing="$missing $t"

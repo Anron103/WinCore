@@ -67,6 +67,7 @@ go build -o "$BIN/nexuscore" nexuscore/core/cmd/nexuscore || { echo "restart_tes
 
 start_core() {
   NEXUSCORE_LISTEN_ADDR="$ADDR" NEXUSCORE_ADMIN_TOKEN="$TOKEN" NEXUSCORE_MODULES="" \
+    NEXUSCORE_WEBHOOK_SECRET=restarttest-secret \
     NEXUSCORE_RULES_ENABLED=1 NEXUSCORE_SCHEDULER_ENABLED=1 NEXUSCORE_WORKFLOWS_ENABLED=1 \
     "$BIN/nexuscore" >>"$BIN/core.log" 2>&1 &
   echo $! > "$BIN/pid"
