@@ -4,12 +4,22 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 // tempPrefix names the scratch file an atomic write goes through. It is
 // distinctive so that a file left behind by a crash is identifiable as ours
 // rather than mistaken for a secrets file.
 const tempPrefix = ".nexuscore-secrets-"
+
+// How long a replace may spend waiting out a reader that holds the target
+// open. See replaceFile: this bound exists on Windows and is inert elsewhere.
+// A quarter of a second is far longer than any read of this file takes and far
+// shorter than a person would notice on the one API call that writes it.
+const (
+	replaceAttempts = 25
+	replaceDelay    = 10 * time.Millisecond
+)
 
 // writeFileAtomic replaces path with data, or leaves path exactly as it was.
 //
@@ -70,12 +80,38 @@ func writeFileAtomic(path string, data []byte) (err error) {
 	if err = os.Chmod(tmpName, 0o600); err != nil {
 		return fmt.Errorf("set mode on %s: %w", tmpName, err)
 	}
-	// On Windows this is MoveFileEx with MOVEFILE_REPLACE_EXISTING: it fails
-	// rather than corrupts if another process holds the target open without
-	// FILE_SHARE_DELETE, and a failed rename leaves the old file intact, which
-	// is the outcome to prefer for this file above all others.
-	if err = os.Rename(tmpName, path); err != nil {
+	if err = replaceFile(tmpName, path); err != nil {
 		return fmt.Errorf("replace %s: %w", path, err)
 	}
 	return nil
+}
+
+// replaceFile renames tmpName over path, waiting out a transient sharing
+// conflict.
+//
+// On Windows the rename is MoveFileEx with MOVEFILE_REPLACE_EXISTING, and it
+// fails rather than corrupts if anything holds the target open without
+// FILE_SHARE_DELETE — which Go's own os.Open does not request. A concurrent
+// reader of the secrets file, including another part of Core, is therefore
+// enough to make a write fail with "Access is denied". POSIX has no equivalent:
+// there a rename over an open file always succeeds and the reader keeps the
+// bytes it had.
+//
+// Failing outright would be wrong for a conflict that lasts microseconds, and
+// retrying forever would be wrong for a file genuinely held open, so this waits
+// a bounded time and then reports the real error. The old file stays intact
+// either way, which is the property that matters most here.
+func replaceFile(tmpName, path string) error {
+	var err error
+	for attempt := 0; attempt < replaceAttempts; attempt++ {
+		if err = os.Rename(tmpName, path); err == nil {
+			return nil
+		}
+		if !isSharingConflict(err) {
+			return err
+		}
+		time.Sleep(replaceDelay)
+	}
+	return fmt.Errorf("still held open after %s: %w",
+		time.Duration(replaceAttempts)*replaceDelay, err)
 }

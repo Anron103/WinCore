@@ -18,9 +18,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // newTestStore builds a FileStore over a temp directory with a known key,
@@ -237,7 +239,12 @@ func TestEachWriteUsesAFreshNonce(t *testing.T) {
 }
 
 func TestFilePermissionsAreOwnerOnly(t *testing.T) {
-	if os.Getenv("GOOS") == "windows" {
+	// runtime.GOOS, not os.Getenv("GOOS"): GOOS is a build constant, and the
+	// environment variable of that name is unset in a test binary. The guard
+	// read the environment and so never fired, which made this assertion run
+	// on Windows — where Go reports 0666 for any writable file and this failed
+	// for a reason that has nothing to do with the secrets file.
+	if runtime.GOOS == "windows" {
 		t.Skip("POSIX modes do not apply")
 	}
 	ctx := context.Background()
@@ -305,6 +312,18 @@ func TestSaveIsAtomic(t *testing.T) {
 	var torn int
 	var mu sync.Mutex
 
+	// On Windows a rename cannot replace a file that anything holds open, so
+	// four readers looping with no pause keep the target permanently
+	// unavailable and no bounded retry in writeFileAtomic can ever win. A
+	// short pause makes them a process polling the file rather than one that
+	// never lets go — thousands of reads still happen across the run, and
+	// every torn state is still visible. On POSIX the pause is zero and this
+	// test is exactly what it was.
+	var readerPause time.Duration
+	if runtime.GOOS == "windows" {
+		readerPause = 200 * time.Microsecond
+	}
+
 	for i := 0; i < readers; i++ {
 		wg.Add(1)
 		go func() { // an operator running `cat`, or a second process reading it
@@ -314,6 +333,9 @@ func TestSaveIsAtomic(t *testing.T) {
 				case <-stop:
 					return
 				default:
+				}
+				if readerPause > 0 {
+					time.Sleep(readerPause)
 				}
 				data, err := os.ReadFile(fs.path)
 				if err != nil || len(data) == 0 {

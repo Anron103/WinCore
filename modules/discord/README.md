@@ -76,9 +76,37 @@ curl -X PUT http://localhost:8080/api/v1/secrets/discord.bot_token \
   -d '{"value":"<bot token>"}'
 ```
 
-The bot also needs the **Message Content** privileged intent enabled for the
-application in the Discord developer portal. Without it Discord delivers an
-empty `content` for most messages.
+### The Message Content intent, and how to avoid needing it
+
+By default the module reads messages, which requires the **Message Content**
+privileged intent enabled for the application in the Discord developer portal
+(**Bot** → *Privileged Gateway Intents*, then Save). Without it Discord
+delivers an empty `content` for every message the bot did not send, was not
+mentioned in, and did not receive as a DM.
+
+Passing a privileged intent that is not enabled there does not degrade — it
+fails. Discord closes the Gateway with **close code 4014** and `Start` returns:
+
+```
+discord: open gateway (...): websocket: close 4014: Disallowed intent(s).
+```
+
+**A Core that only sends messages does not need any of this.** Set:
+
+```bash
+export NEXUSCORE_DISCORD_INBOUND=false
+```
+
+and the module identifies with no intents at all, registers no message handler,
+and publishes nothing on `module.discord.message_received`. Sending goes over
+the REST API and is unaffected. Past 10,000 users Discord requires a review
+before the privileged toggle works at all, so this is the difference between
+configuring a module and waiting on an approval.
+
+Unset means `true`, which is the behaviour this module has always had. A value
+that is not a boolean is refused at `Start` rather than read as `false`: a
+misspelled `false` that quietly disabled reading would look like Discord failing
+to deliver.
 
 ## Running it
 

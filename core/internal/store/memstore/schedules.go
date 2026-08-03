@@ -48,8 +48,12 @@ func (s *Store) ListSchedules(_ context.Context) ([]scheduler.Schedule, error) {
 
 	out := make([]scheduler.Schedule, len(s.schedules))
 	copy(out, s.schedules)
+	// created_at ASC, id ASC — see ListTasks in tasks.go.
 	sort.SliceStable(out, func(i, j int) bool {
-		return out[i].CreatedAt.Before(out[j].CreatedAt)
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
 	})
 	return out, nil
 }

@@ -140,8 +140,18 @@ func (s *Store) ListTasks(_ context.Context, f tasks.Filter) ([]tasks.Task, erro
 		}
 		out = append(out, t)
 	}
+	// Newest first, ties broken by id descending — the same total order as
+	// pgstore's `ORDER BY updated_at DESC, id DESC`. The tiebreak is not
+	// decoration: UpdatedAt comes from time.Now, whose resolution on Windows
+	// is coarse enough that tasks created in one call share a timestamp to the
+	// last digit. Without it the two stores answer the same query differently,
+	// and the one that looks correct depends on the clock of the machine the
+	// tests happen to run on.
 	sort.SliceStable(out, func(i, j int) bool {
-		return out[i].UpdatedAt.After(out[j].UpdatedAt)
+		if !out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
+			return out[i].UpdatedAt.After(out[j].UpdatedAt)
+		}
+		return out[i].ID > out[j].ID
 	})
 	if f.Limit > 0 && len(out) > f.Limit {
 		out = out[:f.Limit]

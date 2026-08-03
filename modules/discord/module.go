@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,14 +31,53 @@ const moduleID = "discord"
 // only the module boundary Core itself authenticates.
 const secretBotToken = moduleID + ".bot_token"
 
-// gatewayIntents are the Gateway intents this module identifies with:
-// messages in guild channels and in DMs, plus the privileged Message Content
-// intent (without it Discord delivers empty Content for most messages).
+// envInbound turns the inbound half off. Unset means on, which is what this
+// module has always done.
+const envInbound = "NEXUSCORE_DISCORD_INBOUND"
+
+// inboundIntents are what the inbound half needs: messages in guild channels
+// and in DMs, plus the privileged Message Content intent, without which
+// Discord delivers empty Content for every message the bot did not send, was
+// not mentioned in, and did not receive as a DM. Reading those is the entire
+// point of the inbound half, so it asks for the intent rather than running
+// degraded and publishing blanks.
+//
 // Message Content must also be enabled for the application in the Discord
-// developer portal — see README.md.
-const gatewayIntents = discordgo.IntentsGuildMessages |
+// developer portal. Passing a privileged intent that is not enabled there does
+// not warn — Discord closes the connection with code 4014 and Start fails. See
+// README.md.
+const inboundIntents = discordgo.IntentsGuildMessages |
 	discordgo.IntentsDirectMessages |
 	discordgo.IntentsMessageContent
+
+// intentsFor is what the module identifies with, given whether it is reading.
+//
+// A send-only Core needs no intents at all: messages go out over the REST API,
+// and the Gateway connection exists only because Discord requires a session.
+// Asking for privileged intents it will never use would force an operator
+// through the developer-portal approval — and, past 10,000 users, a review —
+// to run a module that does not read anything.
+func intentsFor(inbound bool) discordgo.Intent {
+	if inbound {
+		return inboundIntents
+	}
+	return discordgo.IntentsNone
+}
+
+// inboundEnabled reads envInbound. An unparseable value is refused rather than
+// defaulted: silently reading "flase" as "off" would turn a typo into a Core
+// that is quietly deaf, and the failure would look like Discord not delivering.
+func inboundEnabled() (bool, error) {
+	raw, ok := os.LookupEnv(envInbound)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return true, nil
+	}
+	on, err := strconv.ParseBool(strings.TrimSpace(raw))
+	if err != nil {
+		return false, fmt.Errorf("discord: %s=%q is not a boolean; use true or false", envInbound, raw)
+	}
+	return on, nil
+}
 
 // server implements modulev1.ModuleServiceServer for the Discord module.
 //
@@ -120,6 +161,13 @@ func (s *server) Start(ctx context.Context, _ *modulev1.StartRequest) (_ *module
 	}
 	s.run.reset()
 
+	// Configuration before anything is acquired: a bad value here must fail
+	// before a token is read, not after a Gateway connection is open.
+	inbound, err := inboundEnabled()
+	if err != nil {
+		return nil, err
+	}
+
 	defer func() {
 		if err != nil {
 			s.teardownLocked(context.Background())
@@ -147,7 +195,7 @@ func (s *server) Start(ctx context.Context, _ *modulev1.StartRequest) (_ *module
 	if err != nil {
 		return nil, fmt.Errorf("discord: new session: %w", scrub(err, token))
 	}
-	session.Identify.Intents = gatewayIntents
+	session.Identify.Intents = intentsFor(inbound)
 	// Retry 429s in sendWithBackoff rather than in DiscordGo's uninterruptible
 	// time.Sleep — see backoff.go.
 	session.ShouldRetryOnRateLimit = false
@@ -155,9 +203,14 @@ func (s *server) Start(ctx context.Context, _ *modulev1.StartRequest) (_ *module
 
 	session.AddHandler(func(*discordgo.Session, *discordgo.Connect) { s.gatewayOpen.Store(true) })
 	session.AddHandler(func(*discordgo.Session, *discordgo.Disconnect) { s.gatewayOpen.Store(false) })
-	session.AddHandler(func(sess *discordgo.Session, m *discordgo.MessageCreate) {
-		s.onMessage(sess, m, core)
-	})
+	// Registered only when reading. With the intent not requested, Discord
+	// sends no MESSAGE_CREATE for guild channels anyway, and a handler that
+	// could only ever publish blank content is worse than no handler.
+	if inbound {
+		session.AddHandler(func(sess *discordgo.Session, m *discordgo.MessageCreate) {
+			s.onMessage(sess, m, core)
+		})
+	}
 
 	if err := session.Open(); err != nil {
 		return nil, fmt.Errorf("discord: open gateway (is the bot token valid and Discord reachable?): %w",
@@ -185,7 +238,12 @@ func (s *server) Start(ctx context.Context, _ *modulev1.StartRequest) (_ *module
 		s.watchSendRequests(runCtx, stream, session)
 	}()
 
-	log.Printf("discord: started; publishing %s, watching %s", topicMessageReceived, topicSendRequest)
+	if inbound {
+		log.Printf("discord: started; publishing %s, watching %s", topicMessageReceived, topicSendRequest)
+	} else {
+		log.Printf("discord: started send-only (%s=false); watching %s, publishing nothing",
+			envInbound, topicSendRequest)
+	}
 	return &modulev1.StartResponse{}, nil
 }
 

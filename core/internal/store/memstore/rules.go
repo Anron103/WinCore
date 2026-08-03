@@ -47,8 +47,12 @@ func (s *Store) ListRules(_ context.Context) ([]rules.Rule, error) {
 
 	out := make([]rules.Rule, len(s.rules))
 	copy(out, s.rules)
+	// created_at ASC, id ASC — see ListTasks in tasks.go.
 	sort.SliceStable(out, func(i, j int) bool {
-		return out[i].CreatedAt.Before(out[j].CreatedAt)
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
 	})
 	return out, nil
 }

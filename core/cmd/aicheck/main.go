@@ -395,7 +395,7 @@ func checkLive(bin string) error {
 		return fmt.Errorf("store the live API key: %w", err)
 	}
 	if err := h.mgr.StartAll(context.Background()); err != nil {
-		return fmt.Errorf("StartAll against the live provider: %w", err)
+		return fmt.Errorf("StartAll against the live provider: %w", h.startFailure(err))
 	}
 	defer func() { _ = h.mgr.StopAll(context.Background()) }()
 
@@ -634,6 +634,19 @@ func (h *harness) moduleInfo() (module.Info, bool) {
 		}
 	}
 	return module.Info{}, false
+}
+
+// startFailure replaces Manager.StartAll's error with the module's own.
+// StartAll reports only which modules failed, which is right for Core — it
+// starts the rest and logs each error — and useless as a harness's entire
+// output. The Manager records the real reason against the module; this reads
+// it back. See the same function in discordcheck.
+func (h *harness) startFailure(err error) error {
+	info, ok := h.moduleInfo()
+	if !ok || info.Error == "" {
+		return err
+	}
+	return fmt.Errorf("%w — the module reported: %s", err, info.Error)
 }
 
 // publishRequest drives the module the way any other part of the system would:

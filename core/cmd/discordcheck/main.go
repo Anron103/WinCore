@@ -189,7 +189,7 @@ func checkLive(bin string) error {
 		return fmt.Errorf("store the live token: %w", err)
 	}
 	if err := h.mgr.StartAll(context.Background()); err != nil {
-		return fmt.Errorf("StartAll with a live token: %w", err)
+		return fmt.Errorf("StartAll with a live token: %w", h.startFailure(err))
 	}
 	defer func() { _ = h.mgr.StopAll(context.Background()) }()
 
@@ -315,6 +315,25 @@ func (h *harness) moduleInfo() (module.Info, bool) {
 		}
 	}
 	return module.Info{}, false
+}
+
+// startFailure replaces Manager.StartAll's error with the module's own.
+//
+// StartAll deliberately reports only which modules failed — it starts the rest
+// and one broken module must not read as a Core failure — so its error is
+// "module: 1 module(s) failed to start: [discord]" and says nothing about why.
+// That is the right answer for Core, which logs each module's error as it
+// starts, and the wrong one for a harness whose entire output is that line: it
+// turns "your bot lacks the Message Content intent" into an unactionable
+// failure, which is the KB-29 and KB-35 defect class again.
+//
+// The Manager records the real error against the module. This reads it back.
+func (h *harness) startFailure(err error) error {
+	info, ok := h.moduleInfo()
+	if !ok || info.Error == "" {
+		return err
+	}
+	return fmt.Errorf("%w — the module reported: %s", err, info.Error)
 }
 
 // coreStillWorks confirms a module's Start failure left Core itself intact:

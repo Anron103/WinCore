@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/bwmarrin/discordgo"
 	"google.golang.org/grpc"
 
 	modulev1 "nexuscore/proto/gen/go/modulev1"
@@ -219,5 +221,68 @@ func TestWatchSendRequestsReturnsOnCancel(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("watchSendRequests did not return after its context was cancelled")
+	}
+}
+
+// ---------------------------------------------------- inbound configuration
+
+// Unset means read, which is what this module did before the switch existed.
+// A default that silently turned the inbound half off would be a Core that
+// looks healthy and never publishes.
+func TestInboundEnabledDefaultsOn(t *testing.T) {
+	t.Setenv(envInbound, "")
+	on, err := inboundEnabled()
+	if err != nil || !on {
+		t.Fatalf("inboundEnabled() with %s empty = %v, %v; want true, nil", envInbound, on, err)
+	}
+	os.Unsetenv(envInbound)
+	if on, err := inboundEnabled(); err != nil || !on {
+		t.Fatalf("inboundEnabled() with %s unset = %v, %v; want true, nil", envInbound, on, err)
+	}
+}
+
+func TestInboundEnabledParsesBothWays(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{
+		{"false", false}, {"FALSE", false}, {"0", false}, {"f", false},
+		{"true", true}, {"TRUE", true}, {"1", true}, {" false ", false},
+	} {
+		t.Setenv(envInbound, tc.raw)
+		got, err := inboundEnabled()
+		if err != nil || got != tc.want {
+			t.Errorf("inboundEnabled() with %q = %v, %v; want %v, nil", tc.raw, got, err, tc.want)
+		}
+	}
+}
+
+// A typo must be refused, not read as "off". A misspelled "false" that quietly
+// disabled reading would surface as Discord failing to deliver messages, which
+// is the wrong place to go looking.
+func TestInboundEnabledRefusesNonBoolean(t *testing.T) {
+	for _, raw := range []string{"flase", "off", "yes", "no", "maybe"} {
+		t.Setenv(envInbound, raw)
+		if _, err := inboundEnabled(); err == nil {
+			t.Errorf("inboundEnabled() accepted %q; a value it cannot read must be refused", raw)
+		} else if !strings.Contains(err.Error(), envInbound) {
+			t.Errorf("error for %q does not name the variable: %v", raw, err)
+		}
+	}
+}
+
+// The point of the switch: a send-only module must not ask Discord for a
+// privileged intent, because passing one that is not enabled in the developer
+// portal closes the Gateway with 4014 and fails Start.
+func TestIntentsForSendOnlyAsksForNoPrivilege(t *testing.T) {
+	if got := intentsFor(false); got&discordgo.IntentsMessageContent != 0 {
+		t.Errorf("send-only intents %d still request Message Content", got)
+	}
+	if got := intentsFor(true); got&discordgo.IntentsMessageContent == 0 {
+		t.Errorf("reading intents %d do not request Message Content, so content would arrive empty", got)
+	}
+	if got := intentsFor(true); got&discordgo.IntentsGuildMessages == 0 ||
+		got&discordgo.IntentsDirectMessages == 0 {
+		t.Errorf("reading intents %d do not cover both guild messages and DMs", got)
 	}
 }

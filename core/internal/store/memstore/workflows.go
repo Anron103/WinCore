@@ -64,8 +64,12 @@ func (s *Store) ListWorkflows(_ context.Context) ([]workflows.Workflow, error) {
 	for i := range out {
 		out[i].Steps = append([]workflows.Step(nil), out[i].Steps...)
 	}
+	// created_at ASC, id ASC — see ListTasks in tasks.go.
 	sort.SliceStable(out, func(i, j int) bool {
-		return out[i].CreatedAt.Before(out[j].CreatedAt)
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
 	})
 	return out, nil
 }
@@ -234,8 +238,13 @@ func (s *Store) ListRuns(_ context.Context, f workflows.RunFilter) ([]workflows.
 		}
 		out = append(out, r)
 	}
+	// updated_at DESC, id DESC — see ListTasks in tasks.go for why the
+	// tiebreak is required rather than tidy.
 	sort.SliceStable(out, func(i, j int) bool {
-		return out[i].UpdatedAt.After(out[j].UpdatedAt)
+		if !out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
+			return out[i].UpdatedAt.After(out[j].UpdatedAt)
+		}
+		return out[i].ID > out[j].ID
 	})
 	if f.Limit > 0 && len(out) > f.Limit {
 		out = out[:f.Limit]

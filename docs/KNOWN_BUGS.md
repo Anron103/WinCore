@@ -85,6 +85,10 @@ Ordered by how much they block the system doing what it was built for.
 | [KB-34](#kb-34) | A fire-and-forget step reports success for a stopped module | **OPEN, BY DECISION** | `defectcheck` asserts it is still open | here |
 | [KB-35](FIXED_BUGS.md#kb-35) | `defectcheck` reported a missing file as a regression | **FIXED** | `root_test.go` ×5, `autotest.sh` step 17 ×2 | FIXED_BUGS |
 | [KB-36](FIXED_BUGS.md#kb-36) | A crash mid-write to the secrets file lost every credential | **FIXED** | `secrets` package tests ×13 | FIXED_BUGS |
+| [KB-37](#kb-37) | `memstore` and `pgstore` answer the same list query in different orders | **FIXED** | `memstore` tests, manual: `go test` on Windows, 2026-08-03 | here |
+| [KB-38](#kb-38) | Replacing the secrets file fails on Windows while anything is reading it | **FIXED** | `TestSaveIsAtomic` on Windows, 2026-08-03 | here |
+| [KB-39](#kb-39) | Two tests asserted POSIX behaviour on every platform, and failed on Windows | **FIXED** | `go test` on Windows, 2026-08-03 | here |
+| [KB-40](#kb-40) | The three live harnesses reported a module's start failure without its reason | **FIXED** | manual: `discordcheck` against a real bot, 2026-08-03 | here |
 
 ## The live worklist
 
@@ -998,6 +1002,180 @@ current ones, and `core/cmd/defectcheck` keeps them honest.
 
 ---
 
+## KB-37
+### `memstore` and `pgstore` answer the same list query in different orders
+
+**Status: FIXED.** Found by running `go test` on Windows for the first time.
+
+**Symptom.** `ListTasks` returned oldest-first where `pgstore` returns
+newest-first, for the same three tasks. Swapping a Core from `memstore` to
+PostgreSQL changed what `/api/v1/tasks` returned without any call changing.
+
+**Reproduce** — on Windows, or on any host whose clock granularity exceeds the
+time it takes to create three records:
+
+```
+--- FAIL: TestListTasksFilters
+    tasks_test.go:148: ListTasks is not newest-first: [{ID:task-1 ...
+        CreatedAt:2026-08-03 09:46:01.2177978 ...} {ID:task-2 ... same ...}]
+```
+
+**Why.** `pgstore` orders `updated_at DESC, id DESC`. `memstore` compared
+timestamps alone:
+
+```go
+sort.SliceStable(out, func(i, j int) bool {
+	return out[i].UpdatedAt.After(out[j].UpdatedAt)
+})
+```
+
+`After` is false in both directions for equal times, so a stable sort left the
+insertion order untouched. `time.Now` on Windows has a resolution of roughly
+15ms by default, which is long enough for a whole test to run inside one tick —
+all three records shared a timestamp to the last digit. On Linux the
+nanoseconds differ and the missing tiebreak never shows.
+
+The interesting part is what this says about the harnesses. `taskcheck` step 13
+prints `filters: ListTasks narrows by module and status, newest first` and has
+always passed, because on the machine that ran it the clock happened to break
+the tie the right way. It was asserting a property the code did not have.
+
+**Fixed by** giving `memstore` the same total order as `pgstore` — id
+descending for `updated_at`, id ascending for `created_at` — in `ListTasks`,
+`ListRuns`, `ListRules`, `ListSchedules` and `ListWorkflows`. All five had the
+defect; only the first was caught, because only tasks are created fast enough in
+a test to collide.
+
+**Still ambiguous, deliberately:** `ListEvents` and `ListEventsByTopic` order by
+`created_at DESC` in *both* stores with no tiebreak, so they agree with each
+other and neither is deterministic. Fixing that means picking a second column
+for the events table; it is not the same defect and is not fixed here.
+
+---
+
+## KB-38
+### Replacing the secrets file fails on Windows while anything is reading it
+
+**Status: FIXED.** Same run as KB-37.
+
+**Symptom.** `PUT /api/v1/secrets/{key}` fails with
+`replace C:\...\secrets.enc: ... Access is denied.` while any other process —
+an operator's editor, a backup agent, a second reader inside Core — has the
+file open. Nothing is lost; the write simply does not happen.
+
+**Reproduce.**
+
+```
+--- FAIL: TestSaveIsAtomic
+    file_store_test.go:336: Set: replace ...\secrets.enc:
+        rename ...\.nexuscore-secrets-1490018320 ...\secrets.enc: Access is denied.
+```
+
+**Why.** `writeFileAtomic` renames a temp file over the target, which is right
+and is what KB-36 established. On POSIX a rename over an open file always
+succeeds. On Windows it is `MoveFileEx` with `MOVEFILE_REPLACE_EXISTING`, which
+refuses when an open handle lacks `FILE_SHARE_DELETE` — and Go's own `os.Open`
+does not request it, so an ordinary Go reader is enough to block the write.
+`atomic_write.go` already documented this behaviour in a comment; nothing acted
+on it, because nothing had run the test on Windows.
+
+**Fixed by** `replaceFile`: retry the rename for up to 250ms when the error is a
+sharing conflict, then report it. Failing after a quarter of a second is right
+for a file genuinely held open; failing instantly was wrong for a conflict that
+lasts microseconds. The classification is platform-specific
+(`sharing_windows.go`, `sharing_other.go`) so that on POSIX a failed rename is
+still reported immediately — there it is always a real error.
+
+**The guarantee is unchanged.** A failed replace leaves the previous file
+intact, which for this file is the outcome to prefer over every other.
+
+---
+
+## KB-39
+### Two tests asserted POSIX behaviour on every platform
+
+**Status: FIXED.** Neither was a product defect; both failed a correct Core.
+
+**Symptom.** `TestFilePermissionsAreOwnerOnly` reported `secrets file mode is
+666`, and `TestRepoFileJoinsAgainstResolvedRoot` reported `repoFile returned a
+relative path "\somewhere\nexuscore\..."` — naming the KB-35 fallback that had
+in fact been removed.
+
+**Why.** The first had a Windows guard that never fired:
+
+```go
+if os.Getenv("GOOS") == "windows" {   // GOOS is a build constant
+```
+
+`GOOS` is not in a test binary's environment, so the check was always false and
+the POSIX-mode assertion ran everywhere. Windows reports 0666 for any writable
+file, so it failed on a file with correct permissions.
+
+The second set the root to `/somewhere/nexuscore`. On Windows that is
+`\somewhere\nexuscore` — rooted, but not absolute, because `filepath.IsAbs`
+requires a volume. The fixture was wrong, not `repoFile`.
+
+**Fixed by** `runtime.GOOS` in the first and a volume-qualified root in the
+second. Both are worth an entry because of what they cost: a test that fails a
+correct tree is the defect class KB-29 and KB-35 are both about, and this is the
+third instance. **A skip guard that never fires is worse than no guard** — it
+reports a platform difference as a product failure, in the package that holds
+credentials.
+
+---
+
+## KB-40
+### The live harnesses reported a start failure without its reason
+
+**Status: FIXED.** Found by being unable to diagnose a real Discord failure for
+two hours.
+
+**Symptom.** `discordcheck`'s live half failed with its entire output being:
+
+```
+FAIL: live check: StartAll with a live token: module: 1 module(s) failed to start: [discord]
+```
+
+No cause, no close code, nothing to act on. The same held for `telegramcheck`
+and `aicheck`.
+
+**Why.** `Manager.StartAll` deliberately reports only *which* modules failed —
+it starts the rest, because one broken module must not read as a Core failure,
+and it collects names rather than errors:
+
+```go
+var failed []string
+for _, name := range order {
+	if err := m.Start(ctx, name); err != nil {
+		failed = append(failed, name)
+	}
+}
+```
+
+That is right for Core, which logs each module's error as it starts. It is wrong
+for a harness whose *only* output is that line. The Manager records the real
+error against the module and every harness already had a `moduleInfo()` helper
+reading `Manager.List()` — the information was one call away on a path that
+never made it.
+
+**What it cost.** The actual error was
+`websocket: close 4014: Disallowed intent(s)` — the Message Content privileged
+intent was not enabled in the Discord Developer Portal. One line, immediately
+actionable, and invisible. Three rounds of guessing at the token, the network
+and the channel id went into recovering it.
+
+**Fixed by** a `startFailure` helper in all three harnesses that swaps in
+`Info.Error` when the Manager has one. `StartAll` is unchanged: its contract is
+correct for its caller, and the harness is the one that needed the detail.
+
+**This is the third instance of the class.** KB-29 was a harness that failed a
+green tree and blamed another run's output; KB-35 was a harness that reported a
+missing file as a regression. This one reported a real failure and withheld the
+diagnosis. **A harness is not finished when it detects a failure — it is
+finished when the output says what to do about it.**
+
+---
+
 ## Where these came from
 
 | Source | What it contributed |
@@ -1011,6 +1189,8 @@ current ones, and `core/cmd/defectcheck` keeps them honest.
 | This sweep | Fixes and regression checks for KB-1..KB-8, KB-13, KB-14, KB-18, KB-19, KB-21; `defectcheck` |
 | The Plan K sweep | KB-29 through KB-32 — the test harness, the compose migrations, and two documents that had drifted away from the code they describe |
 | The Plan M merge | No new entries. It found one defect in its own harness — the startup log wrote a peer's database password, because Plan L logged peer addresses and Plan M turned a peer address into a connection string — and fixed it in the same change (`sync.RedactPeerAddr`), so it was never a shipped defect. It also widened KB-16 and KB-32 above, which is where its operational cost lands. |
+| The first live Discord run | KB-40 — the harnesses could detect a start failure but not explain one. Found the moment a real credential was pointed at them, which is the whole argument for MANUAL_TESTS §4 existing. |
+| The first Windows `go test` run | KB-37 through KB-39 — an ordering defect the Linux clock hid, a Windows rename that no POSIX test could reach, and two fixtures that failed a correct tree. Three of the four failures were in test code; the fourth was real and had been shipped. |
 | The Plan N merge | Two entries, KB-33 and KB-34, both open and both known before the code was written. KB-33 is the one that matters: the workflow engine can publish into a module that charges per event, and KB-2's limits live inside `rules.Engine` where it cannot reach them. KB-34 is a documented compromise rather than an oversight — four of five modules publish no result, so a step against one of them cannot mean more than "the request was sent". |
 
 ---

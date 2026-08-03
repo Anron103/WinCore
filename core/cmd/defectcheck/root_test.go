@@ -112,7 +112,11 @@ func TestRepoFileJoinsAgainstResolvedRoot(t *testing.T) {
 	prev := resolvedRoot
 	t.Cleanup(func() { resolvedRoot = prev })
 
-	resolvedRoot = filepath.FromSlash("/somewhere/nexuscore")
+	// The root has to be absolute on the host this runs on, and "/somewhere"
+	// is not absolute on Windows: filepath.IsAbs wants a volume, so
+	// `\somewhere\nexuscore` is rooted but relative and this test failed on a
+	// correct repoFile. Take the volume from the working directory.
+	resolvedRoot = absoluteTestRoot(t)
 	got := repoFile("core/internal/api/server.go")
 	want := filepath.Join(resolvedRoot, "core/internal/api/server.go")
 	if got != want {
@@ -121,4 +125,18 @@ func TestRepoFileJoinsAgainstResolvedRoot(t *testing.T) {
 	if !filepath.IsAbs(got) {
 		t.Errorf("repoFile returned a relative path %q; that is the fallback KB-35 removed", got)
 	}
+}
+
+// absoluteTestRoot builds a root that is absolute on this platform without
+// touching the disk — it names a directory that does not exist, because
+// repoFile only joins and must not care.
+func absoluteTestRoot(t *testing.T) string {
+	t.Helper()
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	// "" on Unix, "C:" or similar on Windows.
+	root := filepath.VolumeName(wd) + string(filepath.Separator)
+	return filepath.Join(root, "somewhere", "nexuscore")
 }
