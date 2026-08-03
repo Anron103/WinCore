@@ -55,7 +55,7 @@ Ordered by how much they block the system doing what it was built for.
 | [KB-4](FIXED_BUGS.md#kb-4) | Starting a running module wedged it permanently | **FIXED** | `defectcheck` ×2, `smoke-test.sh` | FIXED_BUGS |
 | [KB-5](FIXED_BUGS.md#kb-5) | `echo` doubled every event; the store was unbounded | **FIXED** | `defectcheck` ×3 | FIXED_BUGS |
 | [KB-6](FIXED_BUGS.md#kb-6) | One SSE client ate the whole shutdown budget | **FIXED** | `defectcheck`, measured live | FIXED_BUGS |
-| [KB-7](#kb-7) | Module processes got orphaned | **PARTLY FIXED** | Unix path in every module harness; Windows unverified | here |
+| [KB-7](#kb-7) | Module processes got orphaned | **FIXED** | manual: scripts/manual/windows_test.ps1 |  Windows 11, PostgreSQL 16.14 |
 | [KB-8](#kb-8) | The bus dropped at 64 events per subscriber, silently | **PARTLY FIXED** | `defectcheck` ×2 | here |
 | [KB-9](#kb-9) | Two folder watchers can be pointed at one folder | **OPEN** | `defectcheck` asserts it is still open | here |
 | [KB-10](#kb-10) | A dropped subscription is never re-established | **OPEN** | not checked — needs KB-20 | here |

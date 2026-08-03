@@ -126,7 +126,7 @@ echo "== 7. Core boots against this database and serves =="
 if command -v go >/dev/null 2>&1; then
   BIN="$(mktemp -d)"
   if go build -o "$BIN/nexuscore" nexuscore/core/cmd/nexuscore 2>/tmp/pgb.err; then
-    NEXUSCORE_LISTEN_ADDR=127.0.0.1:8231 NEXUSCORE_ADMIN_TOKEN=pgtest-token \
+    NEXUSCORE_LISTEN_ADDR=127.0.0.1:8231 NEXUSCORE_ADMIN_TOKEN=pgtest-token NEXUSCORE_WEBHOOK_SECRET=pgtest-secret \
       NEXUSCORE_MODULES="" "$BIN/nexuscore" >/tmp/pgcore.log 2>&1 &
     corepid=$!
     sleep 3
