@@ -56,9 +56,16 @@ fi
 [ -f go.work ] || { echo "restart_test: run me from the repository root" >&2; exit 2; }
 command -v curl >/dev/null 2>&1 || { echo "restart_test: curl is not on PATH" >&2; exit 2; }
 command -v go   >/dev/null 2>&1 || { echo "restart_test: go is not on PATH" >&2; exit 2; }
+command -v openssl >/dev/null 2>&1 || {
+  echo "restart_test: openssl is not on PATH." >&2
+  echo "              Check 4 posts a webhook, and /api/v1/webhooks/{source} requires an" >&2
+  echo "              HMAC-SHA256 signature that has to be computed somewhere. Git Bash" >&2
+  echo "              ships openssl; so does every Linux distribution." >&2
+  exit 2; }
 
 ADDR=127.0.0.1:8251
 TOKEN=restart-test-token
+SECRET=restarttest-secret
 AUTH="Authorization: Bearer $TOKEN"
 BIN="$(mktemp -d)"
 trap 'kill $(cat "$BIN/pid" 2>/dev/null) 2>/dev/null; rm -rf "$BIN"' EXIT INT TERM
@@ -67,7 +74,7 @@ go build -o "$BIN/nexuscore" nexuscore/core/cmd/nexuscore || { echo "restart_tes
 
 start_core() {
   NEXUSCORE_LISTEN_ADDR="$ADDR" NEXUSCORE_ADMIN_TOKEN="$TOKEN" NEXUSCORE_MODULES="" \
-    NEXUSCORE_WEBHOOK_SECRET=restarttest-secret \
+    NEXUSCORE_WEBHOOK_SECRET="$SECRET" \
     NEXUSCORE_RULES_ENABLED=1 NEXUSCORE_SCHEDULER_ENABLED=1 NEXUSCORE_WORKFLOWS_ENABLED=1 \
     "$BIN/nexuscore" >>"$BIN/core.log" 2>&1 &
   echo $! > "$BIN/pid"
@@ -80,17 +87,54 @@ start_core() {
 stop_core() { kill "$(cat "$BIN/pid")" 2>/dev/null; wait "$(cat "$BIN/pid")" 2>/dev/null; sleep 1; }
 api() { curl -s -H "$AUTH" -H 'Content-Type: application/json' "$@"; }
 
+# resp METHOD PATH [BODY] — sets RESP_CODE and RESP_BODY.
+#
+# A create that fails must be able to say why. The first version of this script
+# threw the response away and guessed in the failure message, and the guess was
+# wrong: it blamed NEXUSCORE_WORKFLOWS_ENABLED and an unapplied migration for
+# what was a misspelled JSON field, and cost an operator a trip through the
+# config and the migrations before anyone read the 400 body. See KB-45.
+RESP_CODE=""; RESP_BODY=""
+resp() {
+  if [ $# -ge 3 ]; then
+    RESP_CODE="$(curl -s -o "$BIN/resp" -w '%{http_code}' -H "$AUTH" \
+      -H 'Content-Type: application/json' -X "$1" "http://$ADDR$2" -d "$3")"
+  else
+    RESP_CODE="$(curl -s -o "$BIN/resp" -w '%{http_code}' -H "$AUTH" \
+      -H 'Content-Type: application/json' -X "$1" "http://$ADDR$2")"
+  fi
+  RESP_BODY="$(cat "$BIN/resp" 2>/dev/null)"
+}
+id_of() { echo "$1" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p'; }
+
+# The webhook route verifies an HMAC-SHA256 of the raw body against
+# NEXUSCORE_WEBHOOK_SECRET, and verifySignature rejects an empty header before
+# it looks at the secret — so an unsigned POST is 401 whatever the secret is.
+# printf, not echo: the signature covers the bytes curl sends, and -d sends no
+# trailing newline.
+sign() { printf '%s' "$1" | openssl dgst -sha256 -hmac "$SECRET" | awk '{print $NF}'; }
+webhook() {
+  RESP_CODE="$(curl -s -o "$BIN/resp" -w '%{http_code}' -H "$AUTH" \
+    -H 'Content-Type: application/json' -H "X-NexusCore-Signature: $(sign "$2")" \
+    -X POST "http://$ADDR/api/v1/webhooks/$1" -d "$2")"
+  RESP_BODY="$(cat "$BIN/resp" 2>/dev/null)"
+}
+
 echo "== 1. first boot =="
 if start_core; then ok "Core booted against PostgreSQL and answered /healthz"
 else bad "Core did not come up" "$(tail -5 "$BIN/core.log")"; echo "== cannot continue =="; exit 1; fi
 
 echo
 echo "== 2. a rule created now is present after a restart =="
-rid="$(api -X POST "http://$ADDR/api/v1/rules" \
-  -d '{"name":"restart-probe","topic":"restart.probe","action":{"type":"notify","module":"ping"}}' \
-  | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+# "kind", not "type": rules.Action.Kind is json:"kind", and encoding/json drops
+# an unknown key in silence, so "type" left Kind empty and Validate refused it.
+# "enabled" is sent because nothing defaults it to true — a rule created without
+# it is stored disabled, which reloads correctly and would never fire.
+resp POST /api/v1/rules \
+  '{"name":"restart-probe","topic":"restart.probe","action":{"kind":"notify","module":"ping"},"enabled":true}'
+rid="$(id_of "$RESP_BODY")"
 if [ -z "$rid" ]; then
-  bad "could not create a rule" "$(api "http://$ADDR/api/v1/rules")"
+  bad "could not create a rule" "HTTP $RESP_CODE — $RESP_BODY"
 else
   stop_core; start_core
   if api "http://$ADDR/api/v1/rules" | grep -q "restart-probe"; then
@@ -102,22 +146,37 @@ fi
 
 echo
 echo "== 3. a workflow survives too =="
-wid="$(api -X POST "http://$ADDR/api/v1/workflows" \
-  -d '{"name":"restart-wf","trigger":"restart.probe","steps":[{"module":"ping","action":"noop","result_topic":"module.ping.noop_result","timeout_seconds":5}]}' \
-  | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+# Three corrections, all of them the same mistake in different places:
+#   trigger   — handleWebhook publishes "webhook."+source, so a run started by
+#               POST /api/v1/webhooks/restart.probe is triggered by
+#               webhook.restart.probe. Workflow.matches tests the trigger as a
+#               literal topic pattern; "restart.probe" never matched it.
+#   module_id — workflows.Step.ModuleID is json:"module_id", not "module".
+#   enabled   — as with the rule above, nothing defaults it, and a disabled
+#               workflow reloads from the store and never starts a run, which
+#               is indistinguishable from the defect check 4 exists to catch.
+# timeout is deliberately absent: Normalize gives an unset step
+# DefaultStepTimeout (30s), which is what check 4 needs — long enough that the
+# run is still parked on it when Core is killed two seconds later.
+resp POST /api/v1/workflows \
+  '{"name":"restart-wf","trigger":"webhook.restart.probe","enabled":true,"steps":[{"module_id":"ping","action":"noop","result_topic":"module.ping.noop_result"}]}'
+wid="$(id_of "$RESP_BODY")"
 if [ -n "$wid" ]; then
   stop_core; start_core
   if api "http://$ADDR/api/v1/workflows" | grep -q "restart-wf"; then ok "the workflow reloaded from the store"
   else bad "the workflow did not come back" ""; fi
 else
-  bad "could not create a workflow" "is NEXUSCORE_WORKFLOWS_ENABLED honoured, and is 0007_workflows.sql applied?"
+  bad "could not create a workflow" "HTTP $RESP_CODE — $RESP_BODY"
 fi
 
 echo
 echo "== 4. an interrupted run is ABANDONED as failed, not left running =="
 # The step names a result topic and no module is running, so the run parks on
 # its timeout. Killing Core mid-wait is the interruption.
-api -X POST "http://$ADDR/api/v1/webhooks/restart.probe" -d '{}' >/dev/null 2>&1
+webhook restart.probe '{}'
+if [ "$RESP_CODE" != "202" ] && [ "$RESP_CODE" != "200" ] && [ "$RESP_CODE" != "204" ]; then
+  echo "        (webhook POST answered HTTP $RESP_CODE — $RESP_BODY)"
+fi
 sleep 2
 stop_core
 start_core

@@ -65,16 +65,69 @@ function publish(evt) {
   for (const res of sseClients) res.write(frame)
 }
 
-// Seed a little history so the stream isn't empty on first load.
-publish(makeEvent('module.echo.started', 'echo', { message: 'echo module ready' }))
-publish(makeEvent('webhook.github', 'github', { action: 'push', ref: 'refs/heads/main' }))
+// EMPTY=1 starts with no modules, no events and no heartbeat.
+//
+// MANUAL_TESTS.md §5 asks whether the panels explain themselves when there is
+// nothing to show — the state a fresh Core is actually in, and the one a
+// developer never sees, because this mock seeds three modules and starts
+// ticking before the browser connects. Without a way to ask for it, that check
+// could only be performed by editing this file, which means it was not being
+// performed.
+const EMPTY = process.env.NEXUSCORE_MOCK_EMPTY === '1'
 
-// A heartbeat so the live stream visibly updates during development.
-let tick = 0
-setInterval(() => {
-  tick += 1
-  publish(makeEvent('module.echo.tick', 'echo', { tick, at: new Date().toISOString() }))
-}, 5000).unref?.()
+// NEXUSCORE_MOCK_FAIL makes chosen routes answer 500, for the same reason
+// EMPTY exists: §5 asks what the dashboard does when an action fails, and
+// every route here succeeds. Without a switch, that check could only be
+// performed by editing this file — which means it was not being performed.
+//
+// Comma-separated, any of: start, config, secrets, events.
+const FAILABLE = ['start', 'config', 'secrets', 'events']
+const FAIL = new Set(
+  (process.env.NEXUSCORE_MOCK_FAIL || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean),
+)
+
+// A typo must not read as "fail nothing". NEXUSCORE_MOCK_FAIL=strat would
+// otherwise run the whole checklist against a mock that never fails, and
+// report a pass for a check that was never performed.
+for (const name of FAIL) {
+  if (!FAILABLE.includes(name)) {
+    // eslint-disable-next-line no-console
+    console.error(
+      `mock: NEXUSCORE_MOCK_FAIL contains ${JSON.stringify(name)}; ` +
+        `expected any of ${FAILABLE.join(', ')}`,
+    )
+    process.exit(2)
+  }
+}
+
+const fails = (name) => FAIL.has(name)
+
+if (EMPTY) {
+  modules.clear()
+  secrets.clear()
+} else {
+  // Seed a little history so the stream isn't empty on first load.
+  publish(makeEvent('module.echo.started', 'echo', { message: 'echo module ready' }))
+  publish(makeEvent('webhook.github', 'github', { action: 'push', ref: 'refs/heads/main' }))
+
+  // A heartbeat so the live stream visibly updates during development.
+  //
+  // It only ticks while echo is running. That is not decoration: this interval
+  // used to fire unconditionally, so stopping echo in the module rail left
+  // `module.echo.tick` arriving every five seconds, and MANUAL_TESTS.md §5's
+  // start/stop check looked like it had failed when the dashboard was correct
+  // and the mock was the inconsistent one. A fixture that contradicts itself
+  // costs more than the fidelity it saves.
+  let tick = 0
+  setInterval(() => {
+    if (modules.get('echo')?.status !== 'running') return
+    tick += 1
+    publish(makeEvent('module.echo.tick', 'echo', { tick, at: new Date().toISOString() }))
+  }, 5000).unref?.()
+}
 
 // ---- HTTP helpers ----------------------------------------------------------
 
@@ -138,6 +191,7 @@ const server = http.createServer(async (req, res) => {
 
   // GET /api/v1/events?limit=N
   if (method === 'GET' && pathname === '/api/v1/events') {
+    if (fails('events')) return sendJSON(res, 500, { error: 'event store unavailable' })
     const raw = Number(searchParams.get('limit'))
     const limit = Number.isFinite(raw) && raw > 0 ? raw : 100
     return sendJSON(res, 200, events.slice(0, limit))
@@ -160,17 +214,32 @@ const server = http.createServer(async (req, res) => {
   let m = pathname.match(/^\/api\/v1\/modules\/([^/]+)\/(start|stop)$/)
   if (m && method === 'POST') {
     const name = decodeURIComponent(m[1])
+    if (fails('start')) return sendJSON(res, 500, { error: 'module manager unavailable' })
     const mod = modules.get(name)
     if (!mod) return sendJSON(res, 500, { error: `module "${name}" is not registered` })
     const status = m[2] === 'start' ? 'running' : 'stopped'
     mod.status = status
     mod.error = ''
-    publish(makeEvent(`module.${name}.${m[2] === 'start' ? 'started' : 'stopped'}`, name, { name, status }))
+    // "core.module.started", source "core" — matching what the Core's
+    // handleStartModule/handleStopModule publish, byte for byte.
+    //
+    // This used to publish `module.${name}.started` from the server side, which
+    // no Core has ever done: `module.<id>.*` is the *module's* namespace (see
+    // module.ValidName and modules/ping, which publishes its own start event
+    // there). So the mock invented traffic the real system does not produce,
+    // and MANUAL_TESTS.md §5 told operators to start and stop a module to make
+    // events — which worked here and did nothing against a Core.
+    // docs/KNOWN_BUGS.md KB-43.
+    publish(makeEvent(`core.module.${m[2] === 'start' ? 'started' : 'stopped'}`, 'core', {
+      module: name,
+      status,
+    }))
     return sendJSON(res, 200, { name, status })
   }
 
   // GET /api/v1/secrets — names only.
   if (method === 'GET' && pathname === '/api/v1/secrets') {
+    if (fails('secrets')) return sendJSON(res, 500, { error: 'secrets backend unavailable' })
     return sendJSON(res, 200, [...secrets.keys()])
   }
 
@@ -201,6 +270,7 @@ const server = http.createServer(async (req, res) => {
 
   // GET /api/v1/config
   if (method === 'GET' && pathname === '/api/v1/config') {
+    if (fails('config')) return sendJSON(res, 500, { error: 'configuration unavailable' })
     return sendJSON(res, 200, config)
   }
 
@@ -227,4 +297,6 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, () => {
   // eslint-disable-next-line no-console
   console.log(`mock NexusCore Core listening on http://localhost:${PORT} (token: ${TOKEN})`)
+  if (EMPTY) console.log('NEXUSCORE_MOCK_EMPTY=1 — no modules, no secrets, no events, no heartbeat')
+  if (FAIL.size) console.log(`NEXUSCORE_MOCK_FAIL=${[...FAIL].join(',')} — those routes answer 500`)
 })

@@ -418,43 +418,408 @@ cannot cost anything.
 
 **Why the suite cannot.** No browser. `npm run test` covers `format.js` and SSE
 frame parsing — the two pieces with logic, 14 tests. **No component is
-covered.** A change to `ConfigPanel.jsx`, `EventStream.jsx`, `ModuleRail.jsx`,
-`SecretsPanel.jsx`, `StatusBar.jsx` or `TokenGate.jsx` is unverified by
-anything automated.
+covered.** A change to any of the eight — `ConfigPanel.jsx`, `EmptyState.jsx`,
+`EventStream.jsx`, `ModuleControls.jsx`, `ModuleRail.jsx`, `SecretsPanel.jsx`,
+`StatusBar.jsx`, `TokenGate.jsx` — is unverified by anything automated.
 
-**Required:** Node 18+, a browser. No Core and no database — `web/mock/server.js`
-stands in for both.
+**Required:** Node 18+, a browser, ports 8080, 8090 and 5173 free. Part A needs
+no Core and no database. Part B needs a built Core and still no database.
 
-**Run**
+### Three windows, and what belongs in each
 
-```bash
-cd web && npm ci
-npm run mock &      # Core stand-in
-npm run dev         # http://localhost:5173
+Every confusing result in this section comes from losing track of which server
+answered. Fix the ports once and the ambiguity goes away — **the mock is always
+8080, the Core is always 8090**, and both can run at the same time.
+
+| | **M** — mock | **V** — dashboard | **C** — Core |
+| --- | --- | --- | --- |
+| Directory | `C:\Projects\Claude\WinCore\web` | `C:\Projects\Claude\WinCore\web` | `C:\Projects\Claude\WinCore` |
+| Command | `npm.cmd run mock` | `npm.cmd run dev` | `.\bin\nexuscore.exe` |
+| Port | 8080 | 5173 | 8090 |
+| Token | `dev-token` | — | `manual-test-token` |
+| Process | `node.exe` | `node.exe` | `nexuscore.exe` |
+| `GET /api/v1/modules` | three: `echo`, `discord`, `obsidian` | — | one: `echo` |
+| Event stream | a tick every 5s while `echo` runs | — | silent until something happens |
+
+Window **V** points at one of them at a time: 8080 by default, 8090 when
+`NEXUSCORE_CORE_URL` says so. It reads that at startup, so switching targets
+means restarting **V**, not reloading the browser.
+
+**The module count is the quickest tell and needs no token to interpret.**
+Three modules is the mock, one is the Core. A `401` here almost always means the
+right token aimed at the wrong port.
+
+### Part A — against the mock
+
+**1. Install, in window V.** Use `npm.cmd`, not `npm`: in PowerShell the bare
+name resolves to `npm.ps1`, which a default execution policy refuses to load
+(`running scripts is disabled on this system`). The `.cmd` shim is the same npm
+and no policy governs it.
+
+```powershell
+cd C:\Projects\Claude\WinCore\web
+npm.cmd ci
 ```
 
-**Checklist** — all nine, after any component change:
+Two warnings are expected. `npm ci` reports two vulnerabilities — four
+dev-server advisories in `vite` and `esbuild`, recorded with their mitigation in
+[KB-41](KNOWN_BUGS.md#kb-41). **Do not run `npm audit fix --force`**; it would
+take vite from 5.x to 8.x and rewrite the build `autotest.sh` step 19 verifies.
+The `allow-scripts` warning about `esbuild@0.21.5` is harmless — that postinstall
+only verifies a platform binary that is already installed.
+
+**2. Clear a stale token, in window V.** The mock reads
+`NEXUSCORE_ADMIN_TOKEN || 'dev-token'`, and §4 and the smoke test both leave that
+variable set. Window M inherits it if you spawn M from V.
+
+```powershell
+Remove-Item env:NEXUSCORE_ADMIN_TOKEN -ErrorAction SilentlyContinue
+```
+
+**3. Start the mock in its own window M.** Not in the background: two checks
+require killing and restarting it, and you want its log visible.
+
+```powershell
+Start-Process powershell -ArgumentList '-NoExit','-ExecutionPolicy','Bypass','-Command',
+  'cd C:\Projects\Claude\WinCore\web; npm.cmd run mock'
+```
+
+**4. Read M's first line.** It prints both facts you need — that it bound the
+port, and which token it took:
+
+```
+mock NexusCore Core listening on http://localhost:8080 (token: dev-token)
+```
+
+**If that line is absent the mock is not running**, and nothing you type at the
+gate can work. Do not continue; see *Troubleshooting*.
+
+**5. Start the dashboard in window V**, then open <http://localhost:5173> and
+log in with the token from step 4.
+
+```powershell
+npm.cmd run dev
+```
+
+On Linux or macOS, steps 3 and 5 are `npm run mock &` and `npm run dev`.
+PowerShell 5.1 has neither `&&` nor a trailing `&` — both are parse errors, not
+quiet no-ops — which is why the Windows path uses `Start-Process`.
+
+**What the mock gives you.** Three modules — `echo` running, `discord` stopped,
+`obsidian` failed with `secrets backend unavailable` — one seeded secret whose
+value must never be rendered, two seeded events, and a tick every five seconds
+while `echo` is running.
+
+### The checklist
+
+All fourteen, after any component change. Checks 1–8 and 10 run against the mock
+as started above. Checks 9 and 11–13 each need M restarted with a switch; 14
+needs M stopped.
 
 ```
 [ ] Token gate: a wrong token is refused with a visible message, not a blank page
-[ ] Token gate: the right token gets in, and a reload does not ask again
+[ ] Token gate: the right token gets in, and a reload returns to the gate —
+    the token is held in memory only and never written to browser storage
 [ ] Module rail: every configured module is listed with its real status
 [ ] Start/stop: the button acts, and the status changes without a manual reload
 [ ] Event stream: events appear live, newest first, and do not duplicate
-[ ] Event stream: kill the mock server — the UI says disconnected rather than
-    silently freezing (KB-10 is the Core-side twin of this)
+[ ] Event stream: kill the mock — the UI says disconnected rather than silently
+    freezing (KB-10 is the Core-side twin of this)
 [ ] Event stream: restart it — the stream re-establishes, or the UI says it will not
 [ ] Secrets: a value is never rendered, only its key (KB-26)
 [ ] Empty states: with no modules and no events, the panels explain rather than
-    showing an empty box
+    showing an empty box                          [NEXUSCORE_MOCK_EMPTY=1]
+[ ] Config panel: the running Core's settings are listed, and no secret value
+    appears among them
+[ ] Failure: a start that fails says so, and the rail does not show a status
+    the Core never reported                       [NEXUSCORE_MOCK_FAIL=start]
+[ ] Failure: the config panel explains a failed load rather than rendering a
+    blank card                                    [NEXUSCORE_MOCK_FAIL=config]
+[ ] Failure: "no secrets" and "could not load secrets" are visibly different
+    states, not the same empty box                [NEXUSCORE_MOCK_FAIL=secrets]
+[ ] Gate: with the mock stopped, the gate says it could not reach the Core —
+    wording distinct from a rejected token        [mock not running]
 ```
 
-The sixth is the one that matters most and is easiest to skip: a dashboard that
-silently stops updating is worse than one that reports being down, because it
-looks exactly like a quiet system.
+**Check 6 is the one that matters most and is easiest to skip.** A dashboard
+that silently stops updating is worse than one that reports being down, because
+it looks exactly like a quiet system.
 
-**A production build is separately worth running:** `npm run build` (43 modules).
-It catches import errors that `vite dev` tolerates.
+### Performing the awkward checks
+
+- **2 — wrong token, then right token.** Just reload. `AuthContext.jsx` keeps the
+  token in React state and nowhere else ("Plan C constraint: no browser
+  storage"), so every reload returns to the gate. **Do not go looking for site
+  data to clear — there is none**, and an admin bearer token surviving a reload
+  would be the defect, not the feature ([KB-42](KNOWN_BUGS.md#kb-42)).
+- **4 — start/stop.** `discord` starts stopped and `obsidian` failed, so both
+  buttons have something to act on. The rail must change without a reload.
+- **6 — kill the mock.** Ctrl+C in window M. Watch the dashboard; do *not*
+  reload it. The point is what an already-open page does.
+- **7 — restart it.** `npm.cmd run mock` again in M.
+- **8 — secrets.** `discord.bot_token` is seeded with the value
+  `seed-value-never-returned`. Search the rendered page and the network
+  responses for that string; finding it anywhere is a KB-26 failure.
+- **9, 11, 12, 13 — the switches.** The mock seeds data and every route
+  succeeds, so these five states are unreachable by default. Restart M with one
+  switch at a time:
+
+  ```powershell
+  $env:NEXUSCORE_MOCK_EMPTY = '1'; npm.cmd run mock       # check 9
+  $env:NEXUSCORE_MOCK_FAIL  = 'start'; npm.cmd run mock   # check 11
+  $env:NEXUSCORE_MOCK_FAIL  = 'config'; npm.cmd run mock  # check 12
+  $env:NEXUSCORE_MOCK_FAIL  = 'secrets'; npm.cmd run mock # check 13
+  ```
+
+  Set them in **window M** — the variable has to reach `node`, and V is a
+  different process. `NEXUSCORE_MOCK_FAIL` accepts a comma-separated list of
+  `start`, `config`, `secrets`, `events`, but run them one at a time: a
+  dashboard that renders one error well can hide another. A value it does not
+  recognise makes the mock **exit 2 rather than start**, because a typo that
+  quietly failed nothing would let you tick a check you never performed.
+- **14 — Core unreachable.** No switch. Stop M entirely and try to log in.
+  `TokenGate.jsx` distinguishes `UnauthorizedError` from everything else, so
+  "Couldn't reach the Core" and "The Core rejected that token" must read
+  differently. Only the second was ever exercised before 2026-08-03, and
+  confusing the two is exactly what a port collision produces.
+
+### Part B — against a real Core
+
+Part A tests the dashboard against `web/mock/server.js`. **The mock is a second,
+hand-maintained implementation of the Core's HTTP surface, and nothing checks
+that the two agree.** If a route drifts, the dashboard passes all fourteen
+checks and fails against the Core it ships with. The heartbeat defect found on
+2026-08-03 was that drift in miniature: harmless, and proof nobody was looking.
+
+Leave M and V running. The Core gets its own port, so nothing has to be stopped.
+
+**1. Build, in window C.** Note the directory: every block in Part A leaves you
+in `web\`, where `.\core\cmd\nexuscore` does not exist and `.\bin\nexuscore.exe`
+would resolve to `web\bin\`.
+
+**Stop the Core before rebuilding it.** Windows locks a running executable, so
+`go build -o bin\nexuscore.exe` fails with "the process cannot access the file
+because it is being used by another process" while window A holds it. The build
+error is easy to miss, and the symptom is a Core that keeps running the old
+binary and does not do what you just changed.
+
+```powershell
+cd C:\Projects\Claude\WinCore
+go build -o bin\nexuscore.exe .\core\cmd\nexuscore
+go build -o bin\ping.exe      .\modules\ping
+go build -o bin\notepadpp.exe .\modules\notepadpp
+go build -o bin\discord.exe   .\modules\discord
+mkdir C:\Projects\Claude\WinCore\tmp-watch -Force
+```
+
+`bin\` is gitignored and is the recommended output directory; `go build` creates
+it. `.exe` is not optional — Go's spawner needs the real extension.
+
+**2. Start the Core, in window A**, with enough modules that the rail has
+something to show. `NEXUSCORE_MODULES=echo` gives a one-row rail, which cannot
+test a rail:
+
+```powershell
+$env:NEXUSCORE_LISTEN_ADDR              = ':8090'
+$env:NEXUSCORE_ADMIN_TOKEN              = 'manual-test-token'
+$env:NEXUSCORE_WEBHOOK_SECRET           = 'manual-test-secret'
+$env:NEXUSCORE_RULES_ENABLED            = 'true'
+$env:NEXUSCORE_MODULES                  = 'echo,ping,notepadpp,discord'
+$env:NEXUSCORE_MODULE_PING_COMMAND      = '.\bin\ping.exe'
+$env:NEXUSCORE_MODULE_NOTEPADPP_COMMAND = '.\bin\notepadpp.exe'
+$env:NEXUSCORE_MODULE_DISCORD_COMMAND   = '.\bin\discord.exe'
+$env:NEXUSCORE_NOTEPADPP_FOLDER_PATH    = 'C:\Projects\Claude\WinCore\tmp-watch'
+.\bin\nexuscore.exe
+```
+
+What each one is for, because "start and stop `echo`" is a poor test of anything:
+
+| Module | In the rail | What it gives you |
+| --- | --- | --- |
+| `echo` | running | In-process. Republishes what it receives under `echo.<topic>`, so it turns one webhook into two events and shows the bus round-trip. Publishes nothing on its own. |
+| `ping` | running | Out-of-process. Publishes `module.ping.started` once at startup — the only module that announces itself, and the reason `module.<id>.*` is the module's namespace ([KB-43](KNOWN_BUGS.md#kb-43)). |
+| `notepadpp` | running | Out-of-process, watches `tmp-watch`. **Save a file into that folder and `module.notepadpp.file_changed` arrives in the dashboard live** — filesystem to module process to gRPC to the bus to SSE to React, end to end, in a browser. |
+| `discord` | **failed** | Starts with no valid token and fails cleanly, giving the rail a failed module with a real error — the state the mock fakes with `obsidian`. |
+
+Stopping and starting any of them publishes `core.module.started`/`.stopped`,
+so the rail and the stream can be checked against each other.
+
+**1b. Give the rail more than one row.** `echo` alone is a poor subject: it is
+in-process, it publishes only what it receives, and it announces nothing about
+itself, so a rail with one row cannot show much and start/stop produces only the
+`core.module.*` event Core writes. Three more modules need no credentials at
+all, and two of them turn an ordinary file save into a live event — which is the
+only way to see the stream move without touching the browser or a terminal.
+
+```powershell
+go build -o bin\ping.exe       .\modules\ping
+go build -o bin\notepadpp.exe  .\modules\notepadpp
+go build -o bin\obsidian.exe   .\modules\obsidian
+
+$watch = "$env:TEMP\nexuscore-manual"
+New-Item -ItemType Directory -Force -Path "$watch\notes", "$watch\vault" | Out-Null
+
+$env:NEXUSCORE_MODULES = 'echo,ping,notepadpp,obsidian'
+$env:NEXUSCORE_MODULE_PING_COMMAND      = '.\bin\ping.exe'
+$env:NEXUSCORE_MODULE_NOTEPADPP_COMMAND = '.\bin\notepadpp.exe'
+$env:NEXUSCORE_MODULE_OBSIDIAN_COMMAND  = '.\bin\obsidian.exe'
+$env:NEXUSCORE_NOTEPADPP_FOLDER_PATH    = "$watch\notes"
+$env:NEXUSCORE_OBSIDIAN_VAULT_PATH      = "$watch\vault"
+.\bin\nexuscore.exe
+```
+
+The per-module pattern is `NEXUSCORE_MODULE_<NAME>_COMMAND` for a binary Core
+spawns, or `_ADDR` for one you run yourself. The watched paths are read by the
+modules, but set on **Core** — `grpcmodule` spawns each module with
+`os.Environ()`, so they inherit window C's environment. Both paths must exist
+and be writable or those modules fail `Start`, which is their `no-config` check
+working rather than a fault.
+
+What each is good for here:
+
+| Module | Why it is worth attaching |
+| --- | --- |
+| `ping` | Publishes `module.ping.started` **every time it starts**. The only module that makes the rail's start button produce a module-sourced event, so it distinguishes "Core recorded my action" (`core.module.started`) from "the module says it is up". |
+| `notepadpp` | Watches a folder. Save a file in `$watch\notes` and `module.notepadpp.file_changed` appears in the stream within a second. |
+| `obsidian` | Same, over `$watch\vault`, publishing `module.obsidian.note_changed`. |
+| `echo` | Republishes anything it receives under `echo.<topic>`, so it doubles every event above and shows the bus round-trip. |
+
+**Save a file in one of those folders with the dashboard open.** That is the
+strongest form of check 5 available: an event created entirely outside the
+browser, outside Core's own API, arriving live. Nothing in Part A can do that —
+the mock's events all originate inside the mock.
+
+**3. Read the startup log** for which store you got. With
+`NEXUSCORE_DATABASE_URL` unset the Core uses `memstore` and needs no database.
+If §1, §2, §6 or §7 ran in that window the variable is still set and the log
+says `using pgstore (PostgreSQL)` instead. Either is fine — the dashboard cannot
+tell — but read the line rather than assuming.
+
+**4. Repoint the dashboard, in window V.** Ctrl+C first; Vite reads its proxy
+target at startup.
+
+```powershell
+$env:NEXUSCORE_CORE_URL = 'http://localhost:8090'
+npm.cmd run dev
+```
+
+**5. Reload <http://localhost:5173>** and log in with `manual-test-token`. The
+rail should now show one module. That change is your evidence the dashboard is
+reading a real Core.
+
+**6. Seed a secret** so check 8 has something to hide — and this time the
+encryption is real:
+
+```powershell
+$h = @{ Authorization = 'Bearer manual-test-token' }
+Invoke-RestMethod -Method Put "http://localhost:8090/api/v1/secrets/discord.bot_token" `
+  -Headers $h -ContentType 'application/json' -Body '{"value":"real-value-never-returned"}'
+```
+
+**7. Generate events.** A real
+Core publishes only what happens, there is no heartbeat, and an empty stream
+panel is the correct rendering of an idle Core.
+
+Start and stop publish `core.module.started` / `core.module.stopped`, source
+`core` — on both the Core and the mock, since [KB-43](KNOWN_BUGS.md#kb-43):
+
+```powershell
+Invoke-RestMethod -Method Post "http://localhost:8090/api/v1/modules/echo/stop"  -Headers $h
+Invoke-RestMethod -Method Post "http://localhost:8090/api/v1/modules/echo/start" -Headers $h
+```
+
+The webhook route exercises more of the system, and is worth doing as well:
+`echo` is subscribed to it, so one request produces two events —
+`webhook.manual`, then `echo.webhook.manual` — showing the bus round-trip in the
+panel rather than a single write:
+
+```powershell
+$secret = 'manual-test-secret'      # NEXUSCORE_WEBHOOK_SECRET
+$body   = '{"hello":"world"}'
+$hmac   = [System.Security.Cryptography.HMACSHA256]::new([Text.Encoding]::UTF8.GetBytes($secret))
+$sig    = ([BitConverter]::ToString($hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes($body))) -replace '-').ToLower()
+
+Invoke-RestMethod -Method Post "http://localhost:8090/api/v1/webhooks/manual" `
+  -Headers @{ Authorization = 'Bearer manual-test-token'; 'X-NexusCore-Signature' = $sig } `
+  -ContentType 'application/json' -Body $body
+```
+
+The signature is HMAC-SHA256 of the raw body, hex, keyed with
+`NEXUSCORE_WEBHOOK_SECRET`. The route also requires the admin token — that is
+[KB-12](KNOWN_BUGS.md#kb-12), still open.
+
+**An open stream logs nothing.** `withLogging` records a request after the
+handler returns, and an SSE connection does not return while it is open, so
+`GET /api/v1/events/stream` never appears in the Core's log until it closes. Its
+absence is not evidence of a problem. The `GET /api/v1/modules` line every five
+seconds is what tells you the dashboard is connected. To watch the stream
+directly:
+
+```powershell
+curl.exe -N -H "Authorization: Bearer manual-test-token" http://localhost:8090/api/v1/events/stream
+```
+
+**Which checks transfer.** 1–8, 10 and 14 apply unchanged and are the point of
+the exercise. Checks 9 and 11–13 do not: `NEXUSCORE_MOCK_EMPTY` and
+`NEXUSCORE_MOCK_FAIL` are mock switches with no Core equivalent. For 14, stop
+the Core rather than the mock.
+
+### Troubleshooting
+
+**`EADDRINUSE` / `bind: Only one usage of each socket address`.** Something holds
+the port. Find it by name:
+
+```powershell
+Get-NetTCPConnection -LocalPort 8080,8090,5173 -State Listen -ErrorAction SilentlyContinue |
+  Select-Object LocalPort, OwningProcess,
+    @{n='Process'; e={ (Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).ProcessName }}
+```
+
+`node.exe` is a mock or Vite; `nexuscore.exe` is a Core. Stop it with
+`Stop-Process -Id <pid>`, or move whichever server you are starting. Nothing in
+this repository uses 8080 by default except a plain `nexuscore.exe`
+(`NEXUSCORE_LISTEN_ADDR` defaults to `:8080`) — `smoke-test.sh` uses `:8099`,
+`windows_test.ps1` 8241/8242, `pg_test.sh` `:8231`, and
+`docker-compose.dev.yml` exposes only 5432. **The Core reports a taken port about
+six seconds after its last startup line** (observed twice, 2026-08-03); the
+pause is elsewhere in startup, and is not a hang.
+
+**Every token is rejected at the gate.** Almost always the right token at the
+wrong server, and a dead mock is the usual cause: if M exited on `EADDRINUSE`,
+V still proxies to 8080, so the login form reaches whatever else holds that port
+and `TokenGate.jsx` reports "The Core rejected that token" — accurate and
+completely misleading. Ask the port directly, without the browser or proxy:
+
+```powershell
+Invoke-RestMethod http://localhost:8080/api/v1/modules -Headers @{ Authorization = 'Bearer dev-token' }
+```
+
+Three modules means the mock is healthy and the token is right. `/healthz`
+cannot help here: it answers `{status, uptime_sec}` from both the mock and a
+real Core, by design.
+
+**The dashboard loads but every request fails.** V is proxying somewhere nothing
+is listening — usually `NEXUSCORE_CORE_URL` set without restarting V, or set in
+the wrong window.
+
+**Opening the Core in a browser returns `{"error":"unauthorized"}`.** That is the
+Core working. Every route but `/healthz` requires `Authorization: Bearer`, and an
+address bar sends no header. To check a Core is up without a token, use
+`http://localhost:8090/healthz` — it answers `{"status":"ok","uptime_sec":N}`.
+
+**Running the Core on 8080 instead of 8090** is fine if you do not need the mock
+at the same time: stop M, and skip Part B step 3, because V already proxies to
+8080 by default.
+
+**Only `echo` appears in the rail.** Correct against a real Core:
+`NEXUSCORE_MODULES=echo` registers exactly one. Three modules is the mock.
+
+### What `autotest.sh` already covers
+
+Step 19 runs `npm test` and `npm run build`, so the unit tests and the
+production build — which catches import errors `vite dev` tolerates — are
+covered by a green suite. **The fourteen checks above are the entire value of
+this section**, and none of them is reachable from a terminal.
 
 ---
 
@@ -474,22 +839,59 @@ replication itself was checked."*
 
 **Two databases, quickly**
 
-Pick ports nothing else holds. 5433 is what the PostgreSQL installer falls back
-to when 5432 is taken, so on a machine that satisfied §1 with a native install,
-`pg-a` below will collide with it and the harness will read the wrong server —
-use 5443/5444 there instead, and change the two `export` lines to match.
+Two things decide every address below, and only one of them is obvious.
+
+**Pick ports nothing else holds.** 5433 is what the PostgreSQL installer falls
+back to when 5432 is taken, so on a machine that satisfied §1 with a native
+install, a container published on 5433 will collide with it and the harness will
+read the wrong server. 5443/5444 are used below for that reason.
+
+**Do not put `127.0.0.1` in the two `export` lines.** `CREATE SUBSCRIPTION` is
+executed by node B's *PostgreSQL server*, which resolves the publisher's address
+inside its own container — where `127.0.0.1` is that container and the host's
+published ports do not exist. The address has to work from the host, because
+Core and `synccheck` connect from there, *and* from inside the other container.
+Under Docker Desktop `host.docker.internal` is the one name that does both; on
+Linux add `--add-host=host.docker.internal:host-gateway` to each `docker run`.
+This cost a run — [KB-44](KNOWN_BUGS.md#kb-44).
 
 ```bash
-docker run -d --name pg-a -e POSTGRES_PASSWORD=x -p 5433:5432 postgres:16 -c wal_level=logical
-docker run -d --name pg-b -e POSTGRES_PASSWORD=x -p 5434:5432 postgres:16 -c wal_level=logical
-for p in 5433 5434; do
+docker rm -f pg-a pg-b 2>/dev/null
+docker run -d --name pg-a -e POSTGRES_PASSWORD=x -p 5443:5432 postgres:16 -c wal_level=logical
+docker run -d --name pg-b -e POSTGRES_PASSWORD=x -p 5444:5432 postgres:16 -c wal_level=logical
+sleep 5
+for c in pg-a pg-b; do
   for f in deploy/migrations/*.sql; do
-    psql "postgres://postgres:x@127.0.0.1:$p/postgres?sslmode=disable" -f "$f"
+    docker exec -i "$c" psql -U postgres -d postgres -v ON_ERROR_STOP=1 < "$f" || break
   done
 done
-export NEXUSCORE_SYNC_TEST_DB_A='postgres://postgres:x@127.0.0.1:5433/postgres?sslmode=disable'
-export NEXUSCORE_SYNC_TEST_DB_B='postgres://postgres:x@127.0.0.1:5434/postgres?sslmode=disable'
+export NEXUSCORE_SYNC_TEST_DB_A='postgres://postgres:x@host.docker.internal:5443/postgres?sslmode=disable'
+export NEXUSCORE_SYNC_TEST_DB_B='postgres://postgres:x@host.docker.internal:5444/postgres?sslmode=disable'
 ```
+
+`docker rm -f` first: the containers survive a failed run, and `docker run`
+against a name already taken fails while leaving the *old* container up, so a
+second attempt silently tests whatever the first one built. Migrations go in
+through `docker exec` rather than a host `psql` because that reaches the
+container even when something else holds the port, and because it connects over
+the container's socket, where the image's `pg_hba.conf` trusts local
+connections — no password, and no argument mangling from a host shell.
+
+**Confirm before running.** Both databases must answer `logical` and report the
+same table count, and node B's container must be able to reach node A:
+
+```bash
+for c in pg-a pg-b; do
+  docker exec "$c" psql -U postgres -tAc "SHOW wal_level"
+  docker exec "$c" psql -U postgres -tAc \
+    "SELECT count(*) FROM information_schema.tables WHERE table_schema='public'"
+done
+docker exec pg-b psql "$NEXUSCORE_SYNC_TEST_DB_A" -tAc "select 1"
+```
+
+The last line is the one worth keeping. It asks node B's container exactly the
+question `CREATE SUBSCRIPTION` will ask it, and a `1` means the address is right
+from the only place whose opinion counts.
 
 **Run**
 
@@ -505,6 +907,22 @@ go build -o /tmp/synccheck nexuscore/core/cmd/synccheck
 which did not: `replicates`, `filtered`, `local-only`, `idempotent`,
 `aggregate`. **`filtered` and `local-only` matter more than `replicates`** — a
 sync that copies everything is easy and wrong.
+
+**Reading a peer failure.** Node B is started with two peers on purpose. One is
+node A; the other is `host=127.0.0.1 port=1`, unreachable by construction, and
+it buys two assertions from one process — an unreachable peer must not stop the
+reachable one, and its password must not reach the log. **Seeing it named in an
+error is the harness working, not a fault.** When both peers fail, the two
+errors are distinguishable by who produced them:
+
+| Error text | Who reported it | Means |
+| --- | --- | --- |
+| `dial tcp …: connectex:` / `dial tcp …: connection refused` | Core's own dialer, in Go | Core cannot reach the address from the host. |
+| `pq: could not connect to the publisher` | **PostgreSQL**, through Core | Core reached the database fine; the *database* could not reach the publisher. An address that is correct from the host and wrong from inside the container looks exactly like this. |
+
+`no peer line: no log line containing "sync peer" within 30s` is the symptom of
+the second: the subscription was never created, so the line that reports one
+never came.
 
 **The silent failure to watch for:** `CREATE PUBLICATION` succeeds on
 `wal_level = replica`. The catalog row appears, nothing errors, and the
@@ -559,6 +977,35 @@ its answer is a transaction; to test that, `kill -9` during a burst rather than
 between two.
 
 ---
+
+## Results on record
+
+| § | Run | Host | Outcome |
+| --- | --- | --- | --- |
+| 4 | 2026-08-03 | Windows, `autotest.sh` under Git Bash | **PASS, live.** All three live halves contacted the real service. Discord: Gateway open with the Message Content intent enabled in the portal, message delivered to the channel. Telegram: polling healthy, message delivered to the chat. AI: local Ollama `llama3.2:latest` at `http://localhost:11434/v1` answered. Both messages were confirmed by eye in the client, which is the half `live send:` cannot report. |
+| 5 Part A | 2026-08-03 | Windows, Chrome, `web/mock/server.js` | **PASS on the 9 checks that existed then.** Including the two that matter most: killing the mock produced "unreachable" rather than a silent freeze, and restarting it re-established the stream. Empty states pass under `NEXUSCORE_MOCK_EMPTY=1`. Check 2 was recorded as a failure and was not one; the checklist was wrong, see [KB-42](KNOWN_BUGS.md#kb-42). No component defect was found. **The run showed the section was too small**: five checks were added afterwards (config panel, three failure paths, Core unreachable) and none has been run. |
+| 5 Part B | 2026-08-04 | Windows, Chrome, real Core on `:8090`, pgstore, keyring | **Partial — and it earned its keep.** The dashboard authenticated against a real Core, the module rail showed the Core's one module, and the event stream delivered two live events from the webhook route. **It also found [KB-43](KNOWN_BUGS.md#kb-43) within minutes**: the mock published module lifecycle events on a topic only a module may use, and the Core published none at all. Both sides now publish `core.module.started`/`.stopped`; `autotest.sh` is 24/24 with the fix. Checks 1–4, 6–8, 10 and 14 against the real Core are still to run. |
+| 6 | 2026-08-04 | Windows, Git Bash, two `postgres:16` containers | **PASS, 13/13.** The offline half passed first try. The two-node half failed twice before it ran, both times on the environment and neither time on Core: this section's own ports collided with the native PostgreSQL left from §1, and its `127.0.0.1` peer address could not be resolved by the process that actually resolves it — node B's PostgreSQL, inside its container. That is [KB-44](KNOWN_BUGS.md#kb-44), and the setup above now says so. **Once the address was right, all thirteen passed, including the three that carry the weight**: `filtered`, `local-only` and `aggregate`. A sync that copied everything would have passed `replicates` and failed those, which is why they are separate lines. No component defect was found. |
+
+**Six of the seven are now on record.** §1, §2 and §3 were run on 2026-07-31
+and 2026-08-02 (see the *Verified by* column in
+[KNOWN_BUGS.md](KNOWN_BUGS.md) for KB-16, KB-32 and KB-7). Only §7 remains. It
+needs PostgreSQL — §2's compose file is the cheapest way to get it, and the two
+containers §6 leaves running will also do.
+
+**What §4 still does not cover, after that run.**
+
+- **The inbound half of Discord and Telegram.** Both harnesses open a
+  connection, report health, and send. Neither waits for a message to arrive,
+  so `onMessage` and the Telegram polling handler have never been observed
+  turning a real inbound message into a bus event. That is a gap in the
+  harness, not in the credentials — see `ROADMAP.md`.
+- **`NEXUSCORE_DISCORD_INBOUND=false`.** The send-only path is covered by unit
+  tests in `modules/discord`, not by a live run. The run on record used the
+  default, with the privileged intent enabled.
+- **A paid AI provider.** Ollama is free and local, so nothing about billing,
+  rate limits, or a provider's error shapes was exercised. KB-28 stays open on
+  reasoning alone.
 
 ## When you have run these
 

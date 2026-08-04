@@ -10,7 +10,7 @@ still has a regression check in `core/cmd/defectcheck`, and each still carries
 the reasoning a future change needs in order not to undo it. They moved so that
 this file answers one question only: *what is broken right now.*
 
-**The index below stays complete.** All 36 entries are listed, fixed and live
+**The index below stays complete.** All 44 entries are listed, fixed and live
 alike, and the last column says which file holds the body. Source comments
 across the tree cite `docs/KNOWN_BUGS.md KB-N`; every one of those still lands
 here and is forwarded from this table, so nothing was orphaned by the split.
@@ -45,7 +45,7 @@ non-fix next to it:
 
 Ordered by how much they block the system doing what it was built for.
 
-## Index — all 36, fixed and live
+## Index — all 44, fixed and live
 
 | Ref | What | Status | Verified by | Body |
 | --- | --- | --- | --- | --- |
@@ -85,10 +85,14 @@ Ordered by how much they block the system doing what it was built for.
 | [KB-34](#kb-34) | A fire-and-forget step reports success for a stopped module | **OPEN, BY DECISION** | `defectcheck` asserts it is still open | here |
 | [KB-35](FIXED_BUGS.md#kb-35) | `defectcheck` reported a missing file as a regression | **FIXED** | `root_test.go` ×5, `autotest.sh` step 17 ×2 | FIXED_BUGS |
 | [KB-36](FIXED_BUGS.md#kb-36) | A crash mid-write to the secrets file lost every credential | **FIXED** | `secrets` package tests ×13 | FIXED_BUGS |
-| [KB-37](#kb-37) | `memstore` and `pgstore` answer the same list query in different orders | **FIXED** | `memstore` tests, manual: `go test` on Windows, 2026-08-03 | here |
-| [KB-38](#kb-38) | Replacing the secrets file fails on Windows while anything is reading it | **FIXED** | `TestSaveIsAtomic` on Windows, 2026-08-03 | here |
-| [KB-39](#kb-39) | Two tests asserted POSIX behaviour on every platform, and failed on Windows | **FIXED** | `go test` on Windows, 2026-08-03 | here |
-| [KB-40](#kb-40) | The three live harnesses reported a module's start failure without its reason | **FIXED** | manual: `discordcheck` against a real bot, 2026-08-03 | here |
+| [KB-37](#kb-37) | `memstore` and `pgstore` answer the same list query in different orders | **FIXED** | `memstore` tests, manual: `go test` — Windows, 2026-08-03 | here |
+| [KB-38](#kb-38) | Replacing the secrets file fails on Windows while anything is reading it | **FIXED** | `TestSaveIsAtomic` — Windows, 2026-08-03 | here |
+| [KB-39](#kb-39) | Two tests asserted POSIX behaviour on every platform, and failed on Windows | **FIXED** | `go test` — Windows, 2026-08-03 | here |
+| [KB-40](#kb-40) | The three live harnesses reported a module's start failure without its reason | **FIXED** | manual: `discordcheck` against a real bot — Windows, 2026-08-03 | here |
+| [KB-41](#kb-41) | Four dev-server advisories in `vite`/`esbuild` with no fix in the 5.x line | **OPEN, ACCEPTED** | `npm audit` — Windows, 2026-08-03 | here |
+| [KB-42](#kb-42) | §5's checklist failed the dashboard for keeping the admin token out of browser storage | **FIXED** | manual: §5 run — Windows, 2026-08-03 | here |
+| [KB-43](#kb-43) | The web mock published module lifecycle events that a real Core never emitted | **FIXED** | `admin_lifecycle_test.go` ×4, manual: §5 Part B — Windows, 2026-08-04 | here |
+| [KB-44](#kb-44) | §6's setup built two databases that could not replicate to each other | **FIXED** (docs) | manual: §6 run — Windows 11, Docker Desktop, postgres:16, 2026-08-04 | here |
 
 ## The live worklist
 
@@ -1176,6 +1180,249 @@ finished when the output says what to do about it.**
 
 ---
 
+## KB-41
+### Four dev-server advisories in the web toolchain, two of them Windows-only
+
+**Status: OPEN, ACCEPTED.** Not a NexusCore defect — a dependency exposure with
+no patch on the line this project pins, accepted with a stated mitigation
+rather than silently carried.
+
+**Symptom.** `npm ci` in `web/` reports `2 vulnerabilities (1 moderate, 1
+high)`. `npm audit` expands them to four advisories:
+
+| Advisory | Package | What it permits |
+| --- | --- | --- |
+| [GHSA-67mh-4wv8-2f99](https://github.com/advisories/GHSA-67mh-4wv8-2f99) | esbuild ≤0.24.2 | Any website to send requests to the dev server and read the response |
+| [GHSA-4w7w-66w2-5vf9](https://github.com/advisories/GHSA-4w7w-66w2-5vf9) | vite ≤6.4.2 | Path traversal in optimized deps `.map` handling |
+| [GHSA-v6wh-96g9-6wx3](https://github.com/advisories/GHSA-v6wh-96g9-6wx3) | vite (launch-editor) | **NTLMv2 hash disclosure via UNC path handling — Windows only** |
+| [GHSA-fx2h-pf6j-xcff](https://github.com/advisories/GHSA-fx2h-pf6j-xcff) | vite | **`server.fs.deny` bypass via Windows alternate paths** |
+
+**Scope.** All four are in the **development server**. None affects
+`npm run build` output, the `dist/` the dashboard ships as, or any Go code. The
+only thing in this repository that runs `vite dev` is
+[MANUAL_TESTS.md §5](MANUAL_TESTS.md#5--the-dashboard-in-a-browser).
+
+That the two most serious are Windows-specific matters here more than it would
+elsewhere: **Windows is this project's target**, so the platform where the
+dashboard is most likely to be developed is the platform where a UNC path can
+make the machine authenticate to a remote SMB server and leak a credential
+hash.
+
+**Why it is not fixed.** `web/package.json` pins `vite ^5.4.11`. The advisory
+range is `<=6.4.2` and npm's `fixAvailable` is **vite 8.2.0** — three majors,
+flagged `isSemVerMajor`. There is no patched 5.x to move to. `npm audit fix
+--force` would take that jump and rewrite the build that `autotest.sh` step 19
+verifies, which is a larger and less predictable change than the exposure it
+closes.
+
+**Mitigation, and it is the whole of the control.** Exploiting any of these
+requires a malicious page open in a browser while the dev server is running.
+Vite binds localhost by default. So, for the duration of §5 only:
+
+- do not pass `--host`, which would put the dev server on the network;
+- do not browse untrusted sites while it is up;
+- stop it when the nine checks are done.
+
+**To close this** — upgrade vite to 8.x, then rerun `npm test`, `npm run build`
+and the §5 checklist. Config changes across three majors are likely, so it is
+work rather than a version bump, and it should not be done in the same session
+as running §5 against the current build.
+
+---
+
+## KB-42
+### The §5 checklist demanded the one thing the token gate refuses to do
+
+**Status: FIXED** (in the document — the code was already right).
+
+**Symptom.** Running [MANUAL_TESTS.md §5](MANUAL_TESTS.md) produced a failure on
+check 2:
+
+```
+[ ] Token gate: the right token gets in, and a reload does not ask again
+      → after reload the token is asked again
+```
+
+**Why that is not a defect.** `AuthContext.jsx` says so in its second line:
+
+> Plan C constraint: no browser storage. The token lives in React state and
+> nowhere else, so a page reload drops it and returns to the token screen.
+
+`TokenGate.jsx` repeats it, and the gate renders it to the operator: *"Held in
+memory for this session only — never stored in the browser."* Keeping an admin
+bearer token out of `localStorage` is a deliberate decision and the safer one.
+**A checklist item demanding it be persisted was asking for a credential leak.**
+
+**What it cost.** Three places in §5 were wrong, and two of them cost time
+rather than just being inert:
+
+- the checklist item itself, which failed a correct implementation;
+- "the gate stores it, so a reload will not ask again. To get back to it, clear
+  the site's storage: DevTools → Application → Storage → Clear site data" —
+  instructions for clearing storage that does not exist;
+- a troubleshooting note added the same day, telling an operator whose token was
+  refused to clear a cached credential that is never cached. That one was
+  written *from* the checklist, which is how a wrong document propagates.
+
+**Fixed by** inverting the check — a reload must return to the gate — and
+replacing both remedies with the reason.
+
+**Fourth instance of the class.** KB-29 (a harness blaming another run's
+output), KB-35 (a harness reporting a missing file as a regression), KB-40 (a
+harness withholding the diagnosis), and now a *checklist* failing correct code.
+The register has more entries about verification lying than about the system
+under test. **The thing that judges is not exempt from being wrong, and it is
+the least likely thing to be checked.**
+
+---
+
+## KB-43
+### The web mock publishes module lifecycle events that a real Core never emits
+
+**Status: FIXED** on both sides, the same day. Found on the first run of
+MANUAL_TESTS.md §5 Part B — the run that exists to find exactly this. The
+symptom below is what that run saw; the fix is at the end of the entry.
+
+**Symptom.** Against `web/mock/server.js`, stopping or starting a module in the
+dashboard puts an event in the stream. Against a real Core it puts nothing
+there, and the panel stays empty while the module rail updates normally. §5 told
+the operator to "start and stop `echo` to make events", which works on the mock
+and does nothing on the Core.
+
+**Why.** The mock publishes on the start/stop route:
+
+```js
+publish(makeEvent(`module.${name}.${m[2] === 'start' ? 'started' : 'stopped'}`, name, { name, status }))
+```
+
+`core/internal/api/admin.go` does not. `handleStartModule` and
+`handleStopModule` call `modules.Start`/`modules.Stop`, write JSON, and publish
+nothing. Nor does `echomodule`, which publishes only when it *receives* an event
+— it echoes under `echo.<topic>` and announces nothing about itself. An
+out-of-process module may publish its own `module.<name>.started` (`pingcheck`
+shows `ping` doing exactly that), but that is the module's choice, not
+something Core guarantees.
+
+**The mock was wrong to publish where it did, and that part is not a judgement
+call.** `module.<id>.*` is the *module's* namespace. Publishing
+`module.echo.started` from the server side imitates a message only the module
+may send, and for `ping` — which publishes its own `module.ping.started` — Core
+doing the same would put two events on one topic from different sources for a
+single start, with no way for a subscriber to tell "the operator did this" from
+"the module says it is up".
+
+**That Core published nothing at all was the second half of the defect.** An
+operator action that changes system state left no record: not on the bus, not in
+the event store, and so not available to any rule or workflow. `GET
+/api/v1/modules` reports current status, which is not the same as reporting that
+something changed.
+
+**What it cost.** An operator watched a correct event stream stay empty and
+concluded the stream was broken, then went looking through the SSE handler, the
+Vite proxy and the Core's request log for a fault that was not there. The log
+made it worse: `withLogging` records a request *after* the handler returns, so an
+open SSE connection never appears in it at all, and its absence read as more
+evidence of a dead stream.
+
+**Fixed on both sides, with the same event.**
+
+- Core's `handleStartModule` and `handleStopModule` now publish
+  `core.module.started` / `core.module.stopped`, source `core`, payload
+  `{"module":…,"status":…}`, to the bus and the store. A module id cannot
+  contain a dot, so `core.*` is unreachable for every module that can ever be
+  registered — the two namespaces cannot collide.
+- Only after the action succeeded, so a start refused by KB-4's guard publishes
+  nothing: the event records what happened, not what was attempted.
+- A failed `SaveEvent` is logged, not returned. The module really did start, and
+  answering 500 to a request that succeeded would be a worse lie than a missing
+  audit row.
+- `web/mock/server.js` publishes the identical event, so the fixture and the
+  Core now agree.
+
+**Still true, and not fixed by this:** the mock remains a second hand-maintained
+implementation of the Core's HTTP surface with nothing checking that the two
+agree. This was the first drift anyone looked for and it was found within
+minutes. There is no reason to think it was the only one.
+
+---
+
+## KB-44
+### §6 told you to build two databases that could not reach each other
+
+**Status: FIXED** (in the document — the code was right and said so clearly).
+
+**Symptom.** Following [MANUAL_TESTS.md §6](MANUAL_TESTS.md) exactly, with the
+two containers it tells you to start, the two-node half fails:
+
+```
+FAIL: two-node: node B logged no peer line: no log line containing "sync peer" within 30s
+... error="sync: peer nexuscore_from_087c43ed2b57: pgstore: creating subscription
+    nexuscore_from_087c43ed2b57 to [nexuscore_sync_global nexuscore_sync_module_discord]:
+    pq: could not connect to the publisher: connection to server at \"127.0.0.1\",
+    port 5443 failed: Connection refused ... (08006)"
+```
+
+**Why.** The section's `export` lines address both databases as
+`127.0.0.1:<published port>`. That is correct for every connection Core and
+`synccheck` make themselves, and wrong for the one connection neither of them
+makes. `CREATE SUBSCRIPTION` hands the publisher's connection string to node B's
+**PostgreSQL server**, which dials it from inside its own container. There
+`127.0.0.1` is that container, the host's published ports do not exist, and the
+connection is refused. The address has to satisfy two resolvers with different
+ideas of what `127.0.0.1` means; under Docker Desktop `host.docker.internal`
+satisfies both.
+
+**The tell was in the error all along**, and it is worth learning because it
+generalises. Node B reports two peer failures in one line and they are written
+in different languages:
+
+- `dial tcp 127.0.0.1:1: connectex: ...` — Go's dialer, on Windows. Core could
+  not reach an address itself.
+- `pq: could not connect to the publisher: ...` — **PostgreSQL**, relayed
+  through Core. Core reached the database perfectly well; the database could not
+  reach the publisher.
+
+A `pq:` prefix on a connection error means the failure happened one process
+further away than the one you are configuring.
+
+**What it cost.** A run, plus two other failures the same setup block produced
+before this one was reached — `docker run` against names left over from a
+previous attempt, which fails while leaving the *old* containers up so the next
+step tests something nobody built; and a host `psql … -f file.sql` whose `-f`
+did not survive the trip, so every migration was skipped and one invocation sat
+in an interactive session waiting for input. Three failures, none of them Core.
+
+**Fixed by** rewriting the setup block: `docker rm -f` first, 5443/5444 rather
+than ports the native install may hold, migrations applied through
+`docker exec` over the container's trusted local socket instead of a host
+`psql`, `host.docker.internal` in both `export` lines with the Linux
+`--add-host` note, and a confirmation step ending in the only question that
+actually predicts the outcome —
+
+```bash
+docker exec pg-b psql "$NEXUSCORE_SYNC_TEST_DB_A" -tAc "select 1"
+```
+
+— which asks node B's container the same thing `CREATE SUBSCRIPTION` will ask
+it. §6 also gained a table for reading a peer failure by who reported it.
+
+**What is *not* a defect, and now says so.** Node B is deliberately given a
+second peer at `host=127.0.0.1 port=1` that cannot be reached
+(`synccheck/main.go`), to prove an unreachable peer stops neither the reachable
+one nor the Core, and that a peer's password never reaches the log. Seeing it
+named in an error is the harness working. An operator debugging the real failure
+has to rule it out first, and nothing told them to.
+
+**Fifth instance of the class**, after KB-29, KB-35, KB-40 and KB-42: the
+apparatus was wrong, not the system. This one is the most expensive shape of it
+— **not a harness that misreports, but a setup procedure that cannot work**, so
+the failure arrives before any check runs and looks like a defect in the thing
+being tested. §6 had been run zero times when it was written; the ports warning
+in its prose was reasoned out rather than observed, which is why it caught the
+collision and missed the address.
+
+---
+
 ## Where these came from
 
 | Source | What it contributed |
@@ -1189,8 +1436,10 @@ finished when the output says what to do about it.**
 | This sweep | Fixes and regression checks for KB-1..KB-8, KB-13, KB-14, KB-18, KB-19, KB-21; `defectcheck` |
 | The Plan K sweep | KB-29 through KB-32 — the test harness, the compose migrations, and two documents that had drifted away from the code they describe |
 | The Plan M merge | No new entries. It found one defect in its own harness — the startup log wrote a peer's database password, because Plan L logged peer addresses and Plan M turned a peer address into a connection string — and fixed it in the same change (`sync.RedactPeerAddr`), so it was never a shipped defect. It also widened KB-16 and KB-32 above, which is where its operational cost lands. |
+| The first §5 Part B run | KB-43 — the web mock and the Core disagree about whether starting a module is an event. Found within minutes of first pointing the dashboard at a real Core, which is the argument for Part B existing at all. |
 | The first live Discord run | KB-40 — the harnesses could detect a start failure but not explain one. Found the moment a real credential was pointed at them, which is the whole argument for MANUAL_TESTS §4 existing. |
 | The first Windows `go test` run | KB-37 through KB-39 — an ordering defect the Linux clock hid, a Windows rename that no POSIX test could reach, and two fixtures that failed a correct tree. Three of the four failures were in test code; the fourth was real and had been shipped. |
+| The first §6 run | KB-44 — the section's setup procedure could not produce two databases capable of replicating to each other, so the harness failed before it checked anything. Nothing was wrong with sync: once the peer address was resolvable from inside node B's container, all thirteen checks passed on the first attempt. A procedure that had never been executed was wrong in exactly the place reasoning cannot reach. |
 | The Plan N merge | Two entries, KB-33 and KB-34, both open and both known before the code was written. KB-33 is the one that matters: the workflow engine can publish into a module that charges per event, and KB-2's limits live inside `rules.Engine` where it cannot reach them. KB-34 is a documented compromise rather than an oversight — four of five modules publish no result, so a step against one of them cannot mean more than "the request was sent". |
 
 ---

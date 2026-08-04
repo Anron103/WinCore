@@ -1,11 +1,14 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 
+	"nexuscore/core/internal/eventbus"
 	"nexuscore/core/internal/module"
 )
 
@@ -63,6 +66,7 @@ func (s *Server) handleStartModule(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.publishLifecycle(r.Context(), name, module.StatusRunning)
 	s.writeJSON(w, http.StatusOK, map[string]string{
 		"name":   name,
 		"status": string(module.StatusRunning),
@@ -81,10 +85,57 @@ func (s *Server) handleStopModule(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.publishLifecycle(r.Context(), name, module.StatusStopped)
 	s.writeJSON(w, http.StatusOK, map[string]string{
 		"name":   name,
 		"status": string(module.StatusStopped),
 	})
+}
+
+// lifecycleTopic names the event a successful start or stop publishes.
+//
+// The prefix is "core.", not "module.". A module id becomes the topic prefix
+// "module.<id>." (see module.ValidName), and that namespace belongs to the
+// module: modules/ping publishes its own "module.ping.started" over
+// CoreService.PublishEvent, with a comment saying the topic must be in its own
+// namespace. If Core published there too, one start of ping would produce two
+// events on the same topic from different sources, and no subscriber could tell
+// "the operator started this" from "the module says it is up". They are
+// different facts and they get different topics.
+//
+// Module ids cannot contain a dot, so no module can ever own "core.*".
+// docs/KNOWN_BUGS.md KB-43.
+func lifecycleTopic(status module.Status) string {
+	if status == module.StatusRunning {
+		return "core.module.started"
+	}
+	return "core.module.stopped"
+}
+
+// publishLifecycle records an operator's start or stop on the bus and in the
+// store.
+//
+// It runs only after the action succeeded, so the event is a record of
+// something that happened rather than of something that was attempted, and a
+// refused start (KB-4) publishes nothing.
+//
+// A failure to record is logged and not returned: the module really did start
+// or stop, and answering 500 to a request that succeeded would be a worse lie
+// than a missing audit row. This is the same trade webhooks.go declines to
+// make, and for the opposite reason — there the event *is* the request.
+func (s *Server) publishLifecycle(ctx context.Context, name string, status module.Status) {
+	evt := eventbus.Event{
+		ID:        newEventID(),
+		Topic:     lifecycleTopic(status),
+		Source:    "core",
+		Payload:   []byte(fmt.Sprintf(`{"module":%q,"status":%q}`, name, status)),
+		CreatedAt: time.Now().UTC(),
+	}
+	if err := s.st.SaveEvent(ctx, evt); err != nil {
+		s.logger.Error("api: failed to record module lifecycle event",
+			"error", err, "module", name, "topic", evt.Topic)
+	}
+	s.bus.Publish(ctx, evt)
 }
 
 // handleListSecrets is GET /api/v1/secrets. It returns key *names* only —
