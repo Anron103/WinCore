@@ -19,17 +19,35 @@ import (
 	modulev1 "nexuscore/proto/gen/go/modulev1"
 )
 
-// moduleID must match the Name the Core-side Proxy was configured with: Core
-// scopes this module's events, records, and secrets to it, and derives the
-// Source of everything published from it rather than from anything sent over
-// the wire.
-const moduleID = "discord"
+// envModuleID is how Core tells a spawned process which instance it is.
+const envModuleID = "NEXUSCORE_MODULE_ID"
+
+// defaultModuleID is the id this binary assumes when Core did not name one:
+// the historical compile-time constant, kept so a deployment that predates
+// NEXUSCORE_MODULE_ID, or a hand-started process, behaves exactly as before.
+const defaultModuleID = "discord"
+
+// moduleID is the id Core registered *this process* under. Core scopes this
+// module's events, records and secrets to it and derives the Source of
+// everything published from it, so it has to be the configured name rather
+// than a constant: two instances of this binary are two different modules and
+// each must publish into its own namespace. Running the same template twice
+// with different credentials — two bots, two watched folders — is the reason
+// it is read at startup instead of compiled in. KB-45.
+var moduleID = resolveModuleID()
+
+func resolveModuleID() string {
+	if id := strings.TrimSpace(os.Getenv(envModuleID)); id != "" {
+		return id
+	}
+	return defaultModuleID
+}
 
 // secretBotToken is the only credential this module reads. It is fetched once
 // per Start over CoreService.GetSecret — never from an environment variable
 // or a config file — so the token lives in Core's secrets backend and crosses
 // only the module boundary Core itself authenticates.
-const secretBotToken = moduleID + ".bot_token"
+var secretBotToken = moduleID + ".bot_token"
 
 // envInbound turns the inbound half off. Unset means on, which is what this
 // module has always done.

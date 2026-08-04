@@ -1,6 +1,6 @@
 # NexusCore documentation
 
-Nine documents, split by what you are trying to do. Start at the top.
+Ten documents, split by what you are trying to do. Start at the top.
 
 *Latest merge: Plan N, the Workflow Engine — a stored `Workflow` turns one
 triggering event into an ordered, branching sequence of module requests, where
@@ -30,6 +30,7 @@ ROADMAP.md part 8 for what to do next.*
 | Restart, upgrade, roll back, or work out what a running Core is doing | **[OPERATIONS.md](OPERATIONS.md)** |
 | Verify a change — the automated suite and the manual guide | **[TESTING.md](TESTING.md)** |
 | Verify the seven things the suite cannot reach | **[MANUAL_TESTS.md](MANUAL_TESTS.md)** |
+| Run two bots from one module template, or two Cores | **[KNOWN_BUGS.md KB-46](KNOWN_BUGS.md#kb-46)** + `./scenario-test.sh` |
 | Decide what to build next | **[ROADMAP.md](ROADMAP.md)** |
 | Look up exactly what a merged plan added, and why | **[REFERENCE.md](REFERENCE.md)** |
 | Understand why the bus, secrets and webhooks are shaped as they are | **[ARCHITECTURE.md](ARCHITECTURE.md)** |
@@ -39,10 +40,10 @@ ROADMAP.md part 8 for what to do next.*
 
 If you are picking work up today, the path is:
 [FIXING.md](FIXING.md) for the procedure → [KNOWN_BUGS.md](KNOWN_BUGS.md) for
-the twenty live entries → [MANUAL_TESTS.md](MANUAL_TESTS.md) for anything the
+the twenty-nine live entries → [MANUAL_TESTS.md](MANUAL_TESTS.md) for anything the
 suite cannot reach.
 
-`./autotest.sh` is 19 steps and currently passes all 19 — **run it from the
+`./autotest.sh` is 20 steps and currently passes all 20 — **run it from the
 repository root**, because `defectcheck` opens source files by relative path and
 reports a missing file as a regression from anywhere else.
 
@@ -107,10 +108,10 @@ back" are different questions and mixing them makes the first one unreadable.
 
 | File | Holds | Why it exists |
 | --- | --- | --- |
-| [KNOWN_BUGS.md](KNOWN_BUGS.md) | 20 live entries — open, partly fixed, and two properties that look like defects | The worklist |
-| [FIXED_BUGS.md](FIXED_BUGS.md) | 14 closed entries, verbatim | Each still has a `defectcheck` regression case and a *Refuse* section that stops it being reintroduced |
+| [KNOWN_BUGS.md](KNOWN_BUGS.md) | 29 live entries — open, partly fixed, and two properties that look like defects | The worklist |
+| [FIXED_BUGS.md](FIXED_BUGS.md) | 17 closed entries | Each still has a `defectcheck` regression case and a *Refuse* section that stops it being reintroduced |
 
-**The index in `KNOWN_BUGS.md` lists all 34** and says which file holds each
+**The index in `KNOWN_BUGS.md` lists all 46** and says which file holds each
 body. Around twenty Go files cite `docs/KNOWN_BUGS.md KB-N` in comments; the
 index is what keeps every one of those citations landing somewhere true. Do not
 delete a row from it.

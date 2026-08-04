@@ -65,7 +65,7 @@ From the repository root the same binary prints `PASS: all 24 checks hold`.
 
 ### 0.3 What the checked-in suite actually covers
 
-`./autotest.sh` is 19 steps. Verified green in full on 2026-07-31:
+`./autotest.sh` is 20 steps. Verified green in full on 2026-08-04:
 
 | Steps | What | Result |
 | --- | --- | --- |
@@ -75,8 +75,9 @@ From the repository root the same binary prints `PASS: all 24 checks hold`.
 | 17 | `defectcheck` — the register, executed, plus two KB-35 assertions | pass, 24 checks + 2, 9 declared NOT CHECKED with reasons |
 | 18 | `smoke-test.sh` — HTTP surface against a live Core | pass, 26 assertions |
 | 19 | web: `node --test` then `vite build` | pass, 14 tests, 43 modules |
+| 20 | `scenario-test.sh` — the system as a whole | pass, 16 checks |
 
-**A green run means less than it looks like.** Of the register's 36 entries, 9
+**A green run means less than it looks like.** Of the register's 46 entries, 9
 are declared unreachable and skipped by design; three module harnesses skip
 their live half; sync skips replication entirely. That is where regressions
 hide, and it is what §4 is for.
@@ -158,6 +159,7 @@ Where it goes:
 | Module honouring the gRPC contract | that module's `core/cmd/<name>check/main.go` |
 | HTTP surface, status codes, CORS, auth | `smoke-test.sh` |
 | Dashboard behaviour | `web/test/*.test.js` |
+| Two components disagreeing about one fact | `scenario-test.sh` — the only place that sees it |
 | Reachable only outside the sandbox | §4 — a runnable file plus written instructions |
 
 Run it. It must fail, and **it must fail for the stated reason.** A check that

@@ -1,7 +1,7 @@
 # FIXED_BUGS — defects that are closed, and why they stay closed
 
-Sixteen entries: fourteen split out of `KNOWN_BUGS.md`, plus KB-35 and KB-36,
-both found and closed during the same verification sweep. Split out so that
+Seventeen entries: fourteen split out of `KNOWN_BUGS.md`, plus KB-35, KB-36 and
+KB-45, all found and closed during verification sweeps after the split. Split out so that
 file could answer *what is broken now* without a dozen closed cases in front
 of it.
 
@@ -38,6 +38,7 @@ and then its `defectcheck` case goes with it, in the same change.
 | [KB-32](#kb-32) | Migrations added after the first `docker compose up` are never applied | **FIXED** (docs) | not checked — needs Docker |
 | [KB-35](#kb-35) | `defectcheck` reported a missing file as a regression | **FIXED** | `root_test.go` ×5, `autotest.sh` step 17 ×2 |
 | [KB-36](#kb-36) | A crash mid-write to the secrets file lost every credential | **FIXED** | `secrets` package tests ×13 |
+| [KB-45](#kb-45) | A module's identity was compiled in, so one template could not serve two instances | **FIXED** | `identity_test.go` ×5, `scenario-test.sh` ×4 |
 
 Bodies are verbatim from the register; nothing was rewritten in the move.
 
@@ -1078,3 +1079,106 @@ already establishes that what is in this file cannot be regenerated.
 of 6) and `TestSaveLeavesNoTempFiles`, alongside eleven other cases covering
 round-trip, wrong-key rejection, tamper detection, nonce freshness and file
 permissions.
+
+---
+
+## KB-45
+### A module's identity was compiled in, so one template could not serve two instances
+
+**Status: FIXED.** The single largest thing standing between this system and
+what it was built to do.
+
+**Symptom.** Two bots from one module — two Telegram bots with different
+commands and different tokens, the entire reason a module is a template — could
+not be configured. Any module registered under a name other than its own
+literal one failed at Start, and no combination of settings helped:
+
+```console
+$ NEXUSCORE_MODULES=ping-a,ping-b \
+  NEXUSCORE_MODULE_PING_A_COMMAND=./bin/ping \
+  NEXUSCORE_MODULE_PING_B_COMMAND=./bin/ping ./nexuscore
+$ curl -X POST -H "$AUTH" $U/api/v1/modules/ping-a/start
+{"error":"module: \"ping-a\" failed to start: … publish event: topic
+ \"module.ping.started\" must be within this module's namespace \"module.ping-a.\""}
+```
+
+**Reproduce.** The three lines above. Both instances fail; the store stays
+empty.
+
+**Why.** Two halves of one fact, kept in two places that could not see each
+other. Core enforces a module's topic and secret namespace from the **name in
+the configuration** — `coreservice.PublishEvent` rejects anything outside
+`module.<configured id>.`, and `GetSecret` outside `<configured id>.`. Every
+module answered "who am I" with a **compile-time constant**:
+
+```go
+const moduleID = "telegram"
+const secretBotToken = moduleID + ".bot_token"
+```
+
+Core spawned modules with `NEXUSCORE_CORE_ADDR` and `NEXUSCORE_MODULE_ADDR` —
+where to call and where to listen — and never told the process its own name.
+The two halves agreed only while the configured name happened to equal the
+constant, which is to say only for the first instance of anything.
+
+**The fix.** Core passes `NEXUSCORE_MODULE_ID` at spawn, beside the two
+addresses it already passed. Each module reads it and falls back to its
+historical constant when it is unset:
+
+```go
+var moduleID = resolveModuleID()   // NEXUSCORE_MODULE_ID, else "telegram"
+```
+
+The topic and secret names derived from it become `var` rather than `const`.
+Core's environment is *appended* to the parent's, so an operator who exported
+`NEXUSCORE_MODULE_ID` while debugging one instance does not silently give every
+module the same identity — `exec` resolves a duplicate to the last occurrence.
+
+**Why it works.** It makes the two halves one fact with one source: the
+configuration. Every namespace a module touches is then derived from the name
+Core registered it under, so `bot-alpha` reads `bot-alpha.api_key` and
+publishes `module.bot-alpha.started` without knowing anything about
+`bot-beta` — and Core's scope checks are unchanged, because they were never
+wrong. Two Telegram bots are now two entries in `NEXUSCORE_MODULES` and two
+secrets.
+
+**Why it was not done sooner.** Nothing needed it. Every module shipped as one
+instance, the constant matched, and all six module harnesses start exactly one
+instance under its own name — so the entire suite passed while the capability
+was absent. The gap was not in any component; it was in the agreement between
+two of them, which is the kind nothing looks at until someone tries the thing.
+
+**Where the fix fails, and the mitigation.**
+
+- **The fallback can still be silently wrong.** A module started by hand with
+  no `NEXUSCORE_MODULE_ID`, against a Core that registered it as something
+  else, fails exactly as before. *Mitigation:* Core always sets it for a module
+  it spawns, so this needs an out-of-band process — and that case now has a
+  second problem (KB-46) that surfaces first.
+- **A module registered under a name is not verified to be the right binary.**
+  `NEXUSCORE_MODULE_BOT_ALPHA_COMMAND=./bin/discord` and
+  `NEXUSCORE_MODULE_BOT_BETA_COMMAND=./bin/telegram` is a perfectly valid,
+  entirely confusing configuration. *Mitigation:* the module list shows the
+  command; nothing checks that the binary agrees with the name, and nothing
+  reasonably could.
+- **Per-instance settings that are not secrets still come from the
+  environment.** Two Obsidian instances need two vault paths, and
+  `NEXUSCORE_OBSIDIAN_VAULT_PATH` is one variable. *Mitigation:* the two chat
+  modules and the AI module take everything per-instance from secrets and are
+  fully multi-instance today; the two folder watchers need their paths moved to
+  `<id>.`-scoped configuration before a second instance of *those* is useful.
+  That is worth its own entry, not a silent half-capability.
+
+**Refuse.** Making one process serve several bots internally from a config
+list. It looks like fewer moving parts and it removes the thing that makes
+modules worth having: one crash takes down every bot, and Core's per-module
+status, health polling, restart and process reaping all stop meaning anything,
+because there is no longer one process per module to observe. Equally refuse
+building a separate binary per bot — that turns adding a bot into a code change
+and a release.
+
+**Verified by** `go test nexuscore/core/internal/module/grpcmodule`
+(`identity_test.go`, five cases including the inherited-variable one),
+`./scenario-test.sh` checks 1-4, and all six module harnesses, which pass
+unchanged and prove the fallback.
+

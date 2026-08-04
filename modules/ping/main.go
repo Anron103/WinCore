@@ -13,6 +13,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"strings"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -20,14 +21,30 @@ import (
 	modulev1 "nexuscore/proto/gen/go/modulev1"
 )
 
-// moduleID must match the Name the Proxy was configured with: Core scopes
-// this module's events, records, and secrets to it.
-const moduleID = "ping"
-
 const (
 	envCoreAddr   = "NEXUSCORE_CORE_ADDR"
 	envModuleAddr = "NEXUSCORE_MODULE_ADDR"
+	envModuleID   = "NEXUSCORE_MODULE_ID"
 )
+
+// defaultModuleID is the id this binary assumes when Core did not name one.
+// It is the historical compile-time constant, kept so a deployment that
+// predates NEXUSCORE_MODULE_ID — or a hand-started process — behaves exactly
+// as before.
+const defaultModuleID = "ping"
+
+// moduleID is the id Core registered *this process* under. Core scopes the
+// module's events, records and secrets to it, so it has to be the configured
+// name and not a constant: two instances of this binary are two different
+// modules, and each must publish into its own namespace. KB-45.
+var moduleID = resolveModuleID()
+
+func resolveModuleID() string {
+	if id := strings.TrimSpace(os.Getenv(envModuleID)); id != "" {
+		return id
+	}
+	return defaultModuleID
+}
 
 // server implements modulev1.ModuleServiceServer.
 type server struct {

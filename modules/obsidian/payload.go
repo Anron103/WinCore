@@ -9,7 +9,7 @@ import (
 // The two topics this module owns. Both sit in the "module.<module_id>."
 // namespace the contract requires (Core rejects anything else on publish —
 // see proto/module.proto, Event.topic).
-const (
+var (
 	// topicNoteChanged carries one change inside the vault, published by this
 	// module. Payload is a JSON noteChanged.
 	topicNoteChanged = "module." + moduleID + ".note_changed"

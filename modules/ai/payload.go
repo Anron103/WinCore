@@ -9,7 +9,7 @@ import (
 // The two topics this module owns. Both sit in the "module.<module_id>."
 // namespace the contract requires (Core rejects anything else on publish —
 // see proto/module.proto, Event.topic).
-const (
+var (
 	// topicCompletionRequest is the request for one completion. This module
 	// subscribes to it; anything on the bus may publish it. Payload is a JSON
 	// completionRequest.

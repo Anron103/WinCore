@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,10 +18,29 @@ import (
 	modulev1 "nexuscore/proto/gen/go/modulev1"
 )
 
-// moduleID must match the Name the Core-side Proxy was configured with: Core
-// scopes this module's events and records to it, and derives the Source of
-// everything published from it rather than from anything sent over the wire.
-const moduleID = "obsidian"
+// envModuleID is how Core tells a spawned process which instance it is.
+const envModuleID = "NEXUSCORE_MODULE_ID"
+
+// defaultModuleID is the id this binary assumes when Core did not name one:
+// the historical compile-time constant, kept so a deployment that predates
+// NEXUSCORE_MODULE_ID, or a hand-started process, behaves exactly as before.
+const defaultModuleID = "obsidian"
+
+// moduleID is the id Core registered *this process* under. Core scopes this
+// module's events, records and secrets to it and derives the Source of
+// everything published from it, so it has to be the configured name rather
+// than a constant: two instances of this binary are two different modules and
+// each must publish into its own namespace. Running the same template twice
+// with different credentials — two bots, two watched folders — is the reason
+// it is read at startup instead of compiled in. KB-45.
+var moduleID = resolveModuleID()
+
+func resolveModuleID() string {
+	if id := strings.TrimSpace(os.Getenv(envModuleID)); id != "" {
+		return id
+	}
+	return defaultModuleID
+}
 
 // publishTimeout bounds publishing one change back to Core. Stop waits for the
 // watch loop, so this is also the longest a single stuck publish can hold

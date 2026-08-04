@@ -156,6 +156,26 @@ type Config struct {
 	// Changing it takes a restart, deliberately. See core/internal/cluster.
 	Role cluster.Role
 
+	// NodeID names this Core. It distinguishes two Cores that are meant to be
+	// different — a laptop and a server, or two deliberately separate
+	// instances on one machine — from two copies of the same one, which is
+	// the distinction core/internal/instance is built on. Defaults to the
+	// hostname, because that is right for the single-Core-per-machine
+	// deployment and wrong in a way that is immediately visible for any other.
+	NodeID string
+
+	// InstanceLockPath is where the local instance lock lives. Empty means
+	// instance.DefaultPath(NodeID). Set NEXUSCORE_INSTANCE_LOCK to "none" to
+	// run without one — see InstanceLockDisabled.
+	InstanceLockPath string
+
+	// InstanceLockDisabled turns the lock off entirely. It exists because a
+	// guard that cannot be switched off gets worked around by deleting its
+	// file, which is worse: the workaround then also defeats it in the case
+	// it was protecting. Off is a decision someone can write down; a deleted
+	// lock file is not. KB-46.
+	InstanceLockDisabled bool
+
 	// Peers is the static list of peer addresses, already split and checked
 	// for duplicates. Empty — the default — is a single-node Core, which is
 	// not a degraded one.
@@ -345,6 +365,30 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("config: NEXUSCORE_ROLE: %w", err)
 	}
 	cfg.Role = role
+
+	// The node's name, defaulting to the hostname. It is not validated against
+	// a pattern the way a module id is: a module id becomes an environment
+	// variable name, a topic prefix and a secret key prefix, so a stray
+	// character changes what those mean. A node id becomes a lock filename and
+	// a log field, and over-restricting it would refuse perfectly good
+	// hostnames — so only the characters that would escape the filename are
+	// refused, and the rest is the operator's business.
+	host, _ := os.Hostname()
+	cfg.NodeID = strings.TrimSpace(getEnv("NEXUSCORE_NODE_ID", host))
+	if strings.ContainsAny(cfg.NodeID, `/\:*?"<>|`) {
+		return Config{}, fmt.Errorf(
+			"config: NEXUSCORE_NODE_ID %q contains a path separator or a character "+
+				"no filesystem accepts; it becomes part of the instance lock's filename", cfg.NodeID)
+	}
+
+	// The instance lock. "none" is the documented way off, for the reason
+	// stated on Config.InstanceLockDisabled.
+	lock := strings.TrimSpace(os.Getenv("NEXUSCORE_INSTANCE_LOCK"))
+	if strings.EqualFold(lock, "none") {
+		cfg.InstanceLockDisabled = true
+	} else {
+		cfg.InstanceLockPath = lock
+	}
 
 	// Split like NEXUSCORE_CORS_ORIGINS, with duplicates refused like
 	// NEXUSCORE_MODULES' — see cluster.ParsePeers for why that pair of choices

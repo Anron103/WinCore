@@ -25,6 +25,7 @@ import (
 	"nexuscore/core/internal/cluster"
 	"nexuscore/core/internal/config"
 	"nexuscore/core/internal/eventbus"
+	"nexuscore/core/internal/instance"
 	"nexuscore/core/internal/module"
 	"nexuscore/core/internal/module/echomodule"
 	"nexuscore/core/internal/module/grpcmodule"
@@ -73,6 +74,44 @@ func run(logger *slog.Logger) error {
 	clusterMgr, err := cluster.New(cluster.Config{Role: cfg.Role, Peers: cfg.Peers})
 	if err != nil {
 		return err
+	}
+
+	// Am I already running? Asked here — after configuration is valid, before
+	// a database is opened, a port is bound or a module is spawned — because
+	// every one of those has a side effect a second copy should not be having.
+	//
+	// Two Cores from one configuration do not fail; they *work twice*. Two
+	// Telegram bots sharing a token both answer every message, two AI modules
+	// both bill for every completion, two folder watchers race to write the
+	// same file. Nothing errors and nothing in a log says why, which is what
+	// makes it worth a boot-time refusal rather than a warning. KB-46.
+	if !cfg.InstanceLockDisabled {
+		lockPath := cfg.InstanceLockPath
+		if lockPath == "" {
+			lockPath = instance.DefaultPath(cfg.NodeID)
+		}
+		lock, lockErr := instance.Acquire(lockPath, instance.Record{
+			NodeID:     cfg.NodeID,
+			ListenAddr: cfg.ListenAddr,
+		})
+		if lockErr != nil {
+			// Returned, not logged-and-continued: continuing is the thing this
+			// exists to prevent. The error names the holder and how to proceed.
+			return lockErr
+		}
+		// Released on every ordinary exit. An ungraceful one leaves the file,
+		// which the next start reclaims once it sees the pid is gone — that
+		// asymmetry is deliberate, because a lock that needs manual cleanup
+		// teaches people to delete lock files, which defeats it permanently.
+		defer func() {
+			if err := lock.Release(); err != nil {
+				logger.Warn("nexuscore: could not release the instance lock", "error", err)
+			}
+		}()
+		logger.Info("nexuscore: instance lock held", "node", cfg.NodeID, "path", lockPath, "pid", lock.Record().PID)
+	} else {
+		logger.Warn("nexuscore: instance lock disabled (NEXUSCORE_INSTANCE_LOCK=none) — " +
+			"nothing will stop a second copy of this configuration running the same modules")
 	}
 	// Redacted, because Plan M changed what a peer address is. Part L logged
 	// host and port; a peer address is now a PostgreSQL connection string, and

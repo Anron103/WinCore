@@ -9,7 +9,7 @@ import (
 // The two topics this module owns. Both sit in the "module.<module_id>."
 // namespace the contract requires (Core rejects anything else on publish —
 // see proto/module.proto, Event.topic).
-const (
+var (
 	// topicFileChanged carries one change inside the watched folder, published
 	// by this module. Payload is a JSON fileChanged.
 	topicFileChanged = "module." + moduleID + ".file_changed"

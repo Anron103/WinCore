@@ -12,7 +12,7 @@ import (
 // The two topics this module owns. Both sit in the "module.<module_id>."
 // namespace the contract requires (Core rejects anything else on publish —
 // see proto/module.proto, Event.topic).
-const (
+var (
 	// topicMessageReceived carries one inbound Discord message, published by
 	// this module. Payload is a JSON messageReceived.
 	topicMessageReceived = "module." + moduleID + ".message_received"

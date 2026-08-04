@@ -628,6 +628,30 @@ else
   fi
 fi
 
+step "20. whole-system scenarios (scenario-test.sh)"
+# Every step above starts one component and proves one contract. This one
+# starts the whole thing and asks what an operator asks: can two bots built
+# from one module template run side by side with separate credentials; does an
+# inbound event reach one named instance and not the other; is a second copy of
+# this Core refused; does a lock left by a process that died block the next
+# start.
+#
+# It exists because both KB-45 and KB-46 were invisible to every other step.
+# Each component was correct on its own terms; what was wrong was the agreement
+# between them — Core enforced a module's namespace from configuration while
+# the module answered from a compile-time constant, and nothing owned the
+# question "am I already running". A suite made only of unit and per-component
+# checks cannot see either.
+if [ -x ./scenario-test.sh ]; then
+  if ./scenario-test.sh >"$OUT" 2>&1; then
+    ok "scenario-test.sh"; grep -E '^(PASS|==)' "$OUT" | sed 's/^/      /'
+  else
+    bad "scenario-test.sh"; sed 's/^/      /' "$OUT"
+  fi
+else
+  echo "SKIP  scenario-test.sh (not present or not executable)"
+fi
+
 echo
 echo "========================================"
 echo "  TOTAL: $pass passed, $fail failed"

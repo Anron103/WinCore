@@ -39,11 +39,44 @@ import (
 
 // Environment variables a spawned module process receives at start. They
 // carry non-secret wiring only — the addresses the two sides use to reach
-// each other — deliberately over env rather than gRPC.
+// each other, and which instance this process is — deliberately over env
+// rather than gRPC.
 const (
 	EnvCoreAddr   = "NEXUSCORE_CORE_ADDR"   // where the module dials CoreService
 	EnvModuleAddr = "NEXUSCORE_MODULE_ADDR" // where the module serves ModuleService
+
+	// EnvModuleID is the id Core registered this process under, and therefore
+	// the namespace it may publish into ("module.<id>.") and read secrets from
+	// ("<id>."). KB-45.
+	//
+	// It exists because those two namespaces are enforced by Core from the
+	// *configured* name, while every module used to answer "who am I" with a
+	// compile-time constant. The two agreed only when the configured name
+	// happened to equal the constant, so a second instance of any module —
+	// two Telegram bots with different commands, which is the entire point of
+	// having a module template — could not start at all. Telling the process
+	// its own name is what makes one binary serve N instances.
+	EnvModuleID = "NEXUSCORE_MODULE_ID"
 )
+
+// spawnEnv builds the environment for a spawned module: the parent's, plus
+// Core's wiring appended.
+//
+// Appending matters. exec resolves a duplicated variable to the *last*
+// occurrence, so anything the operator happens to have exported — including a
+// stale NEXUSCORE_MODULE_ID left over from debugging one instance — is
+// overridden rather than inherited. Inheriting it would give every module Core
+// spawns the same identity, which is the failure this variable exists to
+// prevent, arriving by a different door.
+func spawnEnv(parent []string, moduleID, coreAddr, moduleAddr string) []string {
+	env := make([]string, 0, len(parent)+3)
+	env = append(env, parent...)
+	return append(env,
+		EnvCoreAddr+"="+coreAddr,
+		EnvModuleAddr+"="+moduleAddr,
+		EnvModuleID+"="+moduleID,
+	)
+}
 
 // Config describes one out-of-process module the Proxy fronts.
 type Config struct {
@@ -140,10 +173,7 @@ func (p *Proxy) Start(ctx context.Context, deps module.Deps) (err error) {
 	//    where to listen and where to find Core.
 	if len(p.cfg.Command) > 0 {
 		cmd := exec.Command(p.cfg.Command[0], p.cfg.Command[1:]...)
-		cmd.Env = append(os.Environ(),
-			EnvCoreAddr+"="+lis.Addr().String(),
-			EnvModuleAddr+"="+p.cfg.ModuleAddr,
-		)
+		cmd.Env = spawnEnv(os.Environ(), p.cfg.Name, lis.Addr().String(), p.cfg.ModuleAddr)
 		if deps.Logger != nil {
 			cmd.Stdout = os.Stdout
 			cmd.Stderr = os.Stderr

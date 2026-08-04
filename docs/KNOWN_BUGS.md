@@ -10,7 +10,7 @@ still has a regression check in `core/cmd/defectcheck`, and each still carries
 the reasoning a future change needs in order not to undo it. They moved so that
 this file answers one question only: *what is broken right now.*
 
-**The index below stays complete.** All 44 entries are listed, fixed and live
+**The index below stays complete.** All 46 entries are listed, fixed and live
 alike, and the last column says which file holds the body. Source comments
 across the tree cite `docs/KNOWN_BUGS.md KB-N`; every one of those still lands
 here and is forwarded from this table, so nothing was orphaned by the split.
@@ -45,7 +45,7 @@ non-fix next to it:
 
 Ordered by how much they block the system doing what it was built for.
 
-## Index — all 44, fixed and live
+## Index — all 46, fixed and live
 
 | Ref | What | Status | Verified by | Body |
 | --- | --- | --- | --- | --- |
@@ -85,6 +85,8 @@ Ordered by how much they block the system doing what it was built for.
 | [KB-34](#kb-34) | A fire-and-forget step reports success for a stopped module | **OPEN, BY DECISION** | `defectcheck` asserts it is still open | here |
 | [KB-35](FIXED_BUGS.md#kb-35) | `defectcheck` reported a missing file as a regression | **FIXED** | `root_test.go` ×5, `autotest.sh` step 17 ×2 | FIXED_BUGS |
 | [KB-36](FIXED_BUGS.md#kb-36) | A crash mid-write to the secrets file lost every credential | **FIXED** | `secrets` package tests ×13 | FIXED_BUGS |
+| [KB-45](FIXED_BUGS.md#kb-45) | A module's identity was compiled in, so one template could not serve two instances | **FIXED** | `identity_test.go` ×5, `scenario-test.sh` ×4, six module harnesses | FIXED_BUGS |
+| [KB-46](#kb-46) | Nothing stopped a second copy of one Core running the same modules | **PARTLY FIXED** | `instance` tests ×11, `scenario-test.sh` ×2; cross-machine half not built | here |
 | [KB-37](#kb-37) | `memstore` and `pgstore` answer the same list query in different orders | **FIXED** | `memstore` tests, manual: `go test` — Windows, 2026-08-03 | here |
 | [KB-38](#kb-38) | Replacing the secrets file fails on Windows while anything is reading it | **FIXED** | `TestSaveIsAtomic` — Windows, 2026-08-03 | here |
 | [KB-39](#kb-39) | Two tests asserted POSIX behaviour on every platform, and failed on Windows | **FIXED** | `go test` — Windows, 2026-08-03 | here |
@@ -96,8 +98,8 @@ Ordered by how much they block the system doing what it was built for.
 
 ## The live worklist
 
-Twenty entries below. If you are picking work up, these are the only ones with
-anything left to do:
+Twenty-nine entries below. If you are picking work up, these are the only ones
+with anything left to do:
 
 | Blocks a real use | Ref |
 | --- | --- |
@@ -1423,6 +1425,114 @@ collision and missed the address.
 
 ---
 
+
+## KB-46
+### Nothing stopped a second copy of one Core running the same modules
+
+**Status: PARTLY FIXED.** The local half is built and verified. The
+cross-machine half is designed and stated below, and is not built.
+
+**Symptom.** Start the same Core twice — by hand, or because a service manager
+restarted one that had not finished exiting, or because the window was closed
+to the tray rather than stopped — and both copies run. Neither notices. This
+does not fail; it **works twice**: two Telegram bots sharing one token both
+answer every message, two AI modules both bill for every completion, two folder
+watchers race to write the same file. Nothing errors, and nothing in a log says
+why.
+
+The neighbouring case is worse. Point a fresh Core at a module address that
+something is already listening on:
+
+```console
+$ curl -H "$AUTH" $U/api/v1/modules
+[{"name":"ping","status":"registered"}]
+```
+
+Core reported a module it never spawned, would have driven it, and said
+nothing. There was no ownership record, so "my module" and "a leftover from the
+last run" were indistinguishable.
+
+**Reproduce.** Start Core, then start it again with the same
+`NEXUSCORE_NODE_ID`. Before this, both served.
+
+**Why.** Nothing owned the question. Core had no identity beyond its listen
+address, and a bind conflict only catches the copies that share a port —
+which the interesting ones do not, because the thing they actually share is the
+module set and the credentials.
+
+**The fix, local half.** `core/internal/instance`: a lock file holding the
+holder's pid, node id, host, listen address and start time, taken at boot after
+configuration is validated and **before** a database is opened, a port is bound
+or a module is spawned — because each of those has a side effect a second copy
+should not be having. A live holder is refused, by name:
+
+```
+another NexusCore is already running this configuration: node "demo", pid 41
+on host listening on 127.0.0.1:8330, running since 2026-08-04T12:34:03Z.
+       Stop it, or run this one with a different NEXUSCORE_NODE_ID and NEXUSCORE_LISTEN_ADDR.
+       If that process is gone, the record is at /…/demo.lock and can be removed.
+```
+
+A holder whose process is **gone** is reclaimed. `NEXUSCORE_INSTANCE_LOCK=none`
+turns it off.
+
+**Why it works.** The refusal happens before any side effect, so a refused Core
+has done nothing. The message names the process to stop, which is the entire
+user experience of this feature — someone sees a Core refuse to start and needs
+to know which of the things on their machine to close. That is also why it is a
+pid and a liveness check rather than an OS advisory lock: `flock` releases
+itself when the holder dies, which is a better guarantee and a much worse
+error, because it cannot say *who*.
+
+Reclaiming a dead holder matters as much as refusing a live one. A lock that
+must be deleted by hand after a crash teaches people to delete lock files
+reflexively, and that habit defeats the protection permanently.
+
+**Why it was not done sooner.** Single-instance was assumed everywhere and
+written down nowhere. The assumption held while there was one Core on one
+machine with one of each module, and it stopped holding the moment the same
+template could serve two instances (KB-45) — which is why these two arrived
+together.
+
+**Where the fix fails, and the mitigation.**
+
+- **A second Core on another machine sharing one database is not covered.** A
+  file cannot see it. *Mitigation:* none today — this is the unbuilt half. The
+  design: a `core_instances` table keyed on node id, holding pid, host, listen
+  address, started-at and a heartbeat; boot refuses when a row for this node id
+  has a recent heartbeat. It is not built because it cannot be verified from a
+  session with no PostgreSQL, and shipping a guard nobody has watched refuse
+  anything is how a guard that does not work gets trusted. See
+  `MANUAL_TESTS.md` §1 for where its check belongs.
+- **A pid can be reused.** A dead holder's pid reassigned to an unrelated
+  process reads as live, and Core refuses when it did not need to.
+  *Mitigation:* the start time is in the record, so the message shows an
+  implausible one; the escape is `NEXUSCORE_INSTANCE_LOCK=none` or removing the
+  named file. Rare enough to prefer over the alternative failure.
+- **It guards the Core, not each module.** Two Cores with *different* node ids
+  and overlapping module sets are still two Cores running the same bot.
+  *Mitigation:* the node id defaults to the hostname, so the default
+  configuration collides and is caught; a deliberately different node id is a
+  decision someone made.
+- **The lock is not held under an OS handle,** so a `kill -9` leaves the file
+  and the next start does the reclaiming. *Mitigation:* that is the designed
+  behaviour, not a gap — see above on why manual cleanup is the worse outcome.
+
+**Refuse.** Deleting the lock file as a matter of course in a start script.
+That is the workaround that removes the protection while leaving the
+reassurance, and it is the reason `NEXUSCORE_INSTANCE_LOCK=none` exists as a
+documented setting instead: off is a decision someone can write down and find
+later, a deleted file is not. Equally refuse "warn and continue" — the whole
+problem is a state that produces no errors, and a warning in a log nobody reads
+is indistinguishable from the silence it replaces.
+
+**Verified by** `go test nexuscore/core/internal/instance` (eleven cases,
+including stale reclaim, corrupt-file reclaim, release-ownership and the
+liveness check itself) and `./scenario-test.sh` checks 6 and 7. The
+cross-machine half has no check, because it is not built.
+
+---
+
 ## Where these came from
 
 | Source | What it contributed |
@@ -1438,7 +1548,7 @@ collision and missed the address.
 | The Plan M merge | No new entries. It found one defect in its own harness — the startup log wrote a peer's database password, because Plan L logged peer addresses and Plan M turned a peer address into a connection string — and fixed it in the same change (`sync.RedactPeerAddr`), so it was never a shipped defect. It also widened KB-16 and KB-32 above, which is where its operational cost lands. |
 | The first §5 Part B run | KB-43 — the web mock and the Core disagree about whether starting a module is an event. Found within minutes of first pointing the dashboard at a real Core, which is the argument for Part B existing at all. |
 | The first live Discord run | KB-40 — the harnesses could detect a start failure but not explain one. Found the moment a real credential was pointed at them, which is the whole argument for MANUAL_TESTS §4 existing. |
-| The first Windows `go test` run | KB-37 through KB-39 — an ordering defect the Linux clock hid, a Windows rename that no POSIX test could reach, and two fixtures that failed a correct tree. Three of the four failures were in test code; the fourth was real and had been shipped. |
+| The first Windows `go test` run | KB-45 through KB-39 — an ordering defect the Linux clock hid, a Windows rename that no POSIX test could reach, and two fixtures that failed a correct tree. Three of the four failures were in test code; the fourth was real and had been shipped. |
 | The first §6 run | KB-44 — the section's setup procedure could not produce two databases capable of replicating to each other, so the harness failed before it checked anything. Nothing was wrong with sync: once the peer address was resolvable from inside node B's container, all thirteen checks passed on the first attempt. A procedure that had never been executed was wrong in exactly the place reasoning cannot reach. |
 | The Plan N merge | Two entries, KB-33 and KB-34, both open and both known before the code was written. KB-33 is the one that matters: the workflow engine can publish into a module that charges per event, and KB-2's limits live inside `rules.Engine` where it cannot reach them. KB-34 is a documented compromise rather than an oversight — four of five modules publish no result, so a step against one of them cannot mean more than "the request was sent". |
 
