@@ -25,12 +25,12 @@ for and how you know it is done.
 | [3](#phase-3--manual-verification-only-a-human-can-do-these) | The eight procedures a script cannot reach | **You.** Needs 0 + 2 | — |
 | [B1](#block-b1--content-on-the-bus--done) | Content transport between folder modules | Anyone | **done** |
 | [B2](#block-b2--the-scenario-engine--done) | The note becomes behaviour | Anyone | **done** |
-| [B3](#block-b3--scenarios-survive-a-restart) | A restarted Core still knows its notes | Anyone | **next** |
-| [B4](#block-b4--the-injection-surface-http--web) | Scenarios over HTTP, and a panel to see them | Anyone | after B3 |
+| [B3](#block-b3--scenarios-survive-a-restart--done) | A restarted Core still knows its notes | Anyone | **done** |
+| [B4](#block-b4--the-injection-surface-http--web) | Scenarios over HTTP, and a panel to see them | Anyone | **next** |
 | [B5](#block-b5--the-capture-written-back-into-the-note) | The `{ … }` the plan draws | Anyone | after B3 |
 | [B6](#block-b6--run-it-for-real) | Live bots, real folders, one machine | **You.** Needs 0 + 2 | after B3 |
 | [B7](#block-b7--the-second-node) | PC + server split | **You.** Needs B6 | last |
-| [A4](#track-a-phase-4--the-defect-register) | 29 open defects | Anyone | parallel |
+| [A4](#track-a-phase-4--the-defect-register) | 28 open defects (KB-20 closed) | Anyone | parallel |
 | [A5](#track-a-phase-5--roadmap-design-work) | 80 design items | After A4 | parallel |
 
 ---
@@ -194,7 +194,7 @@ guard, and `give` reaching another module's records.
 resolves inside `output` only; first matching reply wins; the reply is a new
 message, not a threaded reply.
 
-## Block B3 — scenarios survive a restart
+## Block B3 — scenarios survive a restart — DONE
 
 **What.** After a restart the engine knows no scenarios until each note is saved
 again. Nothing re-reads the folder at boot.
@@ -326,12 +326,17 @@ over anything ROADMAP says.
 
 Dependency order, unchanged and still right for the platform:
 
-1. **KB-20** — extract the shared module package. **KB-10 and KB-11's module
-   half both want to live in it**, and writing them six times is how they drift.
-   Track B made this worse, not better: `read_request`/`read_result` is now the
-   same handler written twice more, in two modules.
-2. **KB-10, KB-11** — resubscribe and the readiness signal, once there is one
-   place to put them.
+1. ~~**KB-20** — extract the shared module package.~~ **Done.**
+   `proto/modulekit` holds the spawn env-var names, the "who am I" resolution
+   and `Serve`; all six modules use it and no copy remains. It also fixed a
+   defect nobody had registered: **KB-45 made a module's identity configuration
+   and left its settings compiled in**, so two instances of one template read
+   one variable and watched the same folder. Held by `scenario-test.sh` step 11.
+   *Still open, KB-20's second half:* the folder-watching helper the two folder
+   modules duplicate — now four copies deep, since `read_request`/`read_result`
+   and `walkExisting` were each written twice.
+2. **KB-10, KB-11** — resubscribe and the readiness signal. `proto/modulekit` is
+   now the place they go, which was the whole reason KB-20 came first.
 3. **KB-15** — supervised restart. Prerequisites (KB-3, KB-4) are done.
 4. **KB-28 → KB-33** in that order. A budget denominated in money is impossible
    while AI token usage is discarded.
@@ -377,6 +382,13 @@ an entry `defectcheck` cannot provoke would weaken it.
   `/bin/`, `/tmp-watch/` to `.gitignore`.
 - **`core/internal/module` (the `Manager`) has no tests at all.** It is the
   process supervisor for every module in the scenario.
+- **A module wedged in an uninterruptible wait no longer hangs shutdown.** The
+  reap after SIGKILL used to be unbounded, so a folder watcher stuck on an
+  unresponsive network share would hold `p.mu` forever and Core would never
+  exit. It is now bounded at 5s, after which the process is abandoned with a log
+  line naming its pid; the process group (Unix) or job object (Windows) still
+  cleans it up when Core's own process ends. Not reproducible on demand, so
+  there is no check — which is why it is here and not in the register.
 
 ## The short version
 

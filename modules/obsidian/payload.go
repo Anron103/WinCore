@@ -42,6 +42,12 @@ const (
 	opModified = "modified"
 	opDeleted  = "deleted"
 	opRenamed  = "renamed"
+
+	// opExisting is not a change. It is how a note that was *already there* at
+	// Start is announced, so a consumer whose behaviour comes out of a note
+	// knows about it after a restart without somebody re-saving it. See
+	// vault.walkExisting.
+	opExisting = "existing"
 )
 
 // noteChanged is the JSON payload of a topicNoteChanged event.

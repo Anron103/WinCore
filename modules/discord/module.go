@@ -17,31 +17,20 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	modulev1 "nexuscore/proto/gen/go/modulev1"
+	"nexuscore/proto/modulekit"
 )
-
-// envModuleID is how Core tells a spawned process which instance it is.
-const envModuleID = "NEXUSCORE_MODULE_ID"
 
 // defaultModuleID is the id this binary assumes when Core did not name one:
 // the historical compile-time constant, kept so a deployment that predates
 // NEXUSCORE_MODULE_ID, or a hand-started process, behaves exactly as before.
 const defaultModuleID = "discord"
 
-// moduleID is the id Core registered *this process* under. Core scopes this
-// module's events, records and secrets to it and derives the Source of
-// everything published from it, so it has to be the configured name rather
-// than a constant: two instances of this binary are two different modules and
-// each must publish into its own namespace. Running the same template twice
-// with different credentials — two bots, two watched folders — is the reason
-// it is read at startup instead of compiled in. KB-45.
-var moduleID = resolveModuleID()
-
-func resolveModuleID() string {
-	if id := strings.TrimSpace(os.Getenv(envModuleID)); id != "" {
-		return id
-	}
-	return defaultModuleID
-}
+// moduleID is the id Core registered *this process* under. Core scopes the
+// module's events, records and secrets to it, so it has to be the configured
+// name and not a constant: two instances of this binary are two different
+// modules, and each must publish into its own namespace. KB-45, and the
+// resolution now lives in one place for every module (KB-20).
+var moduleID = modulekit.ModuleID(defaultModuleID)
 
 // secretBotToken is the only credential this module reads. It is fetched once
 // per Start over CoreService.GetSecret — never from an environment variable
@@ -51,6 +40,11 @@ var secretBotToken = moduleID + ".bot_token"
 
 // envInbound turns the inbound half off. Unset means on, which is what this
 // module has always done.
+// settingInbound is the setting's name; modulekit turns it into
+// NEXUSCORE_<THIS INSTANCE>_INBOUND so two bots can differ, falling back to
+// envInbound for a module running under its own name.
+const settingInbound = "inbound"
+
 const envInbound = "NEXUSCORE_DISCORD_INBOUND"
 
 // inboundIntents are what the inbound half needs: messages in guild channels
@@ -86,7 +80,8 @@ func intentsFor(inbound bool) discordgo.Intent {
 // defaulted: silently reading "flase" as "off" would turn a typo into a Core
 // that is quietly deaf, and the failure would look like Discord not delivering.
 func inboundEnabled() (bool, error) {
-	raw, ok := os.LookupEnv(envInbound)
+	raw, envInbound := modulekit.SettingFrom(os.Getenv, moduleID, defaultModuleID, settingInbound)
+	ok := raw != ""
 	if !ok || strings.TrimSpace(raw) == "" {
 		return true, nil
 	}

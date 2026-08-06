@@ -6,18 +6,27 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"nexuscore/proto/modulekit"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
 )
 
-// envFolderPath is where the watched folder is named. It is non-secret
-// configuration, so it arrives over the environment at spawn time rather than
-// over gRPC — the convention proto/module.proto states — and it follows the
-// NEXUSCORE_<MODULE_ID>_<SETTING> naming the AI and Obsidian modules
-// established, which does not collide with Core's own
-// NEXUSCORE_MODULE_<NAME>_COMMAND/_ADDR.
+// settingFolderPath names where the watched folder is configured. It is
+// non-secret configuration, so it arrives over the environment at spawn time
+// rather than over gRPC — the convention proto/module.proto states — and
+// modulekit turns it into NEXUSCORE_<THIS INSTANCE>_FOLDER_PATH, which does not
+// collide with Core's own NEXUSCORE_MODULE_<NAME>_COMMAND/_ADDR.
+const settingFolderPath = "folder_path"
+
+// settingAnnounceExisting asks this instance to publish a census of what is
+// already in the folder at Start: NEXUSCORE_<THIS INSTANCE>_ANNOUNCE_EXISTING.
+const settingAnnounceExisting = "announce_existing"
+
+// envFolderPath is the historical name, kept as the fallback so a deployment
+// written before instances had their own settings keeps working unchanged. For
+// a module running under its own name the two are the same string.
 const envFolderPath = "NEXUSCORE_NOTEPADPP_FOLDER_PATH"
 
 const (
@@ -62,24 +71,78 @@ type folder struct {
 // misconfiguration is a clear Start failure rather than a module that comes up
 // watching nothing.
 func openFolder(getenv func(string) string) (*folder, error) {
-	raw := strings.TrimSpace(getenv(envFolderPath))
+	// Per *instance*, not per binary. Two instances of this template
+	// (NEXUSCORE_MODULES=notes-a,notes-b) each read their own
+	// NEXUSCORE_<ID>_FOLDER_PATH, falling back to the historical
+	// NEXUSCORE_NOTEPADPP_FOLDER_PATH. Before this they both read the constant
+	// and watched **the same folder**, so every save was published twice and
+	// each instance saw the other's writes as external edits. KB-45 made
+	// identity configuration; this is the settings half of the same rule.
+	raw, from := modulekit.SettingFrom(getenv, moduleID, defaultModuleID, settingFolderPath)
 	if raw == "" {
 		return nil, fmt.Errorf("notepadpp: %s is not set; it must be the path to the "+
-			"folder of files to watch", envFolderPath)
+			"folder of files to watch", from)
 	}
 	root, err := filepath.Abs(raw)
 	if err != nil {
-		return nil, fmt.Errorf("notepadpp: %s %q is not a usable path: %w", envFolderPath, raw, err)
+		return nil, fmt.Errorf("notepadpp: %s %q is not a usable path: %w", from, raw, err)
 	}
 	info, err := os.Stat(root)
 	if err != nil {
-		return nil, fmt.Errorf("notepadpp: %s %q cannot be opened: %w", envFolderPath, root, err)
+		return nil, fmt.Errorf("notepadpp: %s %q cannot be opened: %w", from, root, err)
 	}
 	if !info.IsDir() {
 		return nil, fmt.Errorf("notepadpp: %s %q is not a directory; it must be the folder itself, "+
-			"not a file inside it", envFolderPath, root)
+			"not a file inside it", from, root)
 	}
 	return &folder{root: root}, nil
+}
+
+// walkExisting lists every file already in the folder at Start, as the events
+// that would have announced them had they just appeared.
+//
+// It exists because a watcher only ever reports *changes*: after a restart,
+// nothing in the system knows a file is there until somebody edits it. For a
+// consumer that derives its whole behaviour from a file — the scenario engine
+// reads its rules out of a note — that means a restarted Core knows nothing
+// until every note is saved again. docs/ORDER_OF_WORK.md B3.
+//
+// The op is opExisting and deliberately **not** opCreated. A census is not a
+// creation, and calling it one would make every rule written for "a new file
+// appeared" fire for the entire folder on every restart — which for the
+// folder-to-folder copy rule means rewriting every note on boot. A consumer
+// that wants both says so with two rules; one that wants neither is unaffected,
+// because an unknown op is additive exactly like an unknown field.
+//
+// Errors are skipped rather than returned: one unreadable file must not stop
+// the census, for the reason the watch loop steps over its own errors.
+func (f *folder) walkExisting() []fileChanged {
+	var out []fileChanged
+	_ = filepath.WalkDir(f.root, func(abs string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil // unreadable entry: skip it, keep walking
+		}
+		rel, ok := f.rel(abs)
+		if !ok {
+			return nil
+		}
+		if isHidden(rel) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() || !d.Type().IsRegular() {
+			return nil
+		}
+		change := fileChanged{Path: rel, Op: opExisting}
+		if hash, size, ok := f.hashFile(rel); ok {
+			change.Hash, change.Size = hash, size
+		}
+		out = append(out, change)
+		return nil
+	})
+	return out
 }
 
 // accessible reports whether the watched folder is still there and still a

@@ -55,10 +55,12 @@ WORK="$(mktemp -d)"
 BIN="$WORK/bin"; mkdir -p "$BIN"
 CORE_PID=""
 FOLDER_CORE_PID=""
+INSTANCE_CORE_PID=""
 cleanup() {
-  [ -n "$CORE_PID" ] && kill "$CORE_PID" 2>/dev/null
-  [ -n "$FOLDER_CORE_PID" ] && kill "$FOLDER_CORE_PID" 2>/dev/null
-  wait "$CORE_PID" "$FOLDER_CORE_PID" 2>/dev/null
+  for pid in "$CORE_PID" "$FOLDER_CORE_PID" "$INSTANCE_CORE_PID"; do
+    [ -n "$pid" ] && kill "$pid" 2>/dev/null
+    [ -n "$pid" ] && wait "$pid" 2>/dev/null
+  done
   rm -rf "$WORK"
 }
 trap cleanup EXIT INT TERM
@@ -461,6 +463,142 @@ NOTE
   fi
 else
   bad "step 10 could not run" "the Core from step 9 never came up"
+fi
+
+# ---------------------------------------------------------------------------
+step "11. two instances of one folder module get two folders"
+# KB-45 made a module's *identity* configuration. Its *settings* stayed compiled
+# in: every module read a constant like NEXUSCORE_NOTEPADPP_FOLDER_PATH, so two
+# instances of one template read one value and watched **the same folder** —
+# every save published twice, each instance seeing the other's writes as
+# external edits. Confirmed by running it, not by reading the code.
+#
+# The assertion is behavioural rather than a log scrape: a file created in A
+# must be announced by A and by nobody else.
+IPORT=$((PORT+4))
+IBASE="http://127.0.0.1:$IPORT"
+mkdir -p "$WORK/fa" "$WORK/fb"
+NEXUSCORE_LISTEN_ADDR="127.0.0.1:$IPORT" \
+NEXUSCORE_ADMIN_TOKEN="$TOKEN" \
+NEXUSCORE_WEBHOOK_SECRET="scenario-webhook-secret" \
+NEXUSCORE_SECRETS_KEY="$(openssl rand -base64 32)" \
+NEXUSCORE_NODE_ID="scenario-instances" \
+NEXUSCORE_INSTANCE_LOCK="$WORK/instances.lock" \
+NEXUSCORE_MODULES="notes-a,notes-b" \
+NEXUSCORE_MODULE_NOTES_A_COMMAND="$BIN/notepadpp$EXE" \
+NEXUSCORE_MODULE_NOTES_B_COMMAND="$BIN/notepadpp$EXE" \
+NEXUSCORE_NOTES_A_FOLDER_PATH="$WORK/fa" \
+NEXUSCORE_NOTES_B_FOLDER_PATH="$WORK/fb" \
+NEXUSCORE_NOTEPADPP_FOLDER_PATH="$WORK/fa" \
+  "$BIN/nexuscore$EXE" >"$WORK/instances.log" 2>&1 &
+INSTANCE_CORE_PID=$!
+# The template's own variable is set on purpose, pointing at A. It is what a
+# deployment written before instances had settings looks like, so this also
+# checks the fallback still works — and, more importantly, it is what makes the
+# *behavioural* assertion below the one that fires when this regresses. Without
+# it, a module that ignored its per-instance setting would simply fail to start,
+# and the check would report "did not start" while the real fault is "read the
+# wrong variable". A check that fails for the right reason and says the wrong
+# thing is half a check.
+
+iup=no
+for _ in $(seq 1 40); do
+  mods="$(curl -s -m 2 -H "$AUTH" "$IBASE/api/v1/modules" 2>/dev/null)"
+  echo "$mods" | grep -q '"name":"notes-a","status":"running"' \
+    && echo "$mods" | grep -q '"name":"notes-b","status":"running"' && { iup=yes; break; }
+  sleep 0.5
+done
+if [ "$iup" != yes ]; then
+  bad "two instances of the folder module did not both start" "$(tail -6 "$WORK/instances.log")"
+else
+  ok "two instances of one folder module started"
+  printf 'only in a\n' > "$WORK/fa/only-a.txt"
+  sleep 3
+  evs="$(curl -s -m 5 -H "$AUTH" "$IBASE/api/v1/events?limit=100")"
+  if ! echo "$evs" | grep -q 'module.notes-a.file_changed'; then
+    bad "instance A did not announce a file in its own folder" "$(tail -4 "$WORK/instances.log")"
+  elif echo "$evs" | grep -q 'module.notes-b.file_changed'; then
+    bad "instance B announced a file in A's folder" \
+        "both instances read one setting and watched one folder — every save is published twice"
+  else
+    ok "each instance watches its own folder, from its own NEXUSCORE_<ID>_FOLDER_PATH"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+step "12. a restarted Core still knows the notes it was never re-saved"
+# A watcher reports only *changes*, so before this a restarted Core knew no
+# scenarios until every note was saved again — the difference between a demo and
+# something you leave running. docs/ORDER_OF_WORK.md B3.
+#
+# The note written in step 10 is still in $NOTES. This starts a second Core over
+# the same folder with the census switched on, touches nothing, and asks whether
+# a message gets answered.
+if [ "$loaded" = yes ]; then
+  kill "$FOLDER_CORE_PID" 2>/dev/null; wait "$FOLDER_CORE_PID" 2>/dev/null; FOLDER_CORE_PID=""
+  RPORT=$((PORT+5)); RBASE="http://127.0.0.1:$RPORT"
+  NEXUSCORE_LISTEN_ADDR="127.0.0.1:$RPORT" \
+  NEXUSCORE_ADMIN_TOKEN="$TOKEN" \
+  NEXUSCORE_WEBHOOK_SECRET="scenario-webhook-secret" \
+  NEXUSCORE_SECRETS_KEY="$(openssl rand -base64 32)" \
+  NEXUSCORE_NODE_ID="scenario-restart" \
+  NEXUSCORE_INSTANCE_LOCK="$WORK/restart.lock" \
+  NEXUSCORE_RULES_ENABLED=1 \
+  NEXUSCORE_SCENARIO_ENABLED=1 \
+  NEXUSCORE_MODULES="notepadpp" \
+  NEXUSCORE_MODULE_NOTEPADPP_COMMAND="$BIN/notepadpp$EXE" \
+  NEXUSCORE_NOTEPADPP_FOLDER_PATH="$NOTES" \
+  NEXUSCORE_NOTEPADPP_ANNOUNCE_EXISTING=1 \
+    "$BIN/nexuscore$EXE" >"$WORK/restart.log" 2>&1 &
+  FOLDER_CORE_PID=$!
+
+  rup=no
+  for _ in $(seq 1 40); do
+    [ "$(curl -s -o /dev/null -m 2 -w '%{http_code}' "$RBASE/healthz" 2>/dev/null)" = "200" ] && { rup=yes; break; }
+    sleep 0.5
+  done
+  if [ "$rup" != yes ]; then
+    bad "the restarted Core never came up" "$(tail -5 "$WORK/restart.log")"
+  else
+    # The census announces the note; one rule turns that into a read; the
+    # scenario engine compiles what comes back. Nobody has touched the file.
+    curl -s -m 10 -H "$AUTH" -X POST -H 'Content-Type: application/json' -d '{
+      "name":"scenario: a note already present is read at boot",
+      "topic":"module.notepadpp.file_changed","field":"op","equals":"existing",
+      "action":{"kind":"publish","topic":"module.notepadpp.read_request"}}' \
+      "$RBASE/api/v1/rules" >/dev/null
+
+    reloaded=no
+    for _ in $(seq 1 40); do
+      grep -q 'scenario: loaded' "$WORK/restart.log" && { reloaded=yes; break; }
+      sleep 0.5
+    done
+    if [ "$reloaded" != yes ]; then
+      bad "the restarted Core did not pick the note back up" \
+          "$(grep -iE 'scenario|announc' "$WORK/restart.log" | tail -3)"
+    else
+      ok "a note already on disk was compiled at boot, with nobody re-saving it"
+      curl -s -m 10 -H "$AUTH" -X POST -H 'Content-Type: application/json' -d '{
+        "name":"scenario: webhook stands in for an inbound message",
+        "topic":"webhook.msg",
+        "action":{"kind":"publish","topic":"module.notepadpp.message_received"}}' \
+        "$RBASE/api/v1/rules" >/dev/null
+      msg='{"channel_id":"c1","content":"man go to foobir","author_bot":false}'
+      msig="$(printf '%s' "$msg" | openssl dgst -sha256 -hmac "scenario-webhook-secret" -hex | sed 's/^.*= //')"
+      curl -s -m 10 -H "$AUTH" -o /dev/null -X POST -H "X-NexusCore-Signature: $msig" \
+          -H 'Content-Type: application/json' -d "$msg" "$RBASE/api/v1/webhooks/msg"
+      answered=no
+      for _ in $(seq 1 20); do
+        curl -s -m 5 -H "$AUTH" "$RBASE/api/v1/events?limit=100" \
+          | grep -q 'module.notepadpp.send_request' && { answered=yes; break; }
+        sleep 0.5
+      done
+      [ "$answered" = yes ] && ok "and the bot answered from it after the restart" \
+        || bad "the scenario loaded but the bot did not answer" "$(tail -4 "$WORK/restart.log")"
+    fi
+  fi
+else
+  bad "step 12 could not run" "step 10 never loaded a note to restart with"
 fi
 
 echo

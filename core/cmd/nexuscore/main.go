@@ -312,6 +312,18 @@ func run(logger *slog.Logger) error {
 		if err != nil {
 			return fmt.Errorf("starting the scenario engine: %w", err)
 		}
+		// Said out loud, because the failure is otherwise silent and looks like
+		// a bug in the feature: a capture written to memstore is gone at the
+		// next restart, so a `give` answers with nothing and the note that
+		// wrote it looks broken. Everything else in memstore is rebuilt from
+		// configuration on boot; captures are the one kind of data that is
+		// *only* here.
+		if database == "memory" {
+			logger.Warn("scenario: captures are being written to the in-memory store, " +
+				"so everything a require/store directive files is lost on restart and a " +
+				"give will answer with nothing. Set NEXUSCORE_DATABASE_URL (and apply " +
+				"deploy/migrations/*.sql) for captures that outlive the process")
+		}
 		defer scenarioEngine.Close()
 	}
 

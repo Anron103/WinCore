@@ -44,3 +44,21 @@ Thumbs.db
 #   go.work, go.work.sum      (define the multi-module workspace)
 #   proto/gen/**              (generated stubs are committed so a fresh
 #                              checkout builds without protoc)
+
+# Go's failed-atomic-write leftovers: full stale copies of live sources that
+# answer every grep and do not compile. They appear when a write is interrupted
+# on a filesystem where rename cannot replace atomically (a mounted Windows
+# share, for one). Five of them were committed once already.
+*.go.[0-9]*
+
+# Built binaries. Four were committed once already; a module builds into bin/
+# or into the module's own directory depending on how you invoke go build.
+/bin/
+/tmp-watch/
+/modules/*/discord
+/modules/*/telegram
+/modules/*/notepadpp
+/modules/*/obsidian
+/modules/*/ai
+/modules/*/ping
+*-go-tmp-umask

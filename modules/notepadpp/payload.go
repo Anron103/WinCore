@@ -42,6 +42,12 @@ const (
 	opModified = "modified"
 	opDeleted  = "deleted"
 	opRenamed  = "renamed"
+
+	// opExisting is not a change. It is how a file that was *already there* at
+	// Start is announced, so a consumer whose behaviour comes out of a file
+	// knows about it after a restart without somebody re-saving it. See
+	// folder.walkExisting.
+	opExisting = "existing"
 )
 
 // fileChanged is the JSON payload of a topicFileChanged event.

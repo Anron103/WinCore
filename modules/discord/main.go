@@ -17,39 +17,13 @@
 package main
 
 import (
-	"log"
-	"net"
-	"os"
-
-	"google.golang.org/grpc"
-
 	modulev1 "nexuscore/proto/gen/go/modulev1"
+	"nexuscore/proto/modulekit"
 )
 
-const (
-	envCoreAddr   = "NEXUSCORE_CORE_ADDR"
-	envModuleAddr = "NEXUSCORE_MODULE_ADDR"
-)
-
+// main is modulekit.Serve: read the two addresses Core supplied, listen, and
+// serve ModuleService until the process ends. The mechanics used to be
+// twenty lines here and in five other modules. docs/KNOWN_BUGS.md KB-20.
 func main() {
-	moduleAddr := os.Getenv(envModuleAddr)
-	if moduleAddr == "" {
-		log.Fatalf("discord: %s is not set", envModuleAddr)
-	}
-	coreAddr := os.Getenv(envCoreAddr)
-	if coreAddr == "" {
-		log.Fatalf("discord: %s is not set", envCoreAddr)
-	}
-
-	lis, err := net.Listen("tcp", moduleAddr)
-	if err != nil {
-		log.Fatalf("discord: listen %s: %v", moduleAddr, err)
-	}
-
-	s := grpc.NewServer()
-	modulev1.RegisterModuleServiceServer(s, &server{coreAddr: coreAddr})
-	log.Printf("discord: ModuleService listening on %s, CoreService at %s", moduleAddr, coreAddr)
-	if err := s.Serve(lis); err != nil {
-		log.Fatalf("discord: serve: %v", err)
-	}
+	modulekit.Serve("discord", func(c string) modulev1.ModuleServiceServer { return &server{coreAddr: c} })
 }

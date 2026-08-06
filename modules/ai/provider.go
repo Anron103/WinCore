@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"nexuscore/proto/modulekit"
 	"strings"
 )
 
@@ -73,9 +74,14 @@ const maxErrorBody = 512
 // validates them, so a misconfiguration is a clear Start failure rather than a
 // module that comes up and fails every request.
 func loadProviderConfig(getenv func(string) string) (providerConfig, error) {
+	// Per *instance*, not per binary: two AI instances are two providers, and
+	// before this they read one pair of variables and were the same provider
+	// twice. See modules/notepadpp/folder.go.
+	baseURL, envBaseURL := modulekit.SettingFrom(getenv, moduleID, defaultModuleID, settingBaseURL)
+	model, envModel := modulekit.SettingFrom(getenv, moduleID, defaultModuleID, settingModel)
 	cfg := providerConfig{
-		BaseURL: strings.TrimSpace(getenv(envBaseURL)),
-		Model:   strings.TrimSpace(getenv(envModel)),
+		BaseURL: baseURL,
+		Model:   model,
 	}
 	if cfg.BaseURL == "" {
 		return providerConfig{}, fmt.Errorf("ai: %s is not set; it must be the base URL of an "+

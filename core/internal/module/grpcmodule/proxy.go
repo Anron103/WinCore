@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -307,7 +308,27 @@ func (p *Proxy) teardown(ctx context.Context) {
 		case <-done:
 		case <-time.After(3 * time.Second):
 			killProcess(cmd)
-			<-done
+			// The reap after SIGKILL is bounded too, and that is not belt and
+			// braces. SIGKILL does not reap a process wedged in an
+			// uninterruptible wait — a folder watcher on a network share or an
+			// unresponsive mount is exactly that case, and it is one of this
+			// system's normal deployments. An unbounded wait here holds p.mu,
+			// so StopAll never finishes and Core never exits: shutting down
+			// would hang forever on a module that is already dead to us.
+			//
+			// Leaking a process we have already SIGKILLed is the better
+			// outcome. It is named in the log so someone can find it, and the
+			// process group (Unix) or job object (Windows) still tears it down
+			// when Core's own process ends. docs/KNOWN_BUGS.md KB-7.
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				log.Printf("grpcmodule %q: process %d did not exit after SIGKILL; "+
+					"abandoning it so shutdown can finish. It is most likely stuck in an "+
+					"uninterruptible wait (an unresponsive network share or mount); it will be "+
+					"cleaned up when this Core's process group ends",
+					p.cfg.Name, cmd.Process.Pid)
+			}
 		}
 		releaseSupervision(cmd)
 		p.cmd = nil

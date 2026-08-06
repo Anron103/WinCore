@@ -6,17 +6,27 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"nexuscore/proto/modulekit"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
 )
 
-// envVaultPath is where the vault folder is named. It is non-secret
+// settingVaultPath names where the vault folder is configured. It is non-secret
 // configuration, so it arrives over the environment at spawn time rather than
-// over gRPC — the convention proto/module.proto states — and it follows the
-// NEXUSCORE_<MODULE_ID>_<SETTING> naming the AI module established, which does
-// not collide with Core's own NEXUSCORE_MODULE_<NAME>_COMMAND/_ADDR.
+// over gRPC — the convention proto/module.proto states — and modulekit turns it
+// into NEXUSCORE_<THIS INSTANCE>_VAULT_PATH, which does not collide with Core's
+// own NEXUSCORE_MODULE_<NAME>_COMMAND/_ADDR.
+const settingVaultPath = "vault_path"
+
+// settingAnnounceExisting asks this instance to publish a census of what is
+// already in the vault at Start: NEXUSCORE_<THIS INSTANCE>_ANNOUNCE_EXISTING.
+const settingAnnounceExisting = "announce_existing"
+
+// envVaultPath is the historical name, kept as the fallback so a deployment
+// written before instances had their own settings keeps working unchanged. For
+// a module running under its own name the two are the same string.
 const envVaultPath = "NEXUSCORE_OBSIDIAN_VAULT_PATH"
 
 const (
@@ -58,23 +68,63 @@ type vault struct {
 // misconfiguration is a clear Start failure rather than a module that comes up
 // watching nothing.
 func openVault(getenv func(string) string) (*vault, error) {
-	raw := strings.TrimSpace(getenv(envVaultPath))
+	// Per *instance*, not per binary — see modules/notepadpp/folder.go for the
+	// defect this fixes: two instances of one template used to read one
+	// constant and watch the same folder.
+	raw, from := modulekit.SettingFrom(getenv, moduleID, defaultModuleID, settingVaultPath)
 	if raw == "" {
 		return nil, fmt.Errorf("obsidian: %s is not set; it must be the path to the "+
-			"Obsidian vault folder to watch", envVaultPath)
+			"Obsidian vault folder to watch", from)
 	}
 	root, err := filepath.Abs(raw)
 	if err != nil {
-		return nil, fmt.Errorf("obsidian: %s %q is not a usable path: %w", envVaultPath, raw, err)
+		return nil, fmt.Errorf("obsidian: %s %q is not a usable path: %w", from, raw, err)
 	}
 	info, err := os.Stat(root)
 	if err != nil {
-		return nil, fmt.Errorf("obsidian: %s %q cannot be opened: %w", envVaultPath, root, err)
+		return nil, fmt.Errorf("obsidian: %s %q cannot be opened: %w", from, root, err)
 	}
 	if !info.IsDir() {
-		return nil, fmt.Errorf("obsidian: %s %q is not a directory; it must be the vault folder itself", envVaultPath, root)
+		return nil, fmt.Errorf("obsidian: %s %q is not a directory; it must be the vault folder itself", from, root)
 	}
 	return &vault{root: root}, nil
+}
+
+// walkExisting lists every note already in the vault at Start, as the events
+// that would have announced them had they just appeared.
+//
+// See modules/notepadpp/folder.go for the whole argument: a watcher reports
+// only changes, so after a restart nothing knows a note is there until somebody
+// edits it, and the scenario engine's rules live in a note. The op is
+// opExisting and not opCreated because a census is not a creation — treating it
+// as one would rewrite every note in the vault on every boot.
+func (v *vault) walkExisting() []noteChanged {
+	var out []noteChanged
+	_ = filepath.WalkDir(v.root, func(abs string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil // unreadable entry: skip it, keep walking
+		}
+		rel, ok := v.rel(abs)
+		if !ok {
+			return nil
+		}
+		if isHidden(rel) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() || !d.Type().IsRegular() {
+			return nil
+		}
+		change := noteChanged{Path: rel, Op: opExisting}
+		if hash, size, ok := v.hashFile(rel); ok {
+			change.Hash, change.Size = hash, size
+		}
+		out = append(out, change)
+		return nil
+	})
+	return out
 }
 
 // accessible reports whether the vault folder is still there and still a

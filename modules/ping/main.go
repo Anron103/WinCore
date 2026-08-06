@@ -11,20 +11,12 @@ package main
 import (
 	"context"
 	"log"
-	"net"
-	"os"
-	"strings"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
 	modulev1 "nexuscore/proto/gen/go/modulev1"
-)
-
-const (
-	envCoreAddr   = "NEXUSCORE_CORE_ADDR"
-	envModuleAddr = "NEXUSCORE_MODULE_ADDR"
-	envModuleID   = "NEXUSCORE_MODULE_ID"
+	"nexuscore/proto/modulekit"
 )
 
 // defaultModuleID is the id this binary assumes when Core did not name one.
@@ -36,15 +28,9 @@ const defaultModuleID = "ping"
 // moduleID is the id Core registered *this process* under. Core scopes the
 // module's events, records and secrets to it, so it has to be the configured
 // name and not a constant: two instances of this binary are two different
-// modules, and each must publish into its own namespace. KB-45.
-var moduleID = resolveModuleID()
-
-func resolveModuleID() string {
-	if id := strings.TrimSpace(os.Getenv(envModuleID)); id != "" {
-		return id
-	}
-	return defaultModuleID
-}
+// modules, and each must publish into its own namespace. KB-45, and the
+// resolution now lives in one place for every module (KB-20).
+var moduleID = modulekit.ModuleID(defaultModuleID)
 
 // server implements modulev1.ModuleServiceServer.
 type server struct {
@@ -87,25 +73,9 @@ func (s *server) HealthCheck(context.Context, *modulev1.HealthCheckRequest) (*mo
 	return &modulev1.HealthCheckResponse{Healthy: true}, nil
 }
 
+// main is modulekit.Serve: read the two addresses Core supplied, listen, and
+// serve ModuleService until the process ends. The mechanics used to be
+// twenty lines here and in five other modules. docs/KNOWN_BUGS.md KB-20.
 func main() {
-	moduleAddr := os.Getenv(envModuleAddr)
-	if moduleAddr == "" {
-		log.Fatalf("ping: %s is not set", envModuleAddr)
-	}
-	coreAddr := os.Getenv(envCoreAddr)
-	if coreAddr == "" {
-		log.Fatalf("ping: %s is not set", envCoreAddr)
-	}
-
-	lis, err := net.Listen("tcp", moduleAddr)
-	if err != nil {
-		log.Fatalf("ping: listen %s: %v", moduleAddr, err)
-	}
-
-	s := grpc.NewServer()
-	modulev1.RegisterModuleServiceServer(s, &server{coreAddr: coreAddr})
-	log.Printf("ping: ModuleService listening on %s, CoreService at %s", moduleAddr, coreAddr)
-	if err := s.Serve(lis); err != nil {
-		log.Fatalf("ping: serve: %v", err)
-	}
+	modulekit.Serve("ping", func(c string) modulev1.ModuleServiceServer { return &server{coreAddr: c} })
 }

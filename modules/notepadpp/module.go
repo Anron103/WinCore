@@ -16,31 +16,20 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	modulev1 "nexuscore/proto/gen/go/modulev1"
+	"nexuscore/proto/modulekit"
 )
-
-// envModuleID is how Core tells a spawned process which instance it is.
-const envModuleID = "NEXUSCORE_MODULE_ID"
 
 // defaultModuleID is the id this binary assumes when Core did not name one:
 // the historical compile-time constant, kept so a deployment that predates
 // NEXUSCORE_MODULE_ID, or a hand-started process, behaves exactly as before.
 const defaultModuleID = "notepadpp"
 
-// moduleID is the id Core registered *this process* under. Core scopes this
-// module's events, records and secrets to it and derives the Source of
-// everything published from it, so it has to be the configured name rather
-// than a constant: two instances of this binary are two different modules and
-// each must publish into its own namespace. Running the same template twice
-// with different credentials — two bots, two watched folders — is the reason
-// it is read at startup instead of compiled in. KB-45.
-var moduleID = resolveModuleID()
-
-func resolveModuleID() string {
-	if id := strings.TrimSpace(os.Getenv(envModuleID)); id != "" {
-		return id
-	}
-	return defaultModuleID
-}
+// moduleID is the id Core registered *this process* under. Core scopes the
+// module's events, records and secrets to it, so it has to be the configured
+// name and not a constant: two instances of this binary are two different
+// modules, and each must publish into its own namespace. KB-45, and the
+// resolution now lives in one place for every module (KB-20).
+var moduleID = modulekit.ModuleID(defaultModuleID)
 
 // publishTimeout bounds publishing one change back to Core. Stop waits for the
 // watch loop, so this is also the longest a single stuck publish can hold
@@ -227,6 +216,20 @@ func (s *server) Start(_ context.Context, _ *modulev1.StartRequest) (_ *modulev1
 		s.watchReadRequests(runCtx, readStream, core, f)
 	}()
 
+	// 4c. The census, if this instance was asked for one. It runs *before* the
+	//     watch loop starts publishing, so a consumer sees what is already there
+	//     ahead of anything that changes afterwards, and on its own goroutine so
+	//     a large folder does not hold Start open. docs/ORDER_OF_WORK.md B3.
+	if s.announceExisting() {
+		if !s.run.enter() {
+			return nil, errors.New("notepadpp: stopping")
+		}
+		go func() {
+			defer s.run.leave()
+			s.announceExistingFiles(runCtx, core, f)
+		}()
+	}
+
 	// 5. The outbound half: the watch loop.
 	if !s.run.enter() {
 		return nil, errors.New("notepadpp: stopping")
@@ -319,6 +322,42 @@ func (s *server) publishChange(core modulev1.CoreServiceClient, change fileChang
 		Event: &modulev1.Event{Topic: topicFileChanged, Payload: payload},
 	}); err != nil {
 		log.Printf("notepadpp: publish %s for %q: %v", topicFileChanged, change.Path, err)
+	}
+}
+
+// announceExisting reports whether this instance was asked to publish a census
+// of what is already in its folder at Start.
+//
+// Off by default, and that is the honest default rather than a timid one: a
+// folder with ten thousand files in it produces ten thousand events on every
+// restart, through a bus that drops when a subscriber falls behind. The
+// consumer that needs it — the scenario engine, whose rules live in a file —
+// knows it needs it; nobody else should pay for it.
+func (s *server) announceExisting() bool {
+	v, _ := modulekit.SettingFrom(s.getenv, moduleID, defaultModuleID, settingAnnounceExisting)
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+// announceExistingFiles publishes one opExisting event per file already
+// present. It stops at the first sign of shutdown: a census interrupted halfway
+// is no worse than one that never ran, and both are better than a Stop that
+// waits for a folder on a slow network share.
+func (s *server) announceExistingFiles(ctx context.Context, core modulev1.CoreServiceClient, f *folder) {
+	existing := f.walkExisting()
+	if len(existing) == 0 {
+		return
+	}
+	log.Printf("notepadpp: announcing %d file(s) already present as op=%s", len(existing), opExisting)
+	for _, change := range existing {
+		if ctx.Err() != nil {
+			return
+		}
+		s.publishChange(core, change)
 	}
 }
 
