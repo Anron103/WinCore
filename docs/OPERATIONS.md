@@ -9,14 +9,10 @@ the five traps and the known-defect table — now lives in `KNOWN_BUGS.md`, one
 entry per problem with its reproduction and its real fix. Where a procedure
 below depends on one of them, it says which.
 
-| Document | Holds |
-| --- | --- |
-| `SETUP.md` | getting it running and connected in the first place |
-| `KNOWN_BUGS.md` | what is broken, how to reproduce it, and the real fix |
-| `OPERATIONS.md` (this file) | running it day to day |
-| `TESTING.md` | the automated suite and the manual test guide |
-| `ROADMAP.md` | what the next plan should act on |
-| `REFERENCE.md` | what each merged plan added, in detail |
+> **Where everything lives:** [README.md](README.md) has the index of all ten
+> documents. It is the only copy — a nav table repeated in every file drifts,
+> and these five had already stopped listing `FIXING.md`, `FIXED_BUGS.md` and
+> `MANUAL_TESTS.md`.
 
 **Scope** is what is merged: Core, the module contract, and the six modules
 (`echo`, `discord`, `telegram`, `ai`, `obsidian`, `notepadpp`). Plan H's

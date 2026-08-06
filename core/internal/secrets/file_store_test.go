@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -299,7 +300,7 @@ func TestSaveIsAtomic(t *testing.T) {
 	)
 
 	for i := 0; i < seedEntries; i++ {
-		if err := fs.Set(ctx, "key."+strings.Repeat("x", 40)+itoa(i), strings.Repeat("v", 400)); err != nil {
+		if err := fs.Set(ctx, "key."+strings.Repeat("x", 40)+strconv.Itoa(i), strings.Repeat("v", 400)); err != nil {
 			t.Fatalf("seed Set: %v", err)
 		}
 	}
@@ -388,17 +389,4 @@ func TestSaveLeavesNoTempFiles(t *testing.T) {
 			t.Errorf("stray file left beside the secrets file: %q", e.Name())
 		}
 	}
-}
-
-// itoa avoids pulling strconv in for one call site in a table.
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	var b []byte
-	for n > 0 {
-		b = append([]byte{byte('0' + n%10)}, b...)
-		n /= 10
-	}
-	return string(b)
 }

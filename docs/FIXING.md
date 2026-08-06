@@ -225,7 +225,7 @@ is open.
 cd <repo root> && ./autotest.sh
 ```
 
-19 steps. Not the one you touched — the whole thing. Fixes in this codebase
+20 steps. Not the one you touched — the whole thing. Fixes in this codebase
 cross layers: the rule engine publishes on module topics, the workflow engine
 publishes on the same ones, and the API and dashboard both read what they store.
 
@@ -430,7 +430,7 @@ Every line, or it is not done. No partial credit.
 [ ] Layer gate passes                                               (§3)
 [ ] "Where the fix fails" and "Refuse" are both written             (§1.7)
 [ ] Entry moved to FIXED_BUGS.md if fully fixed; index row kept     (§1.8)
-[ ] ./autotest.sh green from the repository root — all 19 steps     (§1.9)
+[ ] ./autotest.sh green from the repository root — all 20 steps     (§1.9)
 [ ] Anything unreachable here has a file + instructions in
     MANUAL_TESTS.md, and the KB entry says `manual`, not `defectcheck`  (§4)
 [ ] No claim of verification for anything not actually executed

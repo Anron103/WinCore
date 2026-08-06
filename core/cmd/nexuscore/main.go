@@ -88,7 +88,7 @@ func run(logger *slog.Logger) error {
 	if !cfg.InstanceLockDisabled {
 		lockPath := cfg.InstanceLockPath
 		if lockPath == "" {
-			lockPath = instance.DefaultPath(cfg.NodeID)
+			lockPath = instance.DefaultPath(cfg.NodeID, cfg.ListenAddr)
 		}
 		lock, lockErr := instance.Acquire(lockPath, instance.Record{
 			NodeID:     cfg.NodeID,

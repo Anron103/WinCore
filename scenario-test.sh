@@ -228,10 +228,20 @@ else
   bad "a second copy started anyway (exit $rc)" "both would run the same modules with the same credentials"
 fi
 # The message is the whole feature: it must name what to stop.
-if echo "$out" | grep -q "pid $CORE_PID"; then
-  ok "the refusal names the pid holding the lock"
+#
+# Compare against the pid in the **lock file**, not against `$!`. On Windows,
+# bash (Git Bash/MSYS) reports its own job pid from `$!`, while Go's
+# os.Getpid() returns the Win32 pid — different numbers for one process, so
+# this check failed on Windows against a message that was entirely correct.
+# The lock file is the record both the message and a human read, and it is the
+# same number on every platform. Asserting message-vs-record is also the
+# stronger check: it is what someone cross-references at 3am.
+held_pid="$(sed -n 's/.*"pid"[: ]*\([0-9]*\).*/\1/p' "$WORK/scenario.lock" | head -1)"
+if [ -n "$held_pid" ] && echo "$out" | grep -q "pid $held_pid"; then
+  ok "the refusal names the pid holding the lock ($held_pid)"
 else
-  bad "the refusal does not name the holding pid" "$(echo "$out" | head -c 300)"
+  bad "the refusal does not name the holding pid" \
+      "lock file records pid '${held_pid:-<unreadable>}'; message was: $(echo "$out" | head -c 240)"
 fi
 
 step "7. a dead holder does not block the next start"

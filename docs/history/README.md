@@ -14,8 +14,9 @@ Read the maintained set in [`../`](../) instead. Come here only to answer
 | --- | --- | --- |
 | `AUDIT.md` | `../KNOWN_BUGS.md` §A defects, §B risks, §C duplication | **As of the Plan D merge.** Its counts are stale by design. |
 | `RUNBOOK.md` | `../OPERATIONS.md` + `../KNOWN_BUGS.md` (§4 traps, §8 defect table) | Pre-Plan-I Core. Describes routes that have since moved. |
-| `TESTING.md` | `../TESTING.md` | Pre-Plan-K. The suite has grown from 14 steps to 19 since. |
-| `mention.md` | `../REFERENCE.md` | The full per-plan narrative, 2 009 lines. |
+| `TESTING.md` | `../TESTING.md` | Pre-Plan-K. The suite has grown from 14 steps to 20 since. |
+| `mention.md` | `REFERENCE.md` (also here) | The full per-plan narrative, 2 009 lines. |
+| `REFERENCE.md` | nothing — it *is* the reference | Built from `mention.md`. Moved here because it is entirely backward-looking: what each merged plan added, 2 717 lines. `ARCHITECTURE.md` carries the reasoning that is still load-bearing. |
 | `PLAN_BDEFGH_MERGE.md` | `../ROADMAP.md` part 1 + `../KNOWN_BUGS.md` | The six module plans, merged as one. |
 | `PLAN_C_MERGE.md` | `../ROADMAP.md` part 2 | The web dashboard. |
 | `PLAN_I_MERGE.md` | `../ROADMAP.md` part 3 | The rule engine. |

@@ -1,7 +1,7 @@
 # FIXED_BUGS — defects that are closed, and why they stay closed
 
-Seventeen entries: fourteen split out of `KNOWN_BUGS.md`, plus KB-35, KB-36 and
-KB-45, all found and closed during verification sweeps after the split. Split out so that
+Nineteen entries: fourteen split out of `KNOWN_BUGS.md`, plus KB-35, KB-36,
+KB-45, KB-47 and KB-48, all found and closed during verification sweeps after the split. Split out so that
 file could answer *what is broken now* without a dozen closed cases in front
 of it.
 
@@ -39,6 +39,8 @@ and then its `defectcheck` case goes with it, in the same change.
 | [KB-35](#kb-35) | `defectcheck` reported a missing file as a regression | **FIXED** | `root_test.go` ×5, `autotest.sh` step 17 ×2 |
 | [KB-36](#kb-36) | A crash mid-write to the secrets file lost every credential | **FIXED** | `secrets` package tests ×13 |
 | [KB-45](#kb-45) | A module's identity was compiled in, so one template could not serve two instances | **FIXED** | `identity_test.go` ×5, `scenario-test.sh` ×4 |
+| [KB-47](#kb-47) | A workflow test's own noise evicted the event it was waiting for | **FIXED** | `-count=20`: 7/20 fail before, 0/20 after |
+| [KB-48](#kb-48) | `scenario-test.sh` compared a Windows pid against bash's job number | **FIXED** | step 20 prints the pid it matched |
 
 Bodies are verbatim from the register; nothing was rewritten in the move.
 
@@ -776,7 +778,7 @@ grep -n 'no rules API' docs/OPERATIONS.md            # the claim
 **Why.** Every one of these was true when written. `memstore` really was
 unbounded until KB-5; there really was no rules API until Plan I closed KB-1.
 The sentences were never revisited, because a merge updates the *plan's* section
-of `REFERENCE.md` and adds a `ROADMAP.md` part — there is no step that asks
+of `history/REFERENCE.md` and adds a `ROADMAP.md` part — there is no step that asks
 "which existing paragraph does this make false?". `KNOWN_BUGS.md` is executable
 and stayed right; the prose around it drifted.
 
@@ -1182,3 +1184,139 @@ and a release.
 `./scenario-test.sh` checks 1-4, and all six module harnesses, which pass
 unchanged and prove the fallback.
 
+
+---
+
+## KB-47
+### A workflow test's own noise evicted the event it was waiting for
+
+**Status: FIXED.** Found by a full `go test` run failing once during the doc
+sweep; it had been flaky since the test was written.
+
+**Symptom.** `TestAStuckRunBlocksNothing` fails roughly one run in five:
+
+```
+--- FAIL: TestAStuckRunBlocksNothing (3.05s)
+    engine_test.go:753: timed out waiting for 1 event(s) on "module.discord.send_request"; saw 0
+```
+
+The message accuses the workflow engine of not publishing. The engine published.
+
+**Reproduce.** `go test -count=20 -run TestAStuckRunBlocksNothing ./core/internal/workflows/`
+— 7 failures in 20 at the old buffer size, 0 in 20 at the new one.
+
+**Why.** The harness observes by subscribing to `*` with a buffered channel and
+appending everything it sees. The bus **drops rather than blocks** when a
+subscriber falls behind — KB-8, deliberate, the property the whole system is
+built on. The test then publishes **2000 noise events in a tight loop** to prove
+a wedged run does not stall `Publish`.
+
+2000 > the harness's 1024 buffer. The publishing goroutine outruns the observer,
+the bus does exactly what it is supposed to, and the observer loses events —
+sometimes including the one the assertion is waiting for. The test defeated its
+own instrument.
+
+**The fix.** One number: the observer's buffer now exceeds the largest burst any
+test in the file publishes.
+
+```go
+h := &harness{t: t, bus: eventbus.New(8192), store: &fakeStore{}}
+```
+
+**Why it works.** An observer is not a subscriber under test — its job is to see
+everything, and a dropped observation is a false negative about the code rather
+than a true fact about the bus. Sizing it above the burst removes the only path
+by which the harness can lie. The drop policy itself is untouched, because it is
+correct.
+
+**Why it was not done sooner.** It passed four times out of five, and the fifth
+looked like an unrelated timing blip in a test that already has three timeouts
+in it.
+
+**Where the fix fails, and the mitigation.** A future test that publishes more
+than 8192 events reintroduces it, silently and intermittently. *Mitigation:* the
+constant carries a comment naming the largest current burst (2000) and the
+reason, so raising the burst without raising the buffer is a visible mistake at
+the point of the change. A harness that could not drop at all would be better
+and needs an unbounded observer, which is a different design.
+
+**Refuse.** Retrying the assertion, raising its 3-second deadline, or marking the
+test flaky. All three keep an instrument that loses data and make its failures
+rarer rather than impossible — and a rare wrong answer is worse than a frequent
+one, because it gets believed.
+
+**Verified by** `go test -count=20 -run TestAStuckRunBlocksNothing`, run at both
+buffer sizes: 7/20 failures before, 0/20 after.
+
+---
+
+## KB-48
+### `scenario-test.sh` compared a Windows pid against bash's job number
+
+**Status: FIXED.** Reported from a real Windows run of `./autotest.sh`, where
+step 20 failed against behaviour that was entirely correct.
+
+**Symptom.** On Windows, one check fails and nothing else does:
+
+```
+== 6. a second copy of this Core is refused, by name ==
+PASS  a second copy refused to start (exit 1)
+FAIL  the refusal does not name the holding pid
+      error="another NexusCore is already running this configuration: node "scenario",
+      pid 20112 on DESKTOP-050C1NV listening on 127.0.0.1:8340, running since …"
+```
+
+Read the two lines together: the refusal **did** name a pid, 20112. The check
+says it did not. The product was right and the harness said otherwise — on a
+green tree, in the suite's newest step.
+
+**Reproduce.** Run `./autotest.sh` on Windows under Git Bash. Passes on Linux,
+which is why it shipped.
+
+**Why.** The check was:
+
+```bash
+CORE_PID=$!                       # bash's job pid
+...
+if echo "$out" | grep -q "pid $CORE_PID"; then
+```
+
+`$!` under Git Bash/MSYS is the **MSYS job pid**. Go's `os.Getpid()`, which is
+what goes in the lock file and the message, is the **Win32 pid**. One process,
+two numbers, and the harness compared the wrong pair. On Linux they are the same
+number, so every run here agreed and the disagreement only existed on the
+platform the project targets first.
+
+**The fix.** Read the pid from the lock file the test already knows the path of:
+
+```bash
+held_pid="$(sed -n 's/.*"pid"[: ]*\([0-9]*\).*/\1/p' "$WORK/scenario.lock" | head -1)"
+if [ -n "$held_pid" ] && echo "$out" | grep -q "pid $held_pid"; then
+```
+
+**Why it works.** The lock file is the record the message is generated from and
+the record a person cross-references, so message-against-record is both
+platform-independent and a *stronger* assertion than message-against-shell-guess
+— it now catches a message that disagrees with the file, which the old check
+could not. `$!` survives only for `kill` in the cleanup trap, where the MSYS pid
+is the correct one to use.
+
+**Why it was not done sooner.** It was written and verified on Linux, where the
+two numbers coincide. Nothing about the check looked platform-specific.
+
+**Where the fix fails, and the mitigation.** The `sed` assumes the lock file's
+JSON keeps `"pid"` on its own line with a numeric value — true of
+`json.MarshalIndent`, and it would break under a compact encoder.
+*Mitigation:* an empty `held_pid` now fails loudly and prints what it read,
+rather than silently comparing against nothing and passing.
+
+**Refuse.** Deleting the check because "it only fails on Windows". Windows is
+the primary target — `modules/notepadpp` exists for it and KB-7's whole open
+half is Windows-only. A check that is wrong on the main platform and right on
+the build machine is worse than no check, because it trains you to ignore step
+20. Equally refuse translating the pid in the harness (`ps`, `/proc`,
+`winpty`): the correct number was already on disk.
+
+**Verified by** step 20 of `./autotest.sh`, which now prints the pid it matched
+(`the refusal names the pid holding the lock (87)`) so a future mismatch shows
+both numbers instead of neither.

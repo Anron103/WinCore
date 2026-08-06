@@ -175,7 +175,13 @@ type harness struct {
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
-	h := &harness{t: t, bus: eventbus.New(1024), store: &fakeStore{}}
+	// The buffer must exceed the largest burst any test in this file publishes
+	// — TestAStuckRunBlocksNothing sends 2000 noise events in a tight loop.
+	// The bus drops rather than blocks (KB-8, deliberately), so a buffer
+	// smaller than the burst lets a test's own noise evict the event it is
+	// waiting for, and the failure reads as "the engine did not publish" when
+	// the engine did. That was a 1-in-5 flake at 1024.
+	h := &harness{t: t, bus: eventbus.New(8192), store: &fakeStore{}}
 	h.sub = h.bus.Subscribe("*")
 	go func() {
 		for evt := range h.sub.C() {

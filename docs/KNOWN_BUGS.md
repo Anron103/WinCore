@@ -10,7 +10,7 @@ still has a regression check in `core/cmd/defectcheck`, and each still carries
 the reasoning a future change needs in order not to undo it. They moved so that
 this file answers one question only: *what is broken right now.*
 
-**The index below stays complete.** All 46 entries are listed, fixed and live
+**The index below stays complete.** All 48 entries are listed, fixed and live
 alike, and the last column says which file holds the body. Source comments
 across the tree cite `docs/KNOWN_BUGS.md KB-N`; every one of those still lands
 here and is forwarded from this table, so nothing was orphaned by the split.
@@ -45,7 +45,7 @@ non-fix next to it:
 
 Ordered by how much they block the system doing what it was built for.
 
-## Index — all 46, fixed and live
+## Index — all 48, fixed and live
 
 | Ref | What | Status | Verified by | Body |
 | --- | --- | --- | --- | --- |
@@ -86,7 +86,9 @@ Ordered by how much they block the system doing what it was built for.
 | [KB-35](FIXED_BUGS.md#kb-35) | `defectcheck` reported a missing file as a regression | **FIXED** | `root_test.go` ×5, `autotest.sh` step 17 ×2 | FIXED_BUGS |
 | [KB-36](FIXED_BUGS.md#kb-36) | A crash mid-write to the secrets file lost every credential | **FIXED** | `secrets` package tests ×13 | FIXED_BUGS |
 | [KB-45](FIXED_BUGS.md#kb-45) | A module's identity was compiled in, so one template could not serve two instances | **FIXED** | `identity_test.go` ×5, `scenario-test.sh` ×4, six module harnesses | FIXED_BUGS |
-| [KB-46](#kb-46) | Nothing stopped a second copy of one Core running the same modules | **PARTLY FIXED** | `instance` tests ×11, `scenario-test.sh` ×2; cross-machine half not built | here |
+| [KB-46](#kb-46) | Nothing stopped a second copy of one Core running the same modules | **PARTLY FIXED ×2** | `instance` tests ×12, `scenario-test.sh` ×2; orphan adoption open, cross-machine deferred | here |
+| [KB-47](FIXED_BUGS.md#kb-47) | A workflow test's own noise evicted the event it was waiting for | **FIXED** | `-count=20`: 7/20 fail before, 0/20 after | FIXED_BUGS |
+| [KB-48](FIXED_BUGS.md#kb-48) | `scenario-test.sh` compared a Windows pid against bash's job number | **FIXED** | step 20 prints the pid it matched | FIXED_BUGS |
 | [KB-37](#kb-37) | `memstore` and `pgstore` answer the same list query in different orders | **FIXED** | `memstore` tests, manual: `go test` — Windows, 2026-08-03 | here |
 | [KB-38](#kb-38) | Replacing the secrets file fails on Windows while anything is reading it | **FIXED** | `TestSaveIsAtomic` — Windows, 2026-08-03 | here |
 | [KB-39](#kb-39) | Two tests asserted POSIX behaviour on every platform, and failed on Windows | **FIXED** | `go test` — Windows, 2026-08-03 | here |
@@ -109,6 +111,7 @@ with anything left to do:
 | Postgres cannot be brought up or upgraded without hand-applied migrations | [KB-16](#kb-16) |
 | Two watchers on one folder, and renames that arrive as two events | [KB-9](#kb-9), [KB-22](#kb-22) |
 | The bus still drops past the buffer, and `?limit=` still lies below zero | [KB-8](#kb-8), [KB-31](#kb-31) |
+| Core adopts a module process it never spawned, and two Cores on one database are uncoordinated | [KB-46](#kb-46) |
 
 ---
 
@@ -1429,8 +1432,14 @@ collision and missed the address.
 ## KB-46
 ### Nothing stopped a second copy of one Core running the same modules
 
-**Status: PARTLY FIXED.** The local half is built and verified. The
-cross-machine half is designed and stated below, and is not built.
+**Status: PARTLY FIXED, on two counts.** Duplicate-Core startup is closed and
+verified. **Two things filed under this entry are not:** orphan module adoption
+(the second symptom below — the lock does not reach it) and the cross-machine
+case. The cross-machine half is **a real need, deliberately deferred** — not speculative,
+and not forgotten. Two Cores sharing one database is a deployment this project
+targets; the reason it is not built is stated in *Where the fix fails* and it is
+about verification, not doubt. Deferred is a decision with a date on it; skipped
+is a decision to never revisit. This is the first.
 
 **Symptom.** Start the same Core twice — by hand, or because a service manager
 restarted one that had not finished exiting, or because the window was closed
@@ -1440,17 +1449,29 @@ answer every message, two AI modules both bill for every completion, two folder
 watchers race to write the same file. Nothing errors, and nothing in a log says
 why.
 
-The neighbouring case is worse. Point a fresh Core at a module address that
-something is already listening on:
+The neighbouring case is worse, and **is still open** — see the correction
+below. Point a fresh Core at a module address that something is already
+listening on:
 
 ```console
 $ curl -H "$AUTH" $U/api/v1/modules
 [{"name":"ping","status":"registered"}]
 ```
 
-Core reported a module it never spawned, would have driven it, and said
-nothing. There was no ownership record, so "my module" and "a leftover from the
-last run" were indistinguishable.
+Core reports a module it never spawned, will drive it, and says nothing. There
+is no ownership record, so "my module" and "a leftover from the last run" are
+indistinguishable.
+
+> **Correction, made after this entry was first written.** The paragraph above
+> was filed as part of the symptom, and the fix below does **not** address it.
+> The lock guards *Core startup*; it does nothing about which process answers on
+> a module's configured address. Re-verified: with the lock held, a Core still
+> adopts a `ping` it never spawned and reports it `registered`.
+>
+> An entry that describes two symptoms and fixes one is the KB-30 failure —
+> documentation claiming a state the code is not in. Orphan adoption is
+> restated as an open gap under *Where the fix fails*, where it belongs, and it
+> is why this entry is **PARTLY FIXED** on two counts rather than one.
 
 **Reproduce.** Start Core, then start it again with the same
 `NEXUSCORE_NODE_ID`. Before this, both served.
@@ -1497,13 +1518,33 @@ together.
 **Where the fix fails, and the mitigation.**
 
 - **A second Core on another machine sharing one database is not covered.** A
-  file cannot see it. *Mitigation:* none today — this is the unbuilt half. The
+  file cannot see it, and this is a deployment the project targets rather than a
+  hypothetical. *Mitigation:* none today — this is the deferred half. The
   design: a `core_instances` table keyed on node id, holding pid, host, listen
   address, started-at and a heartbeat; boot refuses when a row for this node id
   has a recent heartbeat. It is not built because it cannot be verified from a
   session with no PostgreSQL, and shipping a guard nobody has watched refuse
   anything is how a guard that does not work gets trusted. See
   `MANUAL_TESTS.md` §1 for where its check belongs.
+- **Orphan module adoption is untouched.** Core dials whatever answers on a
+  module's configured `_ADDR` and reports it `registered`, with no check that it
+  is the process Core spawned or that it is the right module at all. That was
+  half the filed symptom and the lock does not reach it: the lock is about
+  *this Core starting twice*, not about *which process owns a port*.
+  *Mitigation:* none. The fix is a handshake — Core asks the process on that
+  address for its module id and refuses a mismatch — which is small, and is not
+  built because nothing has needed it yet. It matters most for
+  `_ADDR`-configured modules; a `_COMMAND`-spawned one is Core's own child.
+- **The default lock path was wrong until it was corrected.** It was keyed on
+  the node id alone, which defaults to the hostname, so two deliberately
+  different Cores on one machine — different port, different database — collided
+  and the second was refused with *"already running this configuration"* when
+  nothing was shared. Now keyed on node id **and listen address**.
+  *Mitigation:* the case is a regression check
+  (`TestDefaultPathSeparatesCoresOnOneMachine`). Note which direction the bug
+  ran: a **false refusal**, whose obvious workaround is deleting the lock file —
+  the one habit that disables the guard permanently. Worth remembering when
+  tightening this further.
 - **A pid can be reused.** A dead holder's pid reassigned to an unrelated
   process reads as live, and Core refuses when it did not need to.
   *Mitigation:* the start time is in the record, so the message shows an
@@ -1529,7 +1570,8 @@ is indistinguishable from the silence it replaces.
 **Verified by** `go test nexuscore/core/internal/instance` (eleven cases,
 including stale reclaim, corrupt-file reclaim, release-ownership and the
 liveness check itself) and `./scenario-test.sh` checks 6 and 7. The
-cross-machine half has no check, because it is not built.
+cross-machine half has no check, because it is deferred rather than built —
+see its entry in the live worklist above.
 
 ---
 

@@ -5,17 +5,10 @@ re-litigated, and the work that is worth doing next. Nothing here is a
 description of how the system behaves today — that is `OPERATIONS.md` — and
 nothing here is a defect report, which is `KNOWN_BUGS.md`.
 
-| Document | Holds |
-| --- | --- |
-| `SETUP.md` | getting it running and connected |
-| `FIXING.md` | the procedure for closing one of these without leaving it half-done |
-| `KNOWN_BUGS.md` | what is still broken, how to reproduce it, and the real fix |
-| `FIXED_BUGS.md` | what is closed, and the reasoning that keeps it closed |
-| `OPERATIONS.md` | running it day to day |
-| `TESTING.md` | the automated suite and the manual test guide |
-| `MANUAL_TESTS.md` | the seven things the suite cannot reach, and how to check them by hand |
-| `ROADMAP.md` (this file) | what the next plan should act on |
-| `REFERENCE.md` | what each merged plan added, in detail |
+> **Where everything lives:** [README.md](README.md) has the index of all ten
+> documents. It is the only copy — a nav table repeated in every file drifts,
+> and these five had already stopped listing `FIXING.md`, `FIXED_BUGS.md` and
+> `MANUAL_TESTS.md`.
 
 Merged from `PLAN_BDEFGH_MERGE.md` (the module/gRPC lineage: Plans B, D, E, F,
 G, H), `PLAN_C_MERGE.md` (the web dashboard, which is independent of that
@@ -26,13 +19,36 @@ cluster manager scaffolding), `PLAN_M_MERGE.md` (the Sync Manager) and
 [`history/`](history/). The lineage file's live-defect table is
 not repeated here — it is `KNOWN_BUGS.md`.
 
-## If you only do five things
+> **Read `KNOWN_BUGS.md` first if you want the worklist.** That file is
+> executable — `core/cmd/defectcheck` provokes every entry and asserts it still
+> behaves as written, so it cannot rot. This file is the *reasoning* behind what
+> each plan decided and what it left, which nothing can execute and which
+> therefore needs reading with a date in mind. Where the two disagree,
+> KNOWN_BUGS is right.
 
-> **Four of the previous five are done.** A defect sweep closed KB-1, KB-2,
-> KB-3, KB-4, KB-5, KB-6, KB-13, KB-14, KB-18, KB-19 and KB-21, and made KB-7,
-> KB-8 and KB-11 partly better. `core/cmd/defectcheck` (autotest step 15) keeps
-> them closed and asserts the remaining ones are still real. The list below is
-> what is left.
+## Items below that are already done
+
+Verified against the tree, not remembered. Do not start any of these:
+
+| Part | Item | Why it is done |
+| --- | --- | --- |
+| 1 | "Three modules wait to be asked, and nothing can ask them" | The rule engine plus `GET/POST/PUT/DELETE /api/v1/rules` — [KB-1](FIXED_BUGS.md#kb-1) |
+| 1 | "Make module status an observation, not a memory" | Health polling — [KB-3](FIXED_BUGS.md#kb-3) |
+| 3 | "The engine has no CRUD surface" | The routes exist; `core/internal/api/rules.go` |
+| 3 | "Spend controls are overdue" | Rate limit and total ceiling — [KB-2](FIXED_BUGS.md#kb-2) |
+
+Two more have moved rather than closed:
+
+- Part 1's **"four consequential packages have no tests at all: `eventbus`,
+  `module`, `secrets`, `auth`"** is now one package. `eventbus`, `secrets` and
+  `auth` have tests; **`module` (the `Manager`) still does not.**
+- Part 1's **"a second Core on the same data has no coordination"** is half
+  answered. Process-level coordination exists — a second Core running the same
+  configuration is refused at boot ([KB-46](KNOWN_BUGS.md#kb-46)). *Resource*
+  ownership is untouched: two Cores pointed at one synced folder still both
+  publish for each other's writes.
+
+## If you only do five things
 
 In the order that gets the most working system soonest. Each links to its full
 entry in `KNOWN_BUGS.md`, where the real fix, **where that fix fails**, and the
@@ -83,7 +99,7 @@ workaround-to-refuse are written out:
 
 # Part 1 — the module and gRPC lineage (Plans B, D, E, F, G, H)
 
-## Resolved — do not re-litigate
+## Resolved — Part 1, do not re-litigate
 
 - **The `main.go` module-registration seam has now carried five modules.**
   `NEXUSCORE_MODULES` plus `NEXUSCORE_MODULE_<NAME>_COMMAND` / `_ADDR` is how a
@@ -129,7 +145,7 @@ workaround-to-refuse are written out:
   as the code has nothing platform-specific in it. See below for what changes
   when that stops being true.
 
-## Act on these
+## Act on these — Part 1
 
 - **`modules/notepadpp` is `modules/obsidian` with different nouns, and that is
   now the strongest argument in this file for the shared package.** Plan H was
@@ -479,7 +495,7 @@ API contract, not against any module.
 Plan I is the first Core component that *acts* rather than observes. It blocks
 Part N (the workflow engine), and most of what follows is addressed to it.
 
-## Resolved — do not re-litigate
+## Resolved — Part 3, do not re-litigate
 
 - **The engine sits on top of the bus, and the bus was not changed to
   accommodate it.** One function was exported (`eventbus.Matches`, previously
@@ -527,7 +543,7 @@ Part N (the workflow engine), and most of what follows is addressed to it.
   expects the shape its own topic documents. Any later action that *transforms*
   a payload is a new action kind, not a change to this one.
 
-## Act on these
+## Act on these — Part 3
 
 - **The engine has no CRUD surface, and that is now the single highest-value
   change in the repo.** `KNOWN_BUGS.md` **KB-1** went from "nothing can trigger
@@ -634,7 +650,7 @@ clock. It blocks nothing directly, but Part N (the chained
 rule/schedule/workflow demo) wants it, and most of what follows is addressed to
 it.
 
-## Resolved — do not re-litigate
+## Resolved — Part 4, do not re-litigate
 
 - **Cron, not a fixed-interval ticker. The plan left this open; it is now
   closed.** The deciding argument is the plan's own Scope — *"publish a summary
@@ -706,7 +722,7 @@ it.
   (**KB-16**), revisit the default — the argument for keeping it off goes away
   with the reason.
 
-## Act on these
+## Act on these — Part 4
 
 - **The scheduler has no CRUD surface, and it is now the *second* component
   with a `Reload` nothing calls.** With `memstore` there is no way to get a
@@ -800,7 +816,7 @@ express. It blocks nothing. What it changes for everyone else is that
 `proto/module.proto` has now taken its first additive change with five real
 consumers already built against it.
 
-## Resolved — do not re-litigate
+## Resolved — Part 5, do not re-litigate
 
 - **One RPC, and an empty `task_id` means "open".** The plan asks for a single
   `ReportTaskStatus` *and* a Store with both `CreateTask` and
@@ -859,7 +875,7 @@ consumers already built against it.
   changes after it is written, which is exactly what distinguishes it from an
   event.
 
-## Act on these
+## Act on these — Part 5
 
 - **`modules/ai` should be the first real caller, and it is a small change.**
   The AI module already has the two moments a task needs — it receives
@@ -950,7 +966,7 @@ nothing: no node behaves differently for having a role. That is why it merged on
 its own — the membership vocabulary exists, with tests, before the first thing
 that has to agree with it across a network.
 
-## Resolved — do not re-litigate
+## Resolved — Part 6, do not re-litigate
 
 - **Three roles, and "unknown" is not a fourth.** `client-only`, `server`,
   `server+aggregate` are a closed set for the reason `tasks.Status` is: a node
@@ -1009,7 +1025,7 @@ that has to agree with it across a network.
   their stores because rules and schedules are *data*; membership is
   configuration.
 
-## Act on these
+## Act on these — Part 6
 
 - **Nothing distinguishes `server` from `server+aggregate`, and Part M must
   either give that difference behaviour or delete the third role.** Today the
@@ -1084,7 +1100,7 @@ decisions below were **changed by that harness failing**, not by review. That
 is the argument for the harness, and it is why nothing here should be trusted
 back to a reading of the code.
 
-## Resolved — do not re-litigate
+## Resolved — Part 7, do not re-litigate
 
 - **The module-match decision is made by the subscriber, by choosing
   publication names.** A publisher offers `nexuscore_sync_global`,
@@ -1182,7 +1198,7 @@ back to a reading of the code.
   that is down is worse than no record. That is now written down beside the
   code that would have to do it.
 
-## Act on these
+## Act on these — Part 7
 
 - **A module cannot choose its own `sync_scope`, so `local-only` is currently
   reachable only by writing SQL.** `store.Record` carries the field and both
@@ -1271,7 +1287,7 @@ its timeout expires. Almost everything below follows from that one difference.
 It blocks nothing that is planned. What it does is turn several of Part 3's open
 items from "worth doing" into "now load-bearing".
 
-## Resolved — do not re-litigate
+## Resolved — Part 8, do not re-litigate
 
 - **A step is an event on the topic the module already listens to, and there is
   no second control path.** `module.<id>.<action>_request`, composed by
@@ -1354,7 +1370,7 @@ items from "worth doing" into "now load-bearing".
   Runs are read-only over HTTP: the engine is the only thing that may say a run
   happened.
 
-## Act on these
+## Act on these — Part 8
 
 - **A workflow bypasses the rule engine's spend controls completely, and this
   is the sharpest thing this part leaves open.** KB-2's rate limit and total

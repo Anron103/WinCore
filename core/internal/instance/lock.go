@@ -32,10 +32,10 @@ package instance
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -72,10 +72,6 @@ func (e *ErrHeld) Error() string {
 			"       If that process is gone, the record is at %s and can be removed.",
 		e.Holder.NodeID, e.Holder.PID, where, held, e.Path)
 }
-
-// asHeld is errors.As for *ErrHeld, kept here so callers and tests agree on
-// the shape without repeating the type assertion.
-func asHeld(err error, target **ErrHeld) bool { return errors.As(err, target) }
 
 // Lock is a held instance lock. Release it when the process is done.
 type Lock struct {
@@ -180,17 +176,31 @@ func writeLockFile(path string, rec Record) error {
 	return os.WriteFile(path, append(data, '\n'), 0o600)
 }
 
-// DefaultPath is where the lock lives when nothing says otherwise: beside the
-// other per-installation state, keyed by node id so two deliberately different
-// Cores on one machine do not collide.
-func DefaultPath(nodeID string) string {
+// DefaultPath is where the lock lives when nothing says otherwise.
+//
+// It is keyed by node id **and listen address**. Keying on the node id alone
+// was wrong: it defaults to the hostname, so two deliberately different Cores
+// on one machine — different port, different database, different modules —
+// both resolved to one path and the second was refused with "already running
+// this configuration", which was not true. A false refusal is the expensive
+// direction here, because the fix someone reaches for is deleting the lock
+// file, and that habit defeats the guard permanently.
+//
+// The listen address is the right discriminator because two Cores that share
+// one cannot both run anyway — the bind fails. Keying on it makes the lock
+// exactly as strict as reality already is, and no stricter.
+func DefaultPath(nodeID, listenAddr string) string {
 	dir, err := os.UserConfigDir()
 	if err != nil {
 		dir = "."
 	}
 	name := "nexuscore"
-	if nodeID != "" {
-		name += "-" + nodeID
+	for _, part := range []string{nodeID, listenAddr} {
+		if part != "" {
+			// ":" and "/" appear in every listen address and in no legal
+			// Windows filename.
+			name += "-" + strings.NewReplacer(":", "_", "/", "_", `\`, "_").Replace(part)
+		}
 	}
 	return filepath.Join(dir, "nexuscore", name+".lock")
 }

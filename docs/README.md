@@ -1,44 +1,55 @@
 # NexusCore documentation
 
-Ten documents, split by what you are trying to do. Start at the top.
+Eleven documents, split by what you are trying to do. Start at the top.
 
-*Latest merge: Plan N, the Workflow Engine — a stored `Workflow` turns one
-triggering event into an ordered, branching sequence of module requests, where
-each step's condition decides whether to proceed based on how the last one went.
-Steps go out on the module request topics that already exist
-(`module.<id>.<action>_request`), so there is no second control path; a step
-that names a result topic waits for the *correlated* answer, with a per-step
-timeout, and one that does not is fire-and-forget. Off by default
-(`NEXUSCORE_WORKFLOWS_ENABLED`), needs migration `0007_workflows.sql`, and it
-shipped with its own API — `GET/POST/PUT/DELETE /api/v1/workflows` plus
-read-only `/runs` and `/stats`.*
+**Where the project is.** Feature-complete since Plan N, the workflow engine.
+Everything since has been stabilisation: a defect sweep, tests for four packages
+that had none, and two capability defects that stopped the system doing what it
+was built for.
 
-*Two things to know before you use it. **A step against Discord, Telegram,
-Obsidian or Notepad++ always reports success**, because those four publish no
-result event (KB-34) — only the AI module gives a real answer today. And
-**workflow steps are not counted by the rule engine's spend limits** (KB-33).
-A run interrupted by a restart is **abandoned as failed**, not resumed, with the
-step it reached preserved. See REFERENCE.md "Plan N" for what it added and
-ROADMAP.md part 8 for what to do next.*
+*The two most recent, both things that were not possible before:*
+
+- ***Two instances of one module template.*** Two Telegram bots with different
+  commands and different tokens could not be configured at all — Core enforced a
+  module's namespace from the configured name while every module answered "who
+  am I" with a compile-time constant, so only the first instance ever worked.
+  Core now passes `NEXUSCORE_MODULE_ID` at spawn. See **[SETUP.md](SETUP.md)**
+  for how to run them, [FIXED_BUGS.md KB-45](FIXED_BUGS.md#kb-45) for what it
+  cost and where it still falls short.
+- ***A second copy of one Core is refused.*** Two Cores from one configuration
+  did not fail — they *worked twice*: two bots sharing a token both answering
+  every message, two AI modules both billing for every completion, and nothing
+  in any log saying why. An instance lock now refuses at boot and names the
+  process holding it. [KNOWN_BUGS.md KB-46](KNOWN_BUGS.md#kb-46).
+
+*Before trusting a workflow run: **a step against Discord, Telegram, Obsidian or
+Notepad++ always reports success**, because those four publish no result event
+(KB-34) — only the AI module gives a real answer. **Workflow steps are not
+counted by the rule engine's spend limits** (KB-33). And a run interrupted by a
+restart is **abandoned as failed**, not resumed, with the step it reached
+preserved.*
 
 | If you want to… | Read |
 | --- | --- |
+| **Know what to do first, and which steps need you present** | **[ORDER_OF_WORK.md](ORDER_OF_WORK.md)** |
 | Get it running and connect Discord, Telegram, Obsidian, Notepad++, AI or the dashboard | **[SETUP.md](SETUP.md)** |
 | **Fix something without leaving it half-fixed** | **[FIXING.md](FIXING.md)** |
 | Understand what is still broken and what actually fixes it | **[KNOWN_BUGS.md](KNOWN_BUGS.md)** |
 | Check whether a defect that is closed has come back | **[FIXED_BUGS.md](FIXED_BUGS.md)** |
 | Restart, upgrade, roll back, or work out what a running Core is doing | **[OPERATIONS.md](OPERATIONS.md)** |
 | Verify a change — the automated suite and the manual guide | **[TESTING.md](TESTING.md)** |
-| Verify the seven things the suite cannot reach | **[MANUAL_TESTS.md](MANUAL_TESTS.md)** |
+| Verify the eight things the suite cannot reach | **[MANUAL_TESTS.md](MANUAL_TESTS.md)** |
 | Run two bots from one module template, or two Cores | **[KNOWN_BUGS.md KB-46](KNOWN_BUGS.md#kb-46)** + `./scenario-test.sh` |
 | Decide what to build next | **[ROADMAP.md](ROADMAP.md)** |
-| Look up exactly what a merged plan added, and why | **[REFERENCE.md](REFERENCE.md)** |
+| Look up exactly what a merged plan added, and why | **[history/REFERENCE.md](history/REFERENCE.md)** — *not maintained* |
 | Understand why the bus, secrets and webhooks are shaped as they are | **[ARCHITECTURE.md](ARCHITECTURE.md)** |
 | Read the per-plan documents these were built from | **[history/](history/)** — *not maintained* |
 
 ## The project is feature-done; what is left is stabilisation
 
-If you are picking work up today, the path is:
+If you are picking work up today, start with
+**[ORDER_OF_WORK.md](ORDER_OF_WORK.md)** — the sequence, and which steps need a
+human, an account or a second machine. Then
 [FIXING.md](FIXING.md) for the procedure → [KNOWN_BUGS.md](KNOWN_BUGS.md) for
 the twenty-nine live entries → [MANUAL_TESTS.md](MANUAL_TESTS.md) for anything the
 suite cannot reach.
@@ -109,9 +120,9 @@ back" are different questions and mixing them makes the first one unreadable.
 | File | Holds | Why it exists |
 | --- | --- | --- |
 | [KNOWN_BUGS.md](KNOWN_BUGS.md) | 29 live entries — open, partly fixed, and two properties that look like defects | The worklist |
-| [FIXED_BUGS.md](FIXED_BUGS.md) | 17 closed entries | Each still has a `defectcheck` regression case and a *Refuse* section that stops it being reintroduced |
+| [FIXED_BUGS.md](FIXED_BUGS.md) | 19 closed entries | Each still has a `defectcheck` regression case and a *Refuse* section that stops it being reintroduced |
 
-**The index in `KNOWN_BUGS.md` lists all 46** and says which file holds each
+**The index in `KNOWN_BUGS.md` lists all 48** and says which file holds each
 body. Around twenty Go files cite `docs/KNOWN_BUGS.md KB-N` in comments; the
 index is what keeps every one of those citations landing somewhere true. Do not
 delete a row from it.

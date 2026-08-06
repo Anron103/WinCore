@@ -18,6 +18,7 @@
 package instance
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -81,7 +82,7 @@ func TestSecondAcquireIsRefusedWhileTheFirstLives(t *testing.T) {
 	}
 
 	var held *ErrHeld
-	if !asHeld(err, &held) {
+	if !errors.As(err, &held) {
 		t.Fatalf("error is %T, want *ErrHeld so the caller can report the holder", err)
 	}
 	if held.Holder.PID != os.Getpid() {
@@ -238,5 +239,28 @@ func writeRecord(t *testing.T, path string, r Record) {
 	t.Helper()
 	if err := writeLockFile(path, r); err != nil {
 		t.Fatalf("seed lock file: %v", err)
+	}
+}
+
+// TestDefaultPathSeparatesCoresOnOneMachine is the regression check for the
+// false refusal. The node id defaults to the hostname, so keying the lock on it
+// alone made two deliberately different Cores — different port, different
+// database — collide and refuse each other with "already running this
+// configuration", which was not true.
+func TestDefaultPathSeparatesCoresOnOneMachine(t *testing.T) {
+	same := DefaultPath("host", "127.0.0.1:8080")
+	other := DefaultPath("host", "127.0.0.1:9090")
+	if same == other {
+		t.Fatalf("two Cores on different ports share the lock path %q; "+
+			"the second would be refused although nothing is shared", same)
+	}
+	if DefaultPath("host", "127.0.0.1:8080") != same {
+		t.Error("DefaultPath is not deterministic")
+	}
+	// The address must not leak characters no filesystem accepts.
+	for _, bad := range []string{":", "/", `\`} {
+		if strings.Contains(filepath.Base(same), bad) {
+			t.Errorf("lock filename %q contains %q", filepath.Base(same), bad)
+		}
 	}
 }

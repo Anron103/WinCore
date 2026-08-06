@@ -8,14 +8,10 @@ Read [§0](#0-what-actually-works-today) first. Two of the six modules have a
 half that **cannot be reached from a running system today**, and knowing that
 before you start saves an afternoon of thinking you configured it wrong.
 
-| Document | Holds |
-| --- | --- |
-| `SETUP.md` (this file) | how to get it running and connected |
-| `KNOWN_BUGS.md` | what is broken, how to reproduce it, and the real fix |
-| `OPERATIONS.md` | running it day to day: restart, upgrade, data, security |
-| `TESTING.md` | the automated suite and the manual test guide |
-| `ROADMAP.md` | what the next plan should act on |
-| `REFERENCE.md` | what each merged plan added, in detail |
+> **Where everything lives:** [README.md](README.md) has the index of all ten
+> documents. It is the only copy — a nav table repeated in every file drifts,
+> and these five had already stopped listing `FIXING.md`, `FIXED_BUGS.md` and
+> `MANUAL_TESTS.md`.
 
 ---
 
@@ -38,7 +34,7 @@ have an **inbound** half (it acts on events published by someone else).
 "Via a rule" means: turn the rule engine on with
 `NEXUSCORE_RULES_ENABLED=true`, then `POST /api/v1/rules` saying which incoming
 topic (and optionally which payload field) should produce which request topic.
-§13a has a worked example. Two things to know before you do: the engine is
+There is a worked example a few paragraphs below. Two things to know first: the engine is
 **off by default** on purpose, and it caps itself at 60 actions per minute by
 default — see below.
 
@@ -57,7 +53,7 @@ seven" is one schedule plus one rule. Two caveats before you build on it: there
 is **no schedules API**, so it needs `pgstore` — `memstore` starts empty at
 every boot, so a `memstore` Core with the scheduler on never fires anything —
 and a Core that is down when a schedule was due simply misses that firing,
-with no catch-up. §3 has the configuration and `TESTING.md` §15 the worked
+with no catch-up. §3 has the configuration and `MANUAL_TESTS.md` §8.2 the worked
 example.
 
 **What bridges the two halves:** a rule. `CoreService.PublishEvent` still
@@ -117,7 +113,7 @@ pass. `KNOWN_BUGS.md` **KB-9**.
 
 ```bash
 go version          # go1.22 or newer
-./autotest.sh       # 12 steps; do this before configuring anything
+./autotest.sh       # 20 steps; do this before configuring anything
 ```
 
 If `autotest.sh` fails, fix that first — it is the single gate, and a failure
@@ -150,8 +146,9 @@ go build -o bin\notepadpp.exe .\modules\notepadpp
 ```
 
 > **Build one package at a time with `-o`.** `go build ./modules/notepadpp`
-> without `-o` drops a binary in your current directory; there is already a
-> stray `telegram` binary in the repo root from someone doing exactly that.
+> without `-o` drops a binary named `notepadpp` in your current directory.
+> The repo root has been cleaned of these more than once; `git status` after
+> a build is the cheap way to notice.
 
 ---
 
@@ -194,7 +191,7 @@ Two things to know before switching it on. **There is a rules API** —
 way to write one and works on `memstore` too, though `memstore` forgets the rule
 at the next restart because a rule is configuration. SQL against the `rules`
 table also works. And with `pgstore`, `deploy/migrations/0003_rules.sql` has to
-be applied like the other two. `TESTING.md` §14 is the worked example.
+be applied like the other two. `MANUAL_TESTS.md` §8.1 is the worked example.
 
 *(This paragraph said "there is no rules API yet" for three plans after the
 routes shipped. `KNOWN_BUGS.md` **KB-30** is the same claim in `OPERATIONS.md`,
@@ -216,7 +213,7 @@ and needs no configuration from you. A Core pointed at a database **without**
 `deploy/migrations/0005_tasks.sql` still boots and serves; only a module that
 reports sees an error, and only that module. Apply the migration if you want
 task reporting to work, and note that **no module reports yet** and there is no
-route to read a task back, so today that means `psql`. `TESTING.md` §16.
+route to read a task back, so today that means `psql`. `MANUAL_TESTS.md` §8.3.
 
 The same "no API yet" caveat applies to schedules: one gets into the store with
 SQL against the `schedules` table, so `memstore` can never have one. A schedule
@@ -230,7 +227,7 @@ VALUES ('nightly-summary', '0 7 * * *', true);
 — and it fires on `scheduler.nightly-summary.fired`, which is the topic a rule
 matches to make something happen. Standard five-field cron plus `@daily`,
 `@hourly` and `@every 90m`; the name must be lowercase letters, digits and
-hyphens because it *is* the topic. `TESTING.md` §15 is the worked example, and
+hyphens because it *is* the topic. `MANUAL_TESTS.md` §8.2 is the worked example, and
 `core/internal/scheduler/README.md` has the dialect in full.
 
 **Why the workflow engine is off by default,** and it is the first thing here
@@ -275,7 +272,7 @@ surprises:
   waiting on happened, so re-running it would risk duplicating a side effect
   that already landed.
 
-`TESTING.md` §18 is the worked example.
+`MANUAL_TESTS.md` §8.4 is the worked example.
 
 **`NEXUSCORE_ROLE` declares what this machine is in a multi-node deployment** —
 `client-only` (the default: runs modules for you, keeps nothing for anyone
@@ -326,7 +323,7 @@ exists on both sides. And **no module can choose a scope yet** — the gRPC
 contract has no field for it — so every module-written row is `module-match`,
 and `global` or `local-only` today means an `UPDATE` against the table.
 
-`REFERENCE.md` "Plan M" has the whole design, the exact DDL, and a worked
+`history/REFERENCE.md` "Plan M" has the whole design, the exact DDL, and a worked
 three-node configuration; `ARCHITECTURE.md` §7 has the reasoning; `OPERATIONS.md`
 has what to do when a node stops receiving.
 
@@ -689,7 +686,99 @@ $ curl -s -H "$AUTH" $U/api/v1/modules
 
 ---
 
-## 13. The configuration rules, in one place
+## 13. Running two of the same module
+
+Two Telegram bots with different commands. A work Discord bot and a personal
+one. Two AI modules on different providers. One binary, several instances, each
+with its own credentials.
+
+**Give each instance its own id.** The id is not a label — it becomes the
+module's event namespace (`module.<id>.`), its secret namespace (`<id>.`) and
+part of its environment variable names, so choosing it is choosing all three.
+Lowercase letters, digits and hyphens; it must start with a letter.
+
+**13.1 Name the instances and point each at the same binary:**
+
+```bash
+export NEXUSCORE_MODULES="tg-alerts,tg-support"
+export NEXUSCORE_MODULE_TG_ALERTS_COMMAND=./bin/telegram
+export NEXUSCORE_MODULE_TG_SUPPORT_COMMAND=./bin/telegram
+```
+
+The variable name is the id upper-cased with every character outside `[A-Z0-9]`
+replaced by `_`, so `tg-alerts` reads `NEXUSCORE_MODULE_TG_ALERTS_COMMAND`.
+
+**13.2 Store one token per instance,** under that instance's own prefix:
+
+```bash
+curl -X PUT "$U/api/v1/secrets/tg-alerts.bot_token" \
+  -H "$AUTH" -H 'Content-Type: application/json' -d '{"value":"<first bot token>"}'
+curl -X PUT "$U/api/v1/secrets/tg-support.bot_token" \
+  -H "$AUTH" -H 'Content-Type: application/json' -d '{"value":"<second bot token>"}'
+```
+
+Not `telegram.bot_token`. Each instance reads `<its own id>.bot_token` and Core
+refuses to hand it anything else — that scoping is what keeps the two apart.
+
+**13.3 Start Core and check both.** Each publishes into its own namespace:
+
+```bash
+curl -s -H "$AUTH" "$U/api/v1/events?limit=20"
+# module.tg-alerts.message_received   source: tg-alerts
+# module.tg-support.message_received  source: tg-support
+```
+
+**13.4 Address one instance, not both.** A rule names the instance:
+
+```json
+{"name":"support replies","topic":"webhook.helpdesk",
+ "action":{"kind":"publish","topic":"module.tg-support.send_request"}}
+```
+
+`module.telegram.send_request` now addresses nothing at all. There is no
+instance called `telegram` unless you named one that.
+
+### Which settings are per-instance, and which are not
+
+| Module | Second instance useful? | Why |
+| --- | --- | --- |
+| Telegram, Discord, AI | **Yes** | Everything that differs per instance is a secret, and secrets are already scoped by id |
+| Obsidian, Notepad++ | **Not yet** | The watched path comes from one `NEXUSCORE_OBSIDIAN_VAULT_PATH` / `NEXUSCORE_NOTEPADPP_FOLDER_PATH`, so both instances would watch the same folder and fight over writes |
+
+Two folder watchers on one folder is [KB-9](KNOWN_BUGS.md#kb-9), and nothing
+stops you configuring it. Do not, until those paths become `<id>.`-scoped.
+
+### One Core, not two
+
+Running the second bot by starting Core twice is the wrong instinct, and Core
+now refuses it:
+
+```
+another NexusCore is already running this configuration: node "laptop",
+pid 8123 on laptop listening on 127.0.0.1:8080, running since 2026-08-04T12:34:03Z.
+       Stop it, or run this one with a different NEXUSCORE_NODE_ID and NEXUSCORE_LISTEN_ADDR.
+```
+
+Two Cores from one configuration do not fail — they *work twice*: both copies
+spawn both bots, both bots answer every message, and nothing says why. Put both
+instances in one `NEXUSCORE_MODULES` list instead.
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `NEXUSCORE_NODE_ID` | the hostname | Names this Core. Two Cores that are *meant* to differ need different ids. |
+| `NEXUSCORE_INSTANCE_LOCK` | beside the config dir, keyed by node id | Where the lock lives. `none` disables it. |
+
+A lock left behind by a Core that crashed or was closed to the tray is
+reclaimed automatically once its process is gone — you do not need to delete
+anything. `KNOWN_BUGS.md` [KB-46](KNOWN_BUGS.md#kb-46) has the reasoning.
+
+**Prove it works:** `./scenario-test.sh` runs exactly this — two instances of
+one binary with separate credentials, a rule reaching one and not the other,
+and a second Core being refused — in 16 checks against a throwaway Core.
+
+---
+
+## 14. The configuration rules, in one place
 
 Two naming schemes, and mixing them up is the most common configuration
 mistake:
@@ -707,12 +796,16 @@ mistake:
   configuration, not credentials.
 - **All of it is read at spawn time.** Changing any of it needs a Core restart.
   There is no live reconfiguration.
+- **The module id is the instance.** Core tells each spawned process which id
+  it was registered under (`NEXUSCORE_MODULE_ID`), and every namespace the
+  module touches follows from it. You never set that variable yourself — see
+  §13 for running several instances of one module.
 - **A module that fails to start does not take Core down.** It is marked
   `failed` with its own error message and everything else keeps running.
 
 ---
 
-## 14. When it does not work
+## 15. When it does not work
 
 | Symptom | First thing to check |
 | --- | --- |
@@ -729,7 +822,7 @@ mistake:
 
 ---
 
-## 15. What to do next
+## 16. What to do next
 
 In the order that gets the most working system soonest:
 

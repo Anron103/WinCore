@@ -1,6 +1,6 @@
-# MANUAL_TESTS — the seven things `./autotest.sh` cannot reach
+# MANUAL_TESTS — the eight things `./autotest.sh` cannot reach
 
-`./autotest.sh` is 19 steps and passes all 19. That is worth less than it looks
+`./autotest.sh` is 20 steps and passes all 20. That is worth less than it looks
 like, and this file is the exact size of the difference.
 
 Nine of `defectcheck`'s register entries are declared unreachable and skipped.
@@ -22,6 +22,7 @@ judgement call.
 | [5](#5--the-dashboard-in-a-browser) | React components, SSE reconnect, token gate | `npm run mock` + checklist | a browser |
 | [6](#6--two-node-replication) | logical replication between two Cores | `synccheck` live half | two PG databases |
 | [7](#7--restart-and-crash-recovery) | reload at boot, abandoned workflow runs | `scripts/manual/restart_test.sh` | PostgreSQL 15+ |
+| [8](#8--driving-the-four-stored-components-by-hand) | rules, schedules, tasks, workflows over HTTP | walkthroughs, no script | PostgreSQL 15+ |
 
 **Order matters.** §1 is a prerequisite for §6 and §7, and §2 is the easiest way
 to satisfy §1. If you are doing all of them: 2 → 1 → 7 → 6, then 3, 4, 5 in any
@@ -833,6 +834,195 @@ its answer is a transaction; to test that, `kill -9` during a burst rather than
 between two.
 
 ---
+
+---
+
+## 8 — Driving the four stored components by hand
+
+**Why this is here.** The rule engine, the scheduler, the task manager and the
+workflow engine each have a harness that proves the component offline
+(`rulescheck`, `schedulercheck`, `taskcheck`, `workflowcheck`, steps 11-16).
+None of them shows you the thing an operator actually does: create the stored
+row over HTTP against a real Core and watch it fire.
+
+All four need `pgstore`, because all four store their configuration and
+`memstore` starts empty at every boot — a `memstore` Core with the scheduler on
+never fires anything. So §1 is the prerequisite for every one of them.
+
+These moved here from `TESTING.md`, which had grown a second half that
+duplicated `SETUP.md` and was superseded by `smoke-test.sh` and
+`scenario-test.sh`. These four were the only part of it nothing else covered.
+
+**Required:** §1 green, `NEXUSCORE_DATABASE_URL` set, and the matching
+`NEXUSCORE_*_ENABLED` flag for whichever one you are exercising.
+
+### 8.1 Rule engine, by hand
+
+`rulescheck` proves the engine against the real bus and store. This proves the
+*deployment* — that a rule written to the database is loaded by a running Core
+and fires on a real webhook. It needs Postgres, because with `memstore` there
+is no way to get a rule in front of a running Core at all.
+
+There is **no rules API yet** (`KNOWN_BUGS.md` **KB-1**), so the rule goes in
+with SQL. That is the point of doing this by hand once.
+
+```bash
+# 1. Schema, including the rules table.
+psql "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0003_rules.sql
+
+# 2. One rule: any signed webhook from "github" whose payload says
+#    action=opened becomes a Notepad++ write request.
+psql "$NEXUSCORE_DATABASE_URL" -c "
+INSERT INTO rules (name, topic, match_field, match_value, action_kind, action_topic, enabled)
+VALUES ('github opened -> notepadpp', 'webhook.github', 'action', 'opened',
+        'publish', 'module.notepadpp.write_request', true);"
+
+# 3. Start Core with the engine on. It logs the rule count at startup.
+export NEXUSCORE_RULES_ENABLED=true
+./nexuscore
+#   level=INFO msg="rules: engine started" rules=1 max_chain_depth=3 …
+
+# 4. Send a signed webhook whose payload matches (see §6, Webhook route, for
+#    the signature). A payload with "action":"opened" and the path/content the
+#    Notepad++ module expects should write the file; "action":"closed" should
+#    write nothing.
+```
+
+**Expected:** the matching webhook produces **two** events in
+`GET /api/v1/events` — the `webhook.github` one, and a
+`module.notepadpp.write_request` with `"source":"rules"` and the *same* payload
+— and the file appears in the watched folder. The non-matching one produces
+only the first.
+
+**After changing a rule in the database**, either restart Core or set
+`NEXUSCORE_RULES_RELOAD_INTERVAL=30s` before starting it. There is nothing to
+call `Reload()` until a rules API exists.
+
+**Do not point a rule at `module.ai.completion_request` and leave it running.**
+Nothing caps spend yet — `KNOWN_BUGS.md` **KB-2**.
+
+### 8.2 Scheduler, by hand
+
+`schedulercheck` proves the Scheduler against the real bus and store. This
+proves the *deployment* — that a schedule written to the database is loaded by a
+running Core and fires on the clock. It needs Postgres, because with `memstore`
+there is no way to get a schedule in front of a running Core at all.
+
+There is **no schedules API yet**, so the schedule goes in with SQL. That is the
+point of doing this by hand once.
+
+```bash
+# 1. Schema, including the schedules table.
+psql "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0004_schedules.sql
+
+# 2. One schedule. Use a short interval for the test — a real one would be
+#    "0 7 * * *". The name is the topic, so it must be lowercase letters,
+#    digits and hyphens.
+psql "$NEXUSCORE_DATABASE_URL" -c "
+INSERT INTO schedules (name, cron_expr, enabled)
+VALUES ('heartbeat', '@every 1m', true);"
+
+# 3. Start Core with the scheduler on. It logs the schedule count, the zone it
+#    resolved, and one line per schedule started.
+export NEXUSCORE_SCHEDULER_ENABLED=true
+./nexuscore
+#   level=INFO msg="scheduler: schedule started" schedule=… name=heartbeat cron="@every 1m" topic=scheduler.heartbeat.fired
+#   level=INFO msg="scheduler: started" schedules=1 location=Europe/Prague reload_interval=0s
+```
+
+**Expected:** within a minute, `GET /api/v1/events` contains a
+`scheduler.heartbeat.fired` event with `"source":"scheduler"` and a payload
+naming the schedule, its id, its expression and the firing time — and the same
+event arrives live on `GET /api/v1/events/stream`.
+
+```bash
+curl -s -H "Authorization: Bearer $NEXUSCORE_ADMIN_TOKEN" \
+  'http://localhost:8080/api/v1/events?limit=5' | jq '.[] | select(.source=="scheduler")'
+```
+
+**To make it do something**, add a rule — this is the composition the two plans
+exist for, and the Scheduler on its own is deliberately inert:
+
+```bash
+psql "$NEXUSCORE_DATABASE_URL" -c "
+INSERT INTO rules (name, topic, action_kind, action_topic, enabled)
+VALUES ('heartbeat -> notepadpp', 'scheduler.heartbeat.fired',
+        'publish', 'module.notepadpp.write_request', true);"
+export NEXUSCORE_RULES_ENABLED=true
+```
+
+Each firing should now produce **two** events: the `scheduler.heartbeat.fired`
+one, and a `module.notepadpp.write_request` with `"source":"rules"` and the
+*same* payload.
+
+**Checking the timezone.** `0 7 * * *` means seven o'clock in
+`NEXUSCORE_SCHEDULER_TIMEZONE`, defaulting to the host's local zone. Set it to
+something obviously different (`NEXUSCORE_SCHEDULER_TIMEZONE=UTC`) and confirm
+the startup log's `location=` says so. An unknown zone is refused at boot with
+the variable named, not silently ignored.
+
+**After changing a schedule in the database**, either restart Core or set
+`NEXUSCORE_SCHEDULER_RELOAD_INTERVAL=30s` before starting it. There is nothing
+to call `Reload()` until a schedules API exists.
+
+**Two things worth knowing before you rely on this.** A Core that is down when a
+schedule was due simply misses that firing — there is no catch-up and no record
+that it was missed. And a schedule pointed (via a rule) at
+`module.ai.completion_request` is unattended recurring spend: the rule engine's
+limits apply, but `NEXUSCORE_RULES_MAX_ACTIONS_TOTAL` is a process-lifetime
+ceiling, so a long-running Core with a daily schedule will reach it eventually
+and stop firing with only a log line to say so. `docs/ROADMAP.md` part 4.
+
+### 8.3 Task manager, by hand
+
+`taskcheck` proves the RPC and the store against a real gRPC connection. This
+proves the *deployment* — that a task a module reports is readable afterwards.
+It needs Postgres, because there is **no tasks API** and with `memstore` there
+is no way to see a task at all.
+
+There is a second reason this section is short: **no module reports task status
+yet**. `modules/ai` is the obvious first caller and building it is Part F's
+work, so until then the only way to create a task against a running Core is a
+client of your own speaking `CoreService`. What you can verify today is the
+schema and the read path.
+
+```bash
+# 1. The tasks table. Note that unlike 0004, a Core started without this
+#    migration boots and serves normally — nothing loads tasks at startup.
+psql "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0005_tasks.sql
+
+# 2. There is no environment variable to set. Task reporting is on for every
+#    module that chooses to use it, and invisible to every module that does not.
+./nexuscore
+
+# 3. Read the table. This is the query a GET /api/v1/tasks would answer.
+psql "$NEXUSCORE_DATABASE_URL" -c "
+SELECT id, module_id, kind, status, error, updated_at
+  FROM tasks ORDER BY updated_at DESC LIMIT 20;"
+
+# What is still running, per module — the question the feature exists for.
+psql "$NEXUSCORE_DATABASE_URL" -c "
+SELECT module_id, status, count(*)
+  FROM tasks GROUP BY module_id, status ORDER BY module_id;"
+```
+
+**To confirm the missing-table behaviour is what it claims**, start a Core
+against a database *without* `0005_tasks.sql` applied. It should boot, serve and
+pass `/healthz` exactly as before; only a module that calls `ReportTaskStatus`
+sees an error, and only that module. This is the difference from
+`NEXUSCORE_SCHEDULER_ENABLED`, which fails the whole boot against a database
+missing `0004_schedules.sql`.
+
+**Three things worth knowing before you rely on this.** Nothing reaps a task, so
+a module that dies mid-job leaves its task `running` for ever and nothing marks
+it stale. A task changing status publishes **nothing** on the bus, so no rule can
+react to a failed job. And with `memstore` the finished-task cap
+(`DefaultMaxTasks`, 10,000) evicts terminal tasks only — a Core with 10,000
+simultaneously unfinished jobs grows instead of forgetting live work, which is
+deliberate and is also the honest symptom of a module that stopped reporting
+completion. `docs/ROADMAP.md` part 5.
+
+### 8.4 Workflows, by hand
 
 ## Results on record
 

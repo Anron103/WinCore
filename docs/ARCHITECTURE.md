@@ -18,15 +18,10 @@
 > by number. They are the numbers the citations use, not a claim about the
 > original document's structure.
 
-| Document | Holds |
-| --- | --- |
-| `SETUP.md` | getting it running and connected |
-| `KNOWN_BUGS.md` | what is broken, how to reproduce it, and the real fix |
-| `OPERATIONS.md` | running it day to day |
-| `TESTING.md` | the automated suite and the manual test guide |
-| `ROADMAP.md` | what the next plan should act on |
-| `REFERENCE.md` | what each merged plan added, in detail |
-| `ARCHITECTURE.md` (this file) | why the design is the shape it is |
+> **Where everything lives:** [README.md](README.md) has the index of all ten
+> documents. It is the only copy — a nav table repeated in every file drifts,
+> and these five had already stopped listing `FIXING.md`, `FIXED_BUGS.md` and
+> `MANUAL_TESTS.md`.
 
 ---
 
@@ -307,6 +302,75 @@ The module id is therefore not a label — it is interpolated into topic
 prefixes, secret prefixes and environment variable names, which is why it is
 now validated (**KB-18**).
 
+### Where a module learns its id
+
+**[recovered]** — `core/internal/module/grpcmodule/proxy.go`, `spawnEnv`.
+
+The paragraphs above describe Core's half: the binding is made at construction
+from the name in the configuration, and every check follows from it. The
+module's half was missing, and the gap was invisible because for a long time
+nothing exercised it.
+
+Core spawns a module with three environment variables — where to reach Core,
+where to listen, and **which id it was registered under**
+(`NEXUSCORE_MODULE_ID`). The third one is recent. Before it, each module
+answered "who am I" with a compile-time constant:
+
+```go
+const moduleID = "telegram"
+```
+
+which agreed with Core's binding only while the configured name happened to
+equal the constant. One fact, kept in two places that could not see each other.
+The consequence was not a subtle bug: **a second instance of any module could
+not start at all**, so one module template could never serve two bots. That is
+**KB-45**.
+
+The rule that follows, and it is the load-bearing one:
+
+> **A module's identity is configuration, never code.** Anything derived from
+> the id — topic prefixes, secret keys, log fields — is resolved at startup
+> from `NEXUSCORE_MODULE_ID`, with the historical constant as a fallback for a
+> process nobody named. A `const` that participates in a namespace Core
+> enforces is a second source of truth for something that must have one.
+
+## §9a — One Core per configuration
+
+**[inferred]** — `core/internal/instance`, added with **KB-46**. No original
+document described this, because nothing enforced it.
+
+Single-instance was assumed everywhere and written down nowhere. It held while
+there was one Core, one machine and one of each module, and it stopped holding
+the moment §9's fix let one template serve several instances.
+
+The failure it guards is not a crash. Two Cores started from one configuration
+both register the same modules, spawn the same binaries and read the same
+credentials, and **neither notices**: two bots sharing a token both answer every
+message, two AI modules both bill for every completion, two folder watchers race
+to write the same file. Nothing errors. The system simply does everything twice.
+
+So a Core takes a lock at boot — after configuration is validated, and before a
+database is opened, a port is bound or a module is spawned, because each of
+those is a side effect a second copy should not be having. A live holder is
+refused by name; a holder whose process is gone is reclaimed.
+
+Two design points worth keeping:
+
+- **A pid and a liveness check, not an OS advisory lock.** `flock` releases
+  itself when the holder dies, which is the better guarantee and the worse
+  error: it cannot say *who*. The message a refused Core prints is the entire
+  user experience of this feature — someone needs to know which process to
+  stop — so the weaker guarantee buys the thing that matters more.
+- **Reclaiming a dead holder is as important as refusing a live one.** A lock
+  needing manual cleanup after a crash teaches people to delete lock files
+  reflexively, and that habit defeats the protection permanently.
+
+What this does **not** cover is a second Core on another machine sharing one
+database. A file cannot see it. The design for that half — a `core_instances`
+table with a heartbeat — is recorded in KB-46 and is not built, because it
+cannot be verified without PostgreSQL and a guard nobody has watched refuse
+anything is a guard that gets trusted without evidence.
+
 ## §10 — Webhook verification
 
 **[recovered]** — `core/internal/api/webhooks.go`.
@@ -324,7 +388,7 @@ decision, not a settled design.
 
 ## §11 — What comes after the base Core
 
-**[inferred]** — from the plan sequence in `REFERENCE.md`.
+**[inferred]** — from the plan sequence in `history/REFERENCE.md`.
 
 The order the system was built in: the admin surface and storage (Plan A), the
 gRPC module contract and proxy (B), the dashboard (C), then real modules
@@ -333,17 +397,25 @@ the cluster manager scaffolding (L). What the citations in `main.go` meant by
 "what comes after this" is the module set and the orchestration layer — most of
 which now exists. `ROADMAP.md` is the live version of that list.
 
-Plan L is the first part built for something that does not exist yet: it is the
-membership vocabulary the Sync Manager (Part M, §7) will be written against,
-merged on its own so that the types and the configuration are settled and tested
-before the first behaviour has to agree with them across a network.
+Plan L was the first part built for something that did not exist yet: the
+membership vocabulary the Sync Manager (Part M, §7) was written against, merged
+on its own so the types and the configuration were settled and tested before the
+first behaviour had to agree with them across a network. **M and N have since
+shipped**, so that bet has been settled — the vocabulary held.
 
-Plan K is also the first change to `proto/module.proto` since five modules were
+Plan K was also the first change to `proto/module.proto` since five modules were
 built against it. It went in additive-only — one RPC, one enum, three messages,
 no existing field touched — which is the compatibility rule the contract states,
 now demonstrated rather than asserted. Note what that does *not* prove: nothing
 has yet added a field to an existing message, which is the shape where a stale
 generated stub in a module's own module graph stops being theoretical.
+
+**After Plan N the work stopped being features.** What has happened since is
+stabilisation, and two entries in it changed the architecture rather than
+merely repairing it: §9's rule that identity is configuration (KB-45), and §9a's
+one-Core-per-configuration (KB-46). Both existed as unwritten assumptions for
+the whole life of the project and only became visible when something finally
+tried to violate them. `ROADMAP.md` is the live list of what is left.
 
 ## About pgstore
 
