@@ -52,6 +52,63 @@ func TestParseWriteRequestAcceptsAndCleans(t *testing.T) {
 	}
 }
 
+// A payload with **no** content field is refused, and the file_changed payload
+// is the one that matters: a rule forwarding file_changed straight to
+// write_request used to unmarshal cleanly here and write an empty file over the
+// user's data, silently. docs/SCENARIO_AUDIT.md §2.1.
+func TestParseWriteRequestRefusesAbsentContent(t *testing.T) {
+	changed, err := json.Marshal(fileChanged{Path: "todo.txt", Op: opModified, Size: 12, Hash: "abc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, payload string }{
+		{"a forwarded file_changed", string(changed)},
+		{"path only", `{"path":"todo.txt"}`},
+		{"content explicitly null", `{"path":"todo.txt","content":null}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseWriteRequest([]byte(tc.payload)); err == nil {
+				t.Fatal("accepted a request with no content; it would have written an empty file")
+			}
+		})
+	}
+}
+
+// The copy hop — read one file, write its contents somewhere else — is two
+// plain republishes with no payload building anywhere, and that only works
+// because readResult spells its fields the way writeRequest reads them. This is
+// the check that fails if either side is renamed.
+func TestReadResultIsAcceptedAsAWriteRequest(t *testing.T) {
+	out, err := json.Marshal(readResult{Path: "notes/handoff.txt", Content: "hello world\n", EventID: "9f8"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := parseWriteRequest(out)
+	if err != nil {
+		t.Fatalf("a read_result is not usable as a write_request: %v", err)
+	}
+	if req.Path != "notes/handoff.txt" || req.Content != "hello world\n" {
+		t.Errorf("round trip lost data: path=%q content=%q", req.Path, req.Content)
+	}
+}
+
+// And the first half of that chain: a file_changed payload is a usable
+// read_request as it stands, which is what lets "something changed" become
+// "fetch it" without anything in between that can build a payload.
+func TestFileChangedIsAcceptedAsAReadRequest(t *testing.T) {
+	changed, err := json.Marshal(fileChanged{Path: "notes/handoff.txt", Op: opCreated, Size: 12, Hash: "abc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := parseReadRequest(changed)
+	if err != nil {
+		t.Fatalf("a file_changed is not usable as a read_request: %v", err)
+	}
+	if req.Path != "notes/handoff.txt" {
+		t.Errorf("path = %q", req.Path)
+	}
+}
+
 // The watched folder holds user data, so a request that could name a file
 // outside it — or a file the publisher did not mean — is refused before
 // anything is written.

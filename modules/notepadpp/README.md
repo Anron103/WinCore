@@ -107,6 +107,55 @@ for a file this module wrote itself (see below), so a publisher that needs to
 know the write landed has to look — the file is on disk, or the module logged
 why it is not.
 
+**A request with no `content` field is refused, not treated as empty.** An empty
+`content` is honoured; an absent one is an error. The two are not the same
+request, and the distinction is here because `file_changed` carries
+`{path, op, size, hash}`: a rule forwarding one straight here used to unmarshal
+cleanly and overwrite a file with nothing, with no error anywhere.
+`docs/SCENARIO_AUDIT.md` §2.1.
+
+### `module.notepadpp.read_request` — consumed by this module
+
+```json
+{ "path": "notes/handoff.txt" }
+```
+
+`file_changed` says a file changed and cannot say what is in it — by design, so
+that saving a large file does not put its bytes on the bus and into the event
+store for every subscriber. Anything that wants the contents asks for them here.
+
+Unknown fields are ignored, so a `file_changed` **or** a `note_changed` payload
+is a valid read request as it stands: it carries `path` plus fields this does not
+need.
+
+### `module.notepadpp.read_result` — published by this module
+
+```json
+{ "path": "notes/handoff.txt", "content": "hello\n", "event_id": "9f8…" }
+{ "path": "gone.txt", "event_id": "9f8…", "error": "open …: no such file" }
+```
+
+| Field | Always | Meaning |
+| --- | --- | --- |
+| `path` | yes | The file that was asked for, in cleaned folder-relative form |
+| `content` | yes | The whole file. Empty when `error` is set |
+| `event_id` | yes | The id of the `read_request` this answers — the correlation convention `proto/README.md` states |
+| `error` | no | Why the file could not be read. Set means `content` is empty for a reason, not because the file is |
+
+Every request is answered, including the ones that fail: a consumer has no other
+way to tell "this file could not be read" from "this module is not running".
+
+**The field names are `write_request`'s on purpose.** A `read_result` forwarded
+unchanged *is* a valid `write_request`, so copying a file from this folder into
+the Obsidian vault is two plain republishes with nothing in between that has to
+build a payload — which is what keeps the rule engine free of a template
+language. `scenario-test.sh` step 9 is the check that notices if either half is
+renamed.
+
+A file larger than the fingerprint ceiling (8 MiB) is **refused rather than
+truncated**: a truncated file forwarded to a `write_request` is a silent partial
+overwrite of the user's data.
+
 ### What is refused, and why
 
 The watched folder is user data, so a request that could name a file the

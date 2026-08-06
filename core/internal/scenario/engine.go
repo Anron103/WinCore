@@ -1,0 +1,598 @@
+package scenario
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"nexuscore/core/internal/eventbus"
+	"nexuscore/core/internal/store"
+)
+
+// SourceName is the Source stamped on every event this engine publishes, so a
+// subscriber can say "this came from a scenario" with one comparison. Which
+// scenario is in the log line.
+const SourceName = "scenario"
+
+// ModuleID is the module_id every captured record is filed under.
+//
+// It is a constant and not a name from the note, and that is the whole security
+// model of give: the reader below is bound to this id and to the
+// RecordTypePrefix, so there is no string a note author can type that reaches
+// secrets, tasks, events or another module's records. Those are not denied —
+// they are unnameable. docs/SCENARIO_AUDIT.md §3.5.
+const ModuleID = "scenario"
+
+// RecordTypePrefix namespaces a scenario's datasets inside module_records, so
+// "quotes" is stored and read as "scenario.quotes".
+const RecordTypePrefix = "scenario."
+
+// Topic suffixes this engine reacts to. They are suffixes rather than full
+// topics because the module id in the middle is whatever an operator named the
+// instance — the point of KB-45 being fixed is that there can be two of them.
+const (
+	suffixMessageReceived = ".message_received"
+	suffixReadResult      = ".read_result"
+	suffixSendRequest     = ".send_request"
+)
+
+// DefaultMaxRepliesPerMinute bounds how many replies the engine will send
+// across all scenarios, per rolling minute.
+//
+// The rule engine's argument, and it applies harder here: this engine answers
+// messages from a channel anyone can type in, and a scenario is a note anyone
+// with the folder can write. 30/minute is generous for a bot answering people
+// and small enough that a loop — two Cores in one channel, a scenario that
+// answers its own bot — is a log line rather than a rate-limit ban.
+const DefaultMaxRepliesPerMinute = 30
+
+// Config configures New.
+type Config struct {
+	// Bus is the event bus to subscribe to and publish on. Required.
+	Bus *eventbus.Bus
+
+	// Records is where captures are written and where a give reads. Required:
+	// a scenario with a store directive and nowhere to put it would fail one
+	// message at a time, invisibly.
+	Records store.RecordStore
+
+	// Events, when non-nil, persists the reply events this engine publishes,
+	// exactly as the HTTP, gRPC, rule and workflow publish paths do.
+	Events EventSaver
+
+	// MaxRepliesPerMinute overrides DefaultMaxRepliesPerMinute. A negative
+	// value means unlimited, which has to be asked for explicitly.
+	MaxRepliesPerMinute int
+
+	// Logger defaults to slog.Default().
+	Logger *slog.Logger
+}
+
+// EventSaver is the slice of store.Store this package needs. Stated as its own
+// one-method interface for the reason rules.EventSaver is: this package does
+// not depend on the event store, and store.Store satisfies it as-is.
+type EventSaver interface {
+	SaveEvent(ctx context.Context, evt eventbus.Event) error
+}
+
+// Engine holds the compiled scenarios and answers inbound messages with them.
+//
+// It is an ordinary bus subscriber, so Publish drops for it rather than waiting
+// on it (docs/ARCHITECTURE.md §4) — a slow scenario cannot stall a webhook
+// handler. Everything it does happens on its own subscription goroutine, which
+// is also why a store write inline is safe here.
+type Engine struct {
+	bus     *eventbus.Bus
+	records store.RecordStore
+	events  EventSaver
+	logger  *slog.Logger
+
+	sub eventbus.Subscription
+
+	mu        sync.RWMutex
+	scenarios map[string]Scenario // keyed by Source
+	replies   uint64
+	captures  uint64
+	refused   uint64
+	minute    []time.Time
+	perMin    int
+
+	stopOnce sync.Once
+	done     chan struct{}
+}
+
+// New builds an Engine and starts it. Call Close to stop it.
+func New(cfg Config) (*Engine, error) {
+	if cfg.Bus == nil {
+		return nil, fmt.Errorf("scenario: Config.Bus is required")
+	}
+	if cfg.Records == nil {
+		return nil, fmt.Errorf("scenario: Config.Records is required")
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	perMin := cfg.MaxRepliesPerMinute
+	switch {
+	case perMin == 0:
+		perMin = DefaultMaxRepliesPerMinute
+	case perMin < 0:
+		perMin = 0 // explicitly unlimited
+	}
+
+	e := &Engine{
+		bus:       cfg.Bus,
+		records:   cfg.Records,
+		events:    cfg.Events,
+		logger:    logger,
+		scenarios: map[string]Scenario{},
+		perMin:    perMin,
+		done:      make(chan struct{}),
+	}
+	// "*" for the rule engine's reason: the topics this cares about have a
+	// module id in the middle, and the set of module ids is configuration.
+	e.sub = cfg.Bus.Subscribe("*")
+	go e.run()
+
+	logger.Info("scenario: engine started", "max_replies_per_minute", perMin)
+	return e, nil
+}
+
+// Close unsubscribes and stops the engine. Safe to call more than once; it
+// returns once the goroutine has exited, so nothing can still be in flight.
+func (e *Engine) Close() {
+	e.stopOnce.Do(func() { e.bus.Unsubscribe(e.sub) })
+	<-e.done
+}
+
+// Load compiles one note and installs it, replacing whatever that source had
+// before. An empty scenario removes the source instead — emptying a note is how
+// you turn one off.
+//
+// Exported so an HTTP route can inject a scenario without a file. The folder
+// path and the API are the same door.
+func (e *Engine) Load(sc Scenario) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if sc.Empty() {
+		if _, had := e.scenarios[sc.Source]; had {
+			delete(e.scenarios, sc.Source)
+			e.logger.Info("scenario: removed", "source", sc.Source)
+		}
+		return
+	}
+	e.scenarios[sc.Source] = sc
+	e.logger.Info("scenario: loaded", "name", sc.Name, "source", sc.Source,
+		"replies", len(sc.Replies), "captures", len(sc.Captures))
+}
+
+// Scenarios returns what is loaded, for an admin surface and for tests.
+func (e *Engine) Scenarios() []Scenario {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	out := make([]Scenario, 0, len(e.scenarios))
+	for _, sc := range e.scenarios {
+		out = append(out, sc)
+	}
+	return out
+}
+
+// Stats reports replies sent, captures written and actions refused by the
+// engine's own limit.
+func (e *Engine) Stats() (replies, captures, refused uint64) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.replies, e.captures, e.refused
+}
+
+func (e *Engine) run() {
+	defer close(e.done)
+	for evt := range e.sub.C() {
+		e.dispatch(context.Background(), evt)
+	}
+}
+
+func (e *Engine) dispatch(ctx context.Context, evt eventbus.Event) {
+	switch {
+	case strings.HasSuffix(evt.Topic, suffixReadResult):
+		e.onReadResult(evt)
+	case strings.HasSuffix(evt.Topic, suffixMessageReceived):
+		e.onMessage(ctx, evt)
+	}
+}
+
+// readResult is the half of a folder module's read_result this engine reads.
+// It is declared here rather than imported because a module's payload types
+// live in the module's own package, which Core may not import — the same
+// boundary that keeps a module out of core/internal.
+type readResult struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+	Error   string `json:"error,omitempty"`
+}
+
+// onReadResult compiles a note that has just been read.
+//
+// **Every** read_result is a candidate, and a file with no directives in it
+// compiles to an empty scenario and is ignored. That is what makes the folder
+// the injection path the plan asks for: saving a note is how a scenario gets
+// in, with no separate registration step and nothing to keep in sync with the
+// file.
+func (e *Engine) onReadResult(evt eventbus.Event) {
+	var res readResult
+	if err := json.Unmarshal(evt.Payload, &res); err != nil {
+		return // not a read result shape; not ours to complain about
+	}
+	if res.Error != "" || res.Path == "" {
+		return
+	}
+	moduleID := topicModuleID(evt.Topic)
+	source := moduleID + ":" + res.Path
+
+	name, err := SlugName(res.Path)
+	if err != nil {
+		// Only worth a line if the file actually holds directives — otherwise
+		// every oddly-named file in the folder logs on every save.
+		if probe, _ := Parse("probe", source, res.Content); !probe.Empty() {
+			e.logger.Warn("scenario: a note with directives could not be named", "error", err)
+		}
+		return
+	}
+	sc, err := Parse(name, source, res.Content)
+	if err != nil {
+		// A note that was a working scenario and is now broken keeps running
+		// the old one. Replacing it with nothing would mean a typo silently
+		// switches a bot off, and the log line is the only thing anyone gets.
+		e.logger.Warn("scenario: note did not compile; keeping the previous version if there was one",
+			"source", source, "error", err)
+		return
+	}
+	e.Load(sc)
+}
+
+// onMessage is the whole runtime: one inbound message against every loaded
+// scenario.
+func (e *Engine) onMessage(ctx context.Context, evt eventbus.Event) {
+	fields, err := decodeObject(evt.Payload)
+	if err != nil {
+		return
+	}
+	// A bot's own message must never trigger anything. Two Cores in one
+	// channel, or a scenario whose output contains its own input, is otherwise
+	// an unbounded conversation between machines — and the per-minute limit
+	// would only slow it down.
+	if asBool(fields["author_bot"]) {
+		return
+	}
+	content, ok := asString(fields["content"])
+	if !ok || content == "" {
+		return
+	}
+	haystack := strings.ToLower(content)
+	moduleID := topicModuleID(evt.Topic)
+
+	for _, sc := range e.Scenarios() {
+		// Captures first and all of them: a message can be filed under several
+		// keys, and storing is not exclusive with replying.
+		for _, c := range sc.Captures {
+			if !strings.Contains(haystack, strings.ToLower(c.Require)) {
+				continue
+			}
+			e.capture(ctx, sc, c, moduleID, content, fields)
+		}
+		// First reply wins. Answering one message twice is never what anyone
+		// meant, and "every match" makes note order significant in a way the
+		// author cannot see.
+		for _, r := range sc.Replies {
+			if !strings.Contains(haystack, strings.ToLower(r.Input)) {
+				continue
+			}
+			e.reply(ctx, sc, r, moduleID, evt)
+			return
+		}
+	}
+}
+
+// capturedRecord is what a store directive files. The key is the require word,
+// which is what a give selects on.
+type capturedRecord struct {
+	Key    string `json:"key"`
+	Value  string `json:"value"`
+	Source string `json:"source"`
+	Author string `json:"author,omitempty"`
+	At     string `json:"at"`
+}
+
+func (e *Engine) capture(ctx context.Context, sc Scenario, c Capture, moduleID, content string, fields map[string]json.RawMessage) {
+	author, _ := asString(fields["author_username"])
+	payload, err := json.Marshal(capturedRecord{
+		Key:    c.Require,
+		Value:  content,
+		Source: moduleID,
+		Author: author,
+		At:     time.Now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		e.logger.Error("scenario: encode capture", "scenario", sc.Name, "error", err)
+		return
+	}
+	if _, err := e.records.SaveRecord(ctx, store.Record{
+		ModuleID:   ModuleID,
+		RecordType: RecordTypePrefix + c.Store,
+		Payload:    payload,
+	}); err != nil {
+		e.logger.Error("scenario: capture was not stored", "scenario", sc.Name,
+			"dataset", c.Store, "key", c.Require, "error", err)
+		return
+	}
+	e.mu.Lock()
+	e.captures++
+	e.mu.Unlock()
+	e.logger.Debug("scenario: captured", "scenario", sc.Name, "dataset", c.Store, "key", c.Require)
+}
+
+// reply builds and publishes the answer.
+//
+// The reply payload is **the inbound payload with its content replaced**. That
+// is the one decision that keeps module-specific knowledge out of Core: Discord
+// routes on channel_id and Telegram on chat_id, and both are already in the
+// message this is answering, so carrying the object through and swapping one
+// field addresses the reply correctly without this package knowing either name.
+// Fields a module does not recognise are ignored on its side, which is the
+// additive-only rule the proto contract already states.
+func (e *Engine) reply(ctx context.Context, sc Scenario, r Reply, moduleID string, evt eventbus.Event) {
+	if ok, reason := e.allow(); !ok {
+		e.mu.Lock()
+		e.refused++
+		n := e.refused
+		e.mu.Unlock()
+		if n == 1 || n%100 == 0 {
+			e.logger.Warn("scenario: reply refused by the engine's own limit; nothing was sent",
+				"reason", reason, "scenario", sc.Name, "refused_so_far", n)
+		}
+		return
+	}
+
+	text := e.resolveGives(ctx, sc, r.Output)
+	if strings.TrimSpace(text) == "" {
+		// A reply that is only a give over an empty dataset. Sending nothing is
+		// right: Discord refuses an empty message, and an "I have nothing"
+		// filler is this package inventing words nobody wrote.
+		e.logger.Debug("scenario: reply resolved to empty; nothing sent",
+			"scenario", sc.Name, "input", r.Input)
+		return
+	}
+
+	fields, err := decodeObject(evt.Payload)
+	if err != nil {
+		return
+	}
+	encoded, err := json.Marshal(text)
+	if err != nil {
+		return
+	}
+	fields["content"] = encoded
+	// Telegram's send_request reads "text"; Discord's reads "content". The
+	// inbound message carries "content" on both, so setting both is what makes
+	// one scenario drive both without naming either module here.
+	fields["text"] = encoded
+	payload, err := json.Marshal(fields)
+	if err != nil {
+		e.logger.Error("scenario: encode reply", "scenario", sc.Name, "error", err)
+		return
+	}
+
+	out := eventbus.Event{
+		ID:        newEventID(),
+		Topic:     "module." + moduleID + suffixSendRequest,
+		Source:    SourceName,
+		Payload:   payload,
+		CreatedAt: time.Now().UTC(),
+	}
+	e.bus.Publish(ctx, out)
+	if e.events != nil {
+		if err := e.events.SaveEvent(ctx, out); err != nil {
+			e.logger.Error("scenario: replied but failed to persist",
+				"scenario", sc.Name, "event", out.ID, "error", err)
+		}
+	}
+	e.mu.Lock()
+	e.replies++
+	e.mu.Unlock()
+	e.logger.Debug("scenario: replied", "scenario", sc.Name, "input", r.Input, "topic", out.Topic)
+}
+
+// resolveGives replaces every give token in an output with what the store has
+// now. A give naming a dataset that does not exist resolves to empty and is
+// logged — a bot that says "ERROR: dataset not found" in a channel is worse
+// than one that says less than it meant to.
+func (e *Engine) resolveGives(ctx context.Context, sc Scenario, out string) string {
+	var b strings.Builder
+	rest := out
+	for {
+		i := strings.Index(rest, giveToken)
+		if i < 0 {
+			b.WriteString(rest)
+			return b.String()
+		}
+		b.WriteString(rest[:i])
+		rest = rest[i+len(giveToken):]
+		j := strings.Index(rest, `"`)
+		if j < 0 {
+			b.WriteString(rest) // unreachable: Parse rejected it
+			return b.String()
+		}
+		g, err := parseGive(rest[:j])
+		if err == nil {
+			b.WriteString(e.lookup(ctx, sc, g))
+		}
+		rest = rest[j+1:]
+	}
+}
+
+// lookup answers one give from module_records.
+//
+// It reads only ModuleID and only record types under RecordTypePrefix, both
+// of which are constants here. A note cannot widen that.
+func (e *Engine) lookup(ctx context.Context, sc Scenario, g Give) string {
+	// Read more than MaxGiveRecords so that selecting by key still has
+	// something to filter; the cap below is on what is *said*, not on what is
+	// looked at.
+	//
+	// ponytail: filtering by key in Go rather than in the query. RecordStore
+	// has no predicate and adding one is a Store-interface change for both
+	// backends; revisit if a dataset ever holds enough rows for this to matter.
+	recs, err := e.records.ListRecords(ctx, ModuleID, RecordTypePrefix+g.Dataset, 200)
+	if err != nil {
+		e.logger.Warn("scenario: give could not be answered", "scenario", sc.Name,
+			"dataset", g.Dataset, "error", err)
+		return ""
+	}
+
+	byIndex := strings.HasPrefix(g.Selector, "#")
+	var values []string
+	for _, rec := range recs {
+		var cr capturedRecord
+		if err := json.Unmarshal(rec.Payload, &cr); err != nil {
+			continue
+		}
+		// An empty selector and an index selector both take the whole dataset;
+		// anything else is a key.
+		if g.Selector != "" && !byIndex && !strings.EqualFold(cr.Key, g.Selector) {
+			continue
+		}
+		values = append(values, cr.Value)
+	}
+	if byIndex {
+		i, err := strconv.Atoi(strings.TrimPrefix(g.Selector, "#"))
+		if err != nil || i < 1 || i > len(values) {
+			return ""
+		}
+		values = values[i-1 : i]
+	}
+	return join(values)
+}
+
+// join caps what a give may put in one message. Discord refuses a message over
+// 2000 characters, so an uncapped give is a reply that always fails to send.
+func join(values []string) string {
+	if len(values) == 0 {
+		return ""
+	}
+	extra := 0
+	if len(values) > MaxGiveRecords {
+		extra = len(values) - MaxGiveRecords
+		values = values[:MaxGiveRecords]
+	}
+	out := strings.Join(values, "\n")
+	if len(out) > MaxGiveChars {
+		// Cut on a rune boundary: a message truncated mid-rune is invalid
+		// UTF-8, which Discord and Telegram both reject.
+		cut := MaxGiveChars
+		for cut > 0 && !isRuneStart(out[cut]) {
+			cut--
+		}
+		out = out[:cut]
+		extra++
+	}
+	if extra > 0 {
+		out += fmt.Sprintf("\n…(%d more)", extra)
+	}
+	return out
+}
+
+func isRuneStart(b byte) bool { return b&0xC0 != 0x80 }
+
+// allow applies the rolling per-minute limit. It is rules.Engine.allow's window
+// for rules.Engine.allow's reason — a plain slice of timestamps answers "how
+// many in the last 60 seconds", where a token bucket permits a full-bucket
+// burst after an idle period, which is exactly the shape of the failure here.
+func (e *Engine) allow() (ok bool, reason string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.perMin <= 0 {
+		return true, ""
+	}
+	cutoff := time.Now().Add(-time.Minute)
+	kept := e.minute[:0]
+	for _, t := range e.minute {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	e.minute = kept
+	if len(e.minute) >= e.perMin {
+		return false, "per-minute reply limit reached"
+	}
+	e.minute = append(e.minute, time.Now())
+	return true, ""
+}
+
+// topicModuleID pulls the module id out of "module.<id>.<verb>". It returns ""
+// for anything else, and every caller has already matched a suffix that only
+// module topics carry.
+func topicModuleID(topic string) string {
+	rest, ok := strings.CutPrefix(topic, "module.")
+	if !ok {
+		return ""
+	}
+	id, _, ok := strings.Cut(rest, ".")
+	if !ok {
+		return ""
+	}
+	return id
+}
+
+// decodeObject keeps every value as raw JSON. That is deliberate and not
+// laziness: a Telegram chat id is an int64 and a Discord snowflake is a string
+// of digits, and round-tripping either through a Go any turns it into a float64
+// and loses the last digits. Raw bytes in, raw bytes out, one field replaced.
+func decodeObject(payload []byte) (map[string]json.RawMessage, error) {
+	if len(payload) == 0 {
+		return nil, fmt.Errorf("scenario: empty payload")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &fields); err != nil {
+		return nil, err
+	}
+	if fields == nil {
+		return nil, fmt.Errorf("scenario: payload is not a JSON object")
+	}
+	return fields, nil
+}
+
+func asString(raw json.RawMessage) (string, bool) {
+	if len(raw) == 0 {
+		return "", false
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+func asBool(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var b bool
+	return json.Unmarshal(raw, &b) == nil && b
+}
+
+// newEventID matches the id format every other publish path produces.
+func newEventID() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		panic("scenario: crypto/rand unavailable: " + err.Error())
+	}
+	return hex.EncodeToString(b)
+}

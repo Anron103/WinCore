@@ -249,6 +249,36 @@ func (v *vault) writeNote(rel, content string) (string, error) {
 	return abs, nil
 }
 
+// readNote returns the whole contents of one note in the vault.
+//
+// The size ceiling is maxHashBytes, the same one hashFile uses, and it refuses
+// rather than truncates: a truncated note forwarded to another module's
+// write_request would be a silent, partial overwrite of the user's data, which
+// is the failure mode this whole change exists to remove. The caller reports
+// the error on read_result.
+func (v *vault) readNote(rel string) (string, error) {
+	abs, err := v.resolve(rel)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%q is not a regular file", rel)
+	}
+	if info.Size() > maxHashBytes {
+		return "", fmt.Errorf("%q is %d bytes, over the %d-byte limit for putting a note's "+
+			"contents on the bus", rel, info.Size(), maxHashBytes)
+	}
+	b, err := os.ReadFile(abs)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
 // modeFor is the permission a written note ends up with: whatever the existing
 // note had, or newNoteMode when there is no existing note.
 func modeFor(abs string) os.FileMode {

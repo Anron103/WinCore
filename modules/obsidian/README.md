@@ -79,6 +79,54 @@ contract states.
 that needs to know the write landed has to look — the file is on disk, or the
 module logged why it is not.
 
+**A request with no `content` field is refused, not treated as empty.** An empty
+`content` is honoured; an absent one is an error. The two are not the same
+request, and the distinction is here because `note_changed` and Notepad++'s
+`file_changed` carry `{path, op, size, hash}`: a rule forwarding one of them
+straight here used to unmarshal cleanly and overwrite a note with nothing, with
+no error anywhere. `docs/SCENARIO_AUDIT.md` §2.1.
+
+### `module.obsidian.read_request` — consumed by this module
+
+```json
+{ "path": "inbox/handoff.md" }
+```
+
+`note_changed` says a note changed and cannot say what is in it — by design, so
+that saving a large note does not put its bytes on the bus and into the event
+store for every subscriber. Anything that wants the contents asks for them here.
+
+Unknown fields are ignored, so a `note_changed` **or** a `file_changed` payload
+is a valid read request as it stands: it carries `path` plus fields this does not
+need.
+
+### `module.obsidian.read_result` — published by this module
+
+```json
+{ "path": "inbox/handoff.md", "content": "# Note\n", "event_id": "9f8…" }
+{ "path": "gone.md", "event_id": "9f8…", "error": "open …: no such file" }
+```
+
+| Field | Always | Meaning |
+| --- | --- | --- |
+| `path` | yes | The note that was asked for, in cleaned vault-relative form |
+| `content` | yes | The whole note. Empty when `error` is set |
+| `event_id` | yes | The id of the `read_request` this answers — the correlation convention `proto/README.md` states |
+| `error` | no | Why the note could not be read. Set means `content` is empty for a reason, not because the note is |
+
+Every request is answered, including the ones that fail: a consumer has no other
+way to tell "this note could not be read" from "this module is not running".
+
+**The field names are `write_request`'s on purpose.** A `read_result` forwarded
+unchanged *is* a valid `write_request`, so copying a file from one folder module
+to another is two plain republishes with nothing in between that has to build a
+payload — which is what keeps the rule engine free of a template language.
+`scenario-test.sh` step 9 is the check that notices if either half is renamed.
+
+A note larger than the fingerprint ceiling (8 MiB) is **refused rather than
+truncated**: a truncated note forwarded to a `write_request` is a silent partial
+overwrite of the user's data.
+
 ### What is refused, and why
 
 A vault is user data, so a request that could name a file the publisher did not

@@ -25,6 +25,8 @@
 #   6. Instance locking: a second copy of one Core is refused, by name
 #   7. Stale lock recovery: a dead holder does not block the next start
 #   8. Backwards compatibility: an unnamed module still uses its historical id
+#   9. A file saved in one folder arrives, with its bytes, in the other
+#  10. A note written in that folder makes a bot answer what the note says
 #
 # REQUIRES
 #   Go 1.22.x, curl, openssl, and a free port range around 8340. No database,
@@ -52,9 +54,11 @@ done
 WORK="$(mktemp -d)"
 BIN="$WORK/bin"; mkdir -p "$BIN"
 CORE_PID=""
+FOLDER_CORE_PID=""
 cleanup() {
   [ -n "$CORE_PID" ] && kill "$CORE_PID" 2>/dev/null
-  wait "$CORE_PID" 2>/dev/null
+  [ -n "$FOLDER_CORE_PID" ] && kill "$FOLDER_CORE_PID" 2>/dev/null
+  wait "$CORE_PID" "$FOLDER_CORE_PID" 2>/dev/null
   rm -rf "$WORK"
 }
 trap cleanup EXIT INT TERM
@@ -270,6 +274,193 @@ if echo "$unset_out" | grep -q "ping:"; then
   ok "a module with no id given falls back to its own name"
 else
   bad "a module with no NEXUSCORE_MODULE_ID did not start cleanly" "$(echo "$unset_out" | head -c 200)"
+fi
+
+# ---------------------------------------------------------------------------
+step "9. a file saved in one folder arrives, with its bytes, in the other"
+# The first hop of docs/SCENARIO_SPEC.md, and the one thing this system is
+# asked for most plainly: write a file in the Notepad++ folder, get a note in
+# the Obsidian vault with the same text in it.
+#
+# Why this check is *here* and not in either module's own tests: each module's
+# payloads are correct on their own. What was wrong lived between them —
+# file_changed publishes {path, op, size, hash} and write_request consumes
+# {path, content}, so a rule wired straight between the two carried a payload
+# with no content field at all and Obsidian wrote an **empty note**, with no
+# error anywhere. No unit test could see it and none did. docs/SCENARIO_AUDIT.md
+# §2.1.
+#
+# It uses two plain pass-through rules and no payload building, which is only
+# possible because read_result names its fields the way write_request does. If
+# a later change renames either one, this is the check that says so.
+NOTES="$WORK/notes"; VAULT="$WORK/vault"
+mkdir -p "$NOTES" "$VAULT"
+FPORT=$((PORT+3))
+fup=no
+FBASE="http://127.0.0.1:$FPORT"
+fapi() { curl -s -m 10 -H "$AUTH" "$@"; }
+
+if go build -o "$BIN/notepadpp$EXE" nexuscore/modules/notepadpp 2>"$WORK/fbuild.log" \
+   && go build -o "$BIN/obsidian$EXE" nexuscore/modules/obsidian 2>>"$WORK/fbuild.log"; then
+  ok "built the two folder modules"
+
+  NEXUSCORE_LISTEN_ADDR="127.0.0.1:$FPORT" \
+  NEXUSCORE_ADMIN_TOKEN="$TOKEN" \
+  NEXUSCORE_WEBHOOK_SECRET="scenario-webhook-secret" \
+  NEXUSCORE_SECRETS_KEY="$(openssl rand -base64 32)" \
+  NEXUSCORE_NODE_ID="scenario-folders" \
+  NEXUSCORE_INSTANCE_LOCK="$WORK/folders.lock" \
+  NEXUSCORE_RULES_ENABLED=1 \
+  NEXUSCORE_SCENARIO_ENABLED=1 \
+  NEXUSCORE_MODULES="notepadpp,obsidian" \
+  NEXUSCORE_MODULE_NOTEPADPP_COMMAND="$BIN/notepadpp$EXE" \
+  NEXUSCORE_MODULE_OBSIDIAN_COMMAND="$BIN/obsidian$EXE" \
+  NEXUSCORE_NOTEPADPP_FOLDER_PATH="$NOTES" \
+  NEXUSCORE_OBSIDIAN_VAULT_PATH="$VAULT" \
+    "$BIN/nexuscore$EXE" >"$WORK/folders.log" 2>&1 &
+  FOLDER_CORE_PID=$!
+
+  fup=no
+  for _ in $(seq 1 40); do
+    [ "$(curl -s -o /dev/null -m 2 -w '%{http_code}' "$FBASE/healthz" 2>/dev/null)" = "200" ] && { fup=yes; break; }
+    sleep 0.5
+  done
+  if [ "$fup" != yes ]; then
+    bad "Core with the two folder modules never answered /healthz" "$(tail -5 "$WORK/folders.log")"
+  else
+    # Both modules must be running, or the rest of this step is measuring
+    # nothing. Asked of /api/v1/modules and not of the event stream: unlike the
+    # bots, a folder module publishes nothing at Start — its first event is the
+    # first change it sees — so waiting for a "started" event here waits
+    # forever against a module that is perfectly healthy. The module list is
+    # the record Core keeps and a human reads.
+    started=no
+    for _ in $(seq 1 30); do
+      mods="$(fapi "$FBASE/api/v1/modules")"
+      echo "$mods" | grep -q '"name":"notepadpp","status":"running"' \
+        && echo "$mods" | grep -q '"name":"obsidian","status":"running"' && { started=yes; break; }
+      sleep 0.5
+    done
+    [ "$started" = yes ] && ok "both folder modules are running" \
+      || bad "one of the folder modules is not running" "$(tail -8 "$WORK/folders.log")"
+
+    # A saved file is announced, its contents are fetched, and the contents are
+    # written into the vault. Two rules, each a plain republish.
+    for r in \
+      '{"name":"scenario: a saved file is read","topic":"module.notepadpp.file_changed","field":"op","equals":"created","action":{"kind":"publish","topic":"module.notepadpp.read_request"}}' \
+      '{"name":"scenario: what was read is written to the vault","topic":"module.notepadpp.read_result","action":{"kind":"publish","topic":"module.obsidian.write_request"}}'
+    do
+      created="$(fapi -X POST -H 'Content-Type: application/json' -d "$r" "$FBASE/api/v1/rules")"
+      echo "$created" | grep -q '"id"' || bad "could not create the transfer rule" "$created"
+    done
+
+    printf 'hello world\n' > "$NOTES/handoff.txt"
+
+    got=""
+    for _ in $(seq 1 40); do
+      [ -f "$VAULT/handoff.txt" ] && got="$(cat "$VAULT/handoff.txt")" && [ -n "$got" ] && break
+      sleep 0.5
+    done
+
+    if [ ! -f "$VAULT/handoff.txt" ]; then
+      bad "nothing arrived in the vault" \
+          "the saved file was never announced, never read, or never written. Core log: $(grep -i 'notepadpp\|obsidian\|rules' "$WORK/folders.log" | tail -3)"
+    elif [ "$got" != "hello world" ]; then
+      # This is the shape of the original defect: the note exists and is empty.
+      bad "the note arrived with the wrong contents" \
+          "wanted 'hello world', got '${got:-<empty>}' (${#got} bytes) — a payload reached Obsidian with no content field, and it wrote an empty note rather than refusing"
+    else
+      ok "the file's bytes arrived in the vault"
+    fi
+  fi
+else
+  bad "could not build the folder modules" "$(head -5 "$WORK/fbuild.log")"
+fi
+
+# ---------------------------------------------------------------------------
+step "10. a note written in the folder makes a bot answer"
+# The whole scenario in one check: save a note with directives in the Notepad++
+# folder, and a message arriving at a bot is answered from it. Nothing is
+# configured for this beyond the two transfer rules from step 9 — the note is
+# the configuration. docs/SCENARIO_SPEC.md.
+#
+# The bot is the ping module registered as "bot-alpha" on the first Core, so
+# this runs against the *first* Core, which already has that instance and the
+# rules engine on. An inbound message is simulated the way check 4 drives a
+# module: a webhook plus a rule, because nothing else in a running Core can
+# publish into a module's inbound namespace (KB-1).
+if [ "$fup" = yes ]; then
+  # The note goes into the folder Core is already watching, and the step-9
+  # rules turn it into a read_result the scenario engine compiles.
+  cat > "$NOTES/bot rules.txt" <<'NOTE'
+# bot rules
+
+Anything not a directive is prose and is ignored.
+
+input "foo"
+output "bar"
+
+require "tag"
+store "quotes"
+NOTE
+
+  loaded=no
+  for _ in $(seq 1 40); do
+    grep -q 'scenario: loaded' "$WORK/folders.log" && { loaded=yes; break; }
+    sleep 0.5
+  done
+  if [ "$loaded" != yes ]; then
+    bad "the note never compiled into a scenario" \
+        "$(grep -i scenario "$WORK/folders.log" | tail -3)"
+  else
+    ok "a note saved in the folder compiled into a live scenario"
+
+    # An inbound message, delivered into the module's namespace by a rule.
+    fapi -X POST -H 'Content-Type: application/json' -d '{
+      "name":"scenario: webhook stands in for an inbound message",
+      "topic":"webhook.msg",
+      "action":{"kind":"publish","topic":"module.notepadpp.message_received"}}' \
+      "$FBASE/api/v1/rules" >/dev/null
+    msg='{"channel_id":"c1","content":"man go to foobir","author_bot":false}'
+    msig="$(printf '%s' "$msg" | openssl dgst -sha256 -hmac "scenario-webhook-secret" -hex | sed 's/^.*= //')"
+    fapi -o /dev/null -X POST -H "X-NexusCore-Signature: $msig" -H 'Content-Type: application/json' \
+        -d "$msg" "$FBASE/api/v1/webhooks/msg"
+
+    replied=no
+    for _ in $(seq 1 20); do
+      if fapi "$FBASE/api/v1/events?limit=100" | grep -q 'module.notepadpp.send_request'; then replied=yes; break; fi
+      sleep 0.5
+    done
+    if [ "$replied" != yes ]; then
+      bad "the bot did not answer" "no module.notepadpp.send_request was published"
+    else
+      # The payload is what matters: "bar" (built by the engine, present in no
+      # inbound event) and the routing field carried through from the message.
+      body="$(fapi "$FBASE/api/v1/events?limit=100" \
+              | tr '{' '\n' | grep 'send_request' | head -1 \
+              | sed -n 's/.*"payload":"\([^"]*\)".*/\1/p' | base64 -d 2>/dev/null)"
+      if echo "$body" | grep -q '"content":"bar"' && echo "$body" | grep -q '"channel_id":"c1"'; then
+        ok "the answer says what the note said, addressed back to where the message came from"
+      else
+        bad "the answer is wrong" "payload was: ${body:-<undecodable>}"
+      fi
+    fi
+
+    # And the capture: require "tag" filed the message under the scenario's own
+    # module id, which is the only namespace a give can ever read.
+    cap='{"channel_id":"c1","content":"they tagged as pawns","author_bot":false}'
+    csig="$(printf '%s' "$cap" | openssl dgst -sha256 -hmac "scenario-webhook-secret" -hex | sed 's/^.*= //')"
+    fapi -o /dev/null -X POST -H "X-NexusCore-Signature: $csig" -H 'Content-Type: application/json' \
+        -d "$cap" "$FBASE/api/v1/webhooks/msg"
+    sleep 2
+    if grep -q 'scenario: capture was not stored' "$WORK/folders.log"; then
+      bad "a capture failed to store" "$(grep 'capture was not stored' "$WORK/folders.log" | tail -1)"
+    else
+      ok "a require/store capture was accepted"
+    fi
+  fi
+else
+  bad "step 10 could not run" "the Core from step 9 never came up"
 fi
 
 echo

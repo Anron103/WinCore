@@ -128,6 +128,24 @@ type Config struct {
 	// docs/KNOWN_BUGS.md has this as the honest gap in KB-2's fix.
 	WorkflowsEnabled bool
 
+	// ScenarioEnabled turns on the in-Core scenario engine
+	// (core/internal/scenario). Off by default, for the rule engine's reason
+	// and one more of its own: it publishes into a module's inbound namespace
+	// *and* it is the only component that builds a payload, driven by a text
+	// file anyone with the watched folder can write. That capability needs
+	// consent, and a Core that had it on by default would answer messages the
+	// moment somebody saved a note.
+	//
+	// NEXUSCORE_SCENARIO_ENABLED, default false.
+	ScenarioEnabled bool
+
+	// ScenarioMaxRepliesPerMinute bounds replies across all scenarios per
+	// rolling minute. 0 means the package default, negative means unlimited.
+	// Ignored when ScenarioEnabled is false.
+	//
+	// NEXUSCORE_SCENARIO_MAX_REPLIES_PER_MINUTE.
+	ScenarioMaxRepliesPerMinute int
+
 	// WorkflowsReloadInterval, when > 0, makes the engine re-read its workflows
 	// from the store on that interval. The primary reload mechanism is an
 	// explicit Reload() call, which the workflows API makes after every write;
@@ -234,6 +252,11 @@ type Config struct {
 //	                          optional, default the host's local zone, e.g.
 //	                          "Europe/Prague" — what "0 7 * * *" means
 //	NEXUSCORE_WORKFLOWS_ENABLED
+//	NEXUSCORE_SCENARIO_ENABLED
+//	                          optional, default false — the in-Core scenario
+//	                          engine: notes that tell bots what to answer.
+//	NEXUSCORE_SCENARIO_MAX_REPLIES_PER_MINUTE
+//	                          optional — replies across all scenarios per minute.
 //	                          optional, default false — the in-Core workflow
 //	                          engine. Needs deploy/migrations/0007_workflows.sql.
 //	NEXUSCORE_WORKFLOWS_RELOAD_INTERVAL
@@ -328,6 +351,18 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.WorkflowsEnabled = workflowsEnabled
+
+	scenarioEnabled, err := getBool("NEXUSCORE_SCENARIO_ENABLED", false)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.ScenarioEnabled = scenarioEnabled
+
+	scenarioPerMin, err := getInt("NEXUSCORE_SCENARIO_MAX_REPLIES_PER_MINUTE", 0)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.ScenarioMaxRepliesPerMinute = scenarioPerMin
 
 	wfReload, err := getDuration("NEXUSCORE_WORKFLOWS_RELOAD_INTERVAL", 0)
 	if err != nil {

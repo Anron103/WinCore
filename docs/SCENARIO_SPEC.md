@@ -1,0 +1,291 @@
+# SCENARIO_SPEC — the note as a program that is not a program
+
+A **scenario** is a document that tells a running Core to connect one module's
+output to another's input, with a small amount of matching and storage in
+between. It is injected as data — a note, or JSON over HTTP — and never compiled
+into the binary.
+
+This is the crude plan in the request, judged and adjusted. Where it changed,
+the change says why. Read [SCENARIO_AUDIT.md](SCENARIO_AUDIT.md) §2–3 first if
+you want the reasoning; this file is the contract.
+
+---
+
+## 1. The shape of it
+
+```
+Notepad++ folder ──file_changed──▶ Core ──read_request──▶ Notepad++
+                                    │  ◀──read_result────┘
+                                    │
+                             scenario engine ──write_request──▶ Obsidian
+                                    │
+                                    ├──◀ module.discord.message_received
+                                    ├──▶ module.discord.send_request
+                                    ├──◀ module.telegram.message_received
+                                    ├──▶ module.telegram.send_request
+                                    │
+                                    └──▶ module_records (store / give)
+```
+
+One new Core package, `core/internal/scenario`. Two new event topics per folder
+module. No proto change, no migration, no new table.
+
+## 2. The five directives
+
+A directive is `keyword "argument"`. Anywhere in the note, one per line, in any
+order. Everything else in the note is prose and is ignored — a scenario note is
+still a note.
+
+| Directive | Means |
+| --- | --- |
+| `input "<text>"` | Trigger: an inbound message whose text contains `<text>` |
+| `output "<text>"` | Reply sent when the preceding `input` matched |
+| `require "<key>"` | Trigger *and* key name: a message containing `<key>` is captured under that key |
+| `store "<name>"` | Dataset the capture goes into. Empty → the note's own name |
+| `give "<name>: <selector>"` | Substitutes stored content. Legal **inside** any other directive's quotes |
+
+### 2.1 `input` / `output`
+
+```
+input "foo"
+output "bar"
+```
+
+Message `man go to foobir` → reply `bar`.
+
+Adjusted from the crude plan, and why:
+
+- **Matching is case-insensitive substring on the message text only.** Not on
+  author, channel or attachments. `Contains`, not a regex — a regex in a note is
+  a denial-of-service the note's author cannot see.
+- **Pairing is positional.** An `output` binds to the nearest `input` above it.
+  An `input` with no `output` is a compile error, not a silent no-op.
+- **First match wins.** A message containing both `foo` and `baz` gets one reply
+  — the earlier pair in the note. Replying twice to one message is never what
+  anyone meant, and "all matches" makes note order silently significant in a
+  worse way.
+- **Bots never trigger a scenario.** `author_bot: true` is skipped before
+  matching. Two Cores in one channel would otherwise talk to each other forever.
+- **The reply goes back where the message came from** — same `channel_id` /
+  `chat_id`, as a reply to the triggering message. Not configurable in v1.
+
+### 2.2 `require` / `store`
+
+```
+require "tag"
+store "quotes"
+```
+
+Message `they tagged as pawns` → a record:
+
+```json
+{ "key": "tag", "value": "they tagged as pawns", "source": "discord",
+  "author_id": "…", "at": "2026-08-06T12:00:00Z" }
+```
+
+written as `module_records(module_id = "scenario", record_type =
+"scenario.quotes", payload = <the object above>)`.
+
+And the note is appended to, which is what the crude plan drew with `{ }`:
+
+```
+require "tag" store "quotes"
+  { they tagged as pawns }
+  { every tag counts }
+```
+
+Adjusted, and why:
+
+- **`require` is one thing, not two.** In the crude plan it was both the trigger
+  word and the primary key. Keep that — it is a good compression — but say it
+  once: the argument of `require` is *the word that triggers* and *the key the
+  value is filed under*. No second field.
+- **The whole message is stored, not the text after the word.** "Everything
+  after the keyword" makes the stored value depend on where in the sentence
+  someone happened to type it. The message is the unit a human would quote.
+- **`store ""` defaults to the note's file name** (stem, lowercased,
+  non-alphanumerics → `-`). The crude plan wrote `store""` empty; this is what
+  empty means.
+- **The dataset name is validated** `^[a-z][a-z0-9-]{0,63}$`, the same shape a
+  module id has and for a weaker version of the same reason — it is not
+  interpolated into SQL (there is no SQL to interpolate into), but it *is* a
+  namespace, and a name with a dot in it would read as a `record_type` prefix
+  boundary.
+- **The primary key is not unique.** Many messages match one `require`. `key` is
+  what you select on; the row's `id` and `created_at` order them. A "primary
+  key" that silently overwrote yesterday's capture would lose data.
+- **The append to the note is one line per capture, indented, under the
+  directive.** It is the module's own write path (`write_request`), so KB-9's
+  ownership guard applies — see §6.
+
+### 2.3 `give`
+
+```
+output "here is what we have: give"quotes: tag""
+```
+
+`give "<dataset>: <selector>"` is substituted at **reply time**, not at compile
+time, so it reads what is in the database now.
+
+| Selector | Returns |
+| --- | --- |
+| `tag` | Every value filed under key `tag`, newest first, up to the cap |
+| `#3` | The 3rd record in the dataset, newest first |
+| *(empty)* | The whole dataset, newest first, up to the cap |
+
+Adjusted, and why:
+
+- **It reads only datasets a `store` created.** Reader is hard-wired to
+  `module_id = "scenario"` and the `scenario.` record_type prefix. This is not a
+  filter that could have a bug — there is no syntax in the language that reaches
+  outside it, so secrets, tasks, events and other modules' records are not
+  "denied", they are unnameable. That is your "no access for secured data",
+  enforced by construction.
+- **Output is capped** at 16 records and 1500 characters, truncated with a
+  trailing `…(n more)`. Discord rejects messages over 2000 characters; a `give`
+  on a busy dataset is otherwise a reply that always fails.
+- **A `give` inside a `give` is a compile error.** One level, no recursion.
+- **An unknown dataset resolves to empty, not to an error.** A reply that says
+  nothing is better than a bot that says `ERROR: dataset not found` in a channel.
+  It is logged.
+
+## 3. The note, whole
+
+```markdown
+# bot rules
+
+Anything not a directive is just prose. This paragraph is ignored.
+
+input "foo"
+output "bar"
+
+input "status"
+output "last quote: give"quotes: #1""
+
+require "tag"
+store "quotes"
+  { they tagged as pawns }
+```
+
+That file, saved in the Notepad++ folder as `bot rules.txt`, becomes an Obsidian
+note `bot rules.md` **and** a live scenario. Both halves of the request, one
+save.
+
+## 4. Wire format
+
+The note is the human form. This is the form the engine holds and the API
+speaks — `POST /api/v1/scenarios`, `Content-Type: application/json`:
+
+```json
+{
+  "name": "bot-rules",
+  "source": "notepadpp:bot rules.txt",
+  "enabled": true,
+  "targets": ["discord", "telegram"],
+  "replies": [
+    { "input": "foo",    "output": "bar" },
+    { "input": "status", "output": "last quote: ", "give": { "dataset": "quotes", "selector": "#1" } }
+  ],
+  "captures": [
+    { "require": "tag", "store": "quotes" }
+  ]
+}
+```
+
+- `targets` is which module ids the scenario listens to and replies on. Absent →
+  every module that publishes `*.message_received`. It is how one note drives
+  Discord and Telegram at once, and how a second note drives only one of them.
+- `source` records where it came from. A scenario compiled from a note is
+  replaced whole when that note is saved again; one note is one scenario.
+- The engine keeps both forms. `GET /api/v1/scenarios/{name}` returns the JSON;
+  the note stays the editable original.
+
+Posting JSON directly is the second injection path — the web panel writes this.
+Neither path is privileged over the other, and both go through the same
+`Validate`.
+
+## 5. Topics
+
+**Built 2026-08-06** on both folder modules (events, not RPCs — no proto change):
+
+```
+module.<id>.read_request   {"path": "bot rules.txt"}
+module.<id>.read_result    {"path": "…", "content": "…", "event_id": "…", "error": ""}
+```
+
+`event_id` echoes the request event's id, which is the correlation convention
+`workflows.DefaultCorrelationField` already states. `error` non-empty means the
+read failed; `content` is then empty. Same size cap as the hash path
+(`maxHashBytes`) — a file over it is refused, not truncated.
+
+Existing, unchanged: `file_changed`, `note_changed`, `write_request`,
+`message_received`, `send_request`.
+
+## 6. What the engine must not do
+
+- **Not build a payload for anything but its own five directives.** No field
+  mapping, no interpolation of arbitrary event fields. If a sixth directive is
+  ever wanted, it is a new keyword with fixed semantics — never an escape into
+  expressions. This is the boundary that keeps `rules` and `workflows` allowed to
+  stay dumb.
+- **Not write into a folder it also watches without the ownership guard**
+  (KB-9). The capture append writes into the note that produced the scenario;
+  without the guard that is a save → compile → append → save loop, and the rule
+  engine's chain bound cannot see it because the chain leaves Core on every pass.
+  Ship the guard with the append, in the same change.
+- **Not run by default.** `NEXUSCORE_SCENARIO_ENABLED`, default false, matching
+  `RULES` / `SCHEDULER` / `WORKFLOWS` / `SYNC`.
+- **Not exceed its own budget.** One action counter, the shape
+  `rules.Engine.allow` already has: replies per minute and a process-lifetime
+  ceiling. A folder restore replaying a thousand notes must not become a thousand
+  Discord messages.
+- **Not block the bus.** Ordinary subscriber, drop-rather-than-block, matching
+  every other consumer.
+
+## 7. Limits, stated rather than discovered
+
+| Limit | Value | Because |
+| --- | --- | --- |
+| Directives per scenario | 64 | The matcher runs per inbound message |
+| Scenarios loaded | 64 | Same reason, multiplied |
+| `input` / `require` argument | 1–200 chars | Empty matches everything |
+| `give` result | 16 records / 1500 chars | Discord's 2000-char message limit |
+| Read size | `maxHashBytes` | Already the folder modules' ceiling |
+| Replies | per-minute + lifetime cap | `rules.DefaultMaxActionsPerMinute`'s argument |
+
+## 8. The checks
+
+**Step 9 of `scenario-test.sh` — built, and it was watched failing first:**
+
+> Write `hello world` into the Notepad++ folder. Assert the **bytes** arrive in
+> the Obsidian vault.
+
+Before the read topics existed it failed with the vault empty — the rule
+published `module.notepadpp.read_request` and nothing consumed it. It is
+deliberately wired with two **pass-through** rules and no payload building, so
+it also fails if `read_result` or `write_request` is ever renamed:
+
+```
+module.notepadpp.file_changed  (op == created)  →  module.notepadpp.read_request
+module.notepadpp.read_result                    →  module.obsidian.write_request
+```
+
+Two unit checks hold the same contract from inside each module, and both were
+verified by reintroducing the bug: a forwarded `file_changed` is refused as a
+write request, and a marshalled `read_result` is accepted as one.
+
+Still to write, as the engine lands — `scenario-test.sh` steps 10–12:
+
+10. a note with `input`/`output` compiles, and a simulated `message_received`
+    containing the input produces a `send_request` with the output;
+11. a `require`/`store` capture lands in `module_records` under
+    `scenario.<name>` and nowhere else;
+12. a `give` naming `secrets`, `tasks`, `events` or another module's records
+    resolves to empty — the negative case, which is the one that matters.
+
+---
+
+**Deliberately not in v1:** conditionals, arithmetic, regex, per-channel scoping,
+edit/delete of captures, scenario-to-scenario references, scheduling. Each is a
+keyword with fixed semantics when someone has a real need for it — not an
+expression language. Add when a second real note wants the same thing twice.

@@ -210,6 +210,23 @@ func (s *server) Start(_ context.Context, _ *modulev1.StartRequest) (_ *modulev1
 		s.watchWriteRequests(runCtx, stream, f)
 	}()
 
+	// 4b. The read half. A second subscription rather than one wildcard over
+	//     "module.<id>.*": that pattern would also deliver this module's own
+	//     file_changed events back to it, and the handler would then have to
+	//     re-decide which of its own topics to ignore. Two streams, two
+	//     handlers, no dispatch.
+	readStream, err := core.SubscribeEvents(runCtx, &modulev1.SubscribeEventsRequest{Pattern: topicReadRequest})
+	if err != nil {
+		return nil, fmt.Errorf("notepadpp: subscribe %s: %w", topicReadRequest, err)
+	}
+	if !s.run.enter() {
+		return nil, errors.New("notepadpp: stopping")
+	}
+	go func() {
+		defer s.run.leave()
+		s.watchReadRequests(runCtx, readStream, core, f)
+	}()
+
 	// 5. The outbound half: the watch loop.
 	if !s.run.enter() {
 		return nil, errors.New("notepadpp: stopping")
@@ -222,8 +239,8 @@ func (s *server) Start(_ context.Context, _ *modulev1.StartRequest) (_ *modulev1
 		s.watchFolder(runCtx, watcher, core, f)
 	}()
 
-	log.Printf("notepadpp: started; watching %s (%d folders), publishing %s, serving %s",
-		f.root, len(watcher.dirs), topicFileChanged, topicWriteRequest)
+	log.Printf("notepadpp: started; watching %s (%d folders), publishing %s, serving %s and %s",
+		f.root, len(watcher.dirs), topicFileChanged, topicWriteRequest, topicReadRequest)
 	return &modulev1.StartResponse{}, nil
 }
 
@@ -333,6 +350,62 @@ func (s *server) watchWriteRequests(ctx context.Context, stream modulev1.CoreSer
 		if ctx.Err() != nil {
 			return // Stop is running; the write above was allowed to finish.
 		}
+	}
+}
+
+// watchReadRequests is the read half: every request gets exactly one
+// read_result, including the ones that fail.
+//
+// Answering a failure is not politeness. A consumer waiting on read_result has
+// no other way to tell "this file could not be read" from "this module is not
+// running", and the difference decides whether it retries or gives up. The
+// error goes in the payload; the loop goes on.
+func (s *server) watchReadRequests(ctx context.Context, stream modulev1.CoreService_SubscribeEventsClient, core modulev1.CoreServiceClient, f *folder) {
+	for {
+		evt, err := stream.Recv()
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Printf("notepadpp: %s subscription ended: %v", topicReadRequest, err)
+			}
+			return
+		}
+		req, err := parseReadRequest(evt.GetPayload())
+		if err != nil {
+			// Nothing to answer *about*: without a usable path there is no
+			// correlation a consumer could match this to beyond the event id,
+			// and a result with no path is a payload no rule can forward.
+			log.Printf("notepadpp: dropping event %s: %v", evt.GetId(), err)
+			continue
+		}
+		out := readResult{Path: req.Path, EventID: evt.GetId()}
+		if content, err := f.readFile(req.Path); err != nil {
+			out.Error = err.Error()
+			log.Printf("notepadpp: read request for %q: %v", req.Path, err)
+		} else {
+			out.Content = content
+		}
+		s.publishReadResult(core, out)
+		if ctx.Err() != nil {
+			return // Stop is running; the answer above was allowed to finish.
+		}
+	}
+}
+
+// publishReadResult puts one answer on Core's bus. Like publishChange it does
+// not use the module's run context: an answer to a request already accepted is
+// worth delivering even as Stop begins.
+func (s *server) publishReadResult(core modulev1.CoreServiceClient, res readResult) {
+	payload, err := json.Marshal(res)
+	if err != nil {
+		log.Printf("notepadpp: encode read result for %q: %v", res.Path, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), publishTimeout)
+	defer cancel()
+	if _, err := core.PublishEvent(ctx, &modulev1.PublishEventRequest{
+		Event: &modulev1.Event{Topic: topicReadResult, Payload: payload},
+	}); err != nil {
+		log.Printf("notepadpp: publish %s for %q: %v", topicReadResult, res.Path, err)
 	}
 }
 

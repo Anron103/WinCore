@@ -1,0 +1,438 @@
+package scenario
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	"nexuscore/core/internal/eventbus"
+	"nexuscore/core/internal/store"
+	"nexuscore/core/internal/store/memstore"
+)
+
+// The note from docs/SCENARIO_SPEC.md §3, compiled. If this drifts, the
+// document is wrong or this is — either way somebody has to look.
+const specNote = `# bot rules
+
+Anything not a directive is just prose. This paragraph is ignored.
+
+input "foo"
+output "bar"
+
+input "status"
+output "last quote: give"quotes: #1""
+
+require "tag"
+store "quotes"
+`
+
+func TestParseTheDocumentedNote(t *testing.T) {
+	sc, err := Parse("bot-rules", "notepadpp:bot rules.txt", specNote)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if len(sc.Replies) != 2 {
+		t.Fatalf("replies = %d, want 2: %+v", len(sc.Replies), sc.Replies)
+	}
+	if sc.Replies[0] != (Reply{Input: "foo", Output: "bar"}) {
+		t.Errorf("first reply = %+v", sc.Replies[0])
+	}
+	if sc.Replies[1].Output != `last quote: give"quotes: #1"` {
+		t.Errorf("a give inside an output was not kept verbatim: %q", sc.Replies[1].Output)
+	}
+	if len(sc.Captures) != 1 || sc.Captures[0] != (Capture{Require: "tag", Store: "quotes"}) {
+		t.Errorf("captures = %+v", sc.Captures)
+	}
+}
+
+// Prose is not a directive. A note is a note, and the words "input" and "store"
+// turn up in ordinary sentences.
+func TestParseIgnoresProse(t *testing.T) {
+	for _, text := range []string{
+		"the input is whatever you type",
+		"inputs are listed below",
+		"# store",
+		"store your notes here",
+		"",
+	} {
+		sc, err := Parse("notes", "src", text)
+		if err != nil {
+			t.Errorf("Parse(%q): %v", text, err)
+			continue
+		}
+		if !sc.Empty() {
+			t.Errorf("Parse(%q) found directives: %+v", text, sc)
+		}
+	}
+}
+
+// A malformed note is refused with its line named, rather than half-loaded.
+// Half a scenario is the failure this system is built not to have.
+func TestParseRefusesMalformed(t *testing.T) {
+	for _, tc := range []struct{ name, text, wantIn string }{
+		{"input with no output", `input "foo"`, "no output"},
+		{"output with no input", `output "bar"`, "no input"},
+		{"two inputs in a row", "input \"a\"\ninput \"b\"", "no output yet"},
+		{"store with no require", `store "quotes"`, "no require"},
+		{"empty trigger", `input ""` + "\n" + `output "x"`, "match every message"},
+		{"unclosed quote", `input "foo`, "no closing one"},
+		{"two directives on one line", `require "tag" store "quotes"`, "own line"},
+		{"give as its own directive", `give "quotes: tag"`, "goes inside an output"},
+		{"give names nothing usable", "input \"a\"\noutput \"give\"\"\"", "usable dataset"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse("notes", "src", tc.text)
+			if err == nil {
+				t.Fatalf("accepted %q", tc.text)
+			}
+			if !strings.Contains(err.Error(), tc.wantIn) {
+				t.Errorf("error %q does not explain the problem (want %q in it)", err, tc.wantIn)
+			}
+		})
+	}
+}
+
+// store "" means this note's own name, and a require with no store at all means
+// the same. Both are in the spec and neither is guessable from the code.
+func TestParseDefaultsTheDatasetToTheNoteName(t *testing.T) {
+	for _, text := range []string{"require \"tag\"\nstore \"\"", `require "tag"`} {
+		sc, err := Parse("bot-rules", "src", text)
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", text, err)
+		}
+		if len(sc.Captures) != 1 || sc.Captures[0].Store != "bot-rules" {
+			t.Errorf("Parse(%q) captures = %+v, want store bot-rules", text, sc.Captures)
+		}
+	}
+}
+
+func TestSlugName(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"bot rules.txt", "bot-rules"},
+		{"notes/Bot Rules.md", "bot-rules"},
+		{"a__b.txt", "a-b"},
+		{"plain", "plain"},
+	} {
+		got, err := SlugName(tc.in)
+		if err != nil {
+			t.Errorf("SlugName(%q): %v", tc.in, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("SlugName(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	// A name that cannot be a record type is reported, not silently repaired.
+	for _, bad := range []string{"2026-notes.txt", "....txt", "!.md"} {
+		if got, err := SlugName(bad); err == nil {
+			t.Errorf("SlugName(%q) = %q, want an error", bad, got)
+		}
+	}
+}
+
+// --- engine ---------------------------------------------------------------
+
+func newTestEngine(t *testing.T) (*Engine, *eventbus.Bus, store.Store) {
+	t.Helper()
+	bus := eventbus.New(64)
+	st := memstore.New()
+	e, err := New(Config{Bus: bus, Records: st, Logger: quiet()})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(e.Close)
+	return e, bus, st
+}
+
+// waitFor drains a subscription until a matching event arrives or the
+// subscription is closed. The engine acts on its own goroutine, so a test that
+// asserts immediately after publishing is a test that passes by luck.
+func waitFor(t *testing.T, sub eventbus.Subscription, topic string) (eventbus.Event, bool) {
+	t.Helper()
+	timeout := time.After(2 * time.Second)
+	for {
+		select {
+		case evt, ok := <-sub.C():
+			if !ok {
+				return eventbus.Event{}, false
+			}
+			if evt.Topic == topic {
+				return evt, true
+			}
+		case <-timeout:
+			return eventbus.Event{}, false
+		}
+	}
+}
+
+func TestAMessageContainingTheInputIsAnswered(t *testing.T) {
+	e, bus, _ := newTestEngine(t)
+	sc, err := Parse("bot-rules", "notepadpp:bot rules.txt", "input \"foo\"\noutput \"bar\"")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Load(sc)
+
+	sub := bus.Subscribe("module.discord.send_request")
+	defer bus.Unsubscribe(sub)
+
+	// The spec's own example: the input is a substring, in the middle of a word.
+	bus.Publish(context.Background(), eventbus.Event{
+		ID: "1", Topic: "module.discord.message_received", Source: "discord",
+		Payload: []byte(`{"channel_id":"123","content":"man go to foobir","author_bot":false}`),
+	})
+
+	evt, ok := waitFor(t, sub, "module.discord.send_request")
+	if !ok {
+		t.Fatal("no reply was published")
+	}
+	var got map[string]any
+	if err := json.Unmarshal(evt.Payload, &got); err != nil {
+		t.Fatalf("reply payload: %v", err)
+	}
+	if got["content"] != "bar" {
+		t.Errorf("content = %v, want bar", got["content"])
+	}
+	// The routing field has to survive, or the reply goes nowhere. This is the
+	// whole reason the reply is built from the inbound payload.
+	if got["channel_id"] != "123" {
+		t.Errorf("channel_id = %v, want 123 — the reply would not be addressed", got["channel_id"])
+	}
+}
+
+// A large Telegram chat id must survive the round trip exactly. Decoding a
+// payload through `any` turns it into a float64 and loses the last digits,
+// which addresses the reply to a chat that does not exist — and it would look
+// like a Telegram problem, not like this.
+func TestALargeChatIDSurvivesTheReply(t *testing.T) {
+	e, bus, _ := newTestEngine(t)
+	sc, _ := Parse("bot-rules", "src", "input \"foo\"\noutput \"bar\"")
+	e.Load(sc)
+
+	sub := bus.Subscribe("module.telegram.send_request")
+	defer bus.Unsubscribe(sub)
+
+	bus.Publish(context.Background(), eventbus.Event{
+		ID: "1", Topic: "module.telegram.message_received", Source: "telegram",
+		Payload: []byte(`{"chat_id":-1001234567890123456,"content":"foo","author_bot":false}`),
+	})
+
+	evt, ok := waitFor(t, sub, "module.telegram.send_request")
+	if !ok {
+		t.Fatal("no reply was published")
+	}
+	if !strings.Contains(string(evt.Payload), `-1001234567890123456`) {
+		t.Errorf("chat id did not survive: %s", evt.Payload)
+	}
+	// Telegram's send_request reads "text"; Discord's reads "content".
+	if !strings.Contains(string(evt.Payload), `"text":"bar"`) {
+		t.Errorf("no text field for Telegram: %s", evt.Payload)
+	}
+}
+
+// A bot's own message must never trigger anything, or two Cores in one channel
+// talk to each other until the rate limit stops them.
+func TestABotsOwnMessageTriggersNothing(t *testing.T) {
+	e, bus, _ := newTestEngine(t)
+	sc, _ := Parse("bot-rules", "src", "input \"foo\"\noutput \"bar\"")
+	e.Load(sc)
+
+	sub := bus.Subscribe("module.discord.send_request")
+	defer bus.Unsubscribe(sub)
+
+	bus.Publish(context.Background(), eventbus.Event{
+		ID: "1", Topic: "module.discord.message_received", Source: "discord",
+		Payload: []byte(`{"channel_id":"1","content":"foo","author_bot":true}`),
+	})
+
+	if evt, ok := waitForBriefly(sub, "module.discord.send_request"); ok {
+		t.Fatalf("a bot's message was answered: %s", evt.Payload)
+	}
+}
+
+func TestCaptureAndGiveRoundTrip(t *testing.T) {
+	e, bus, st := newTestEngine(t)
+	sc, err := Parse("bot-rules", "src",
+		"require \"tag\"\nstore \"quotes\"\ninput \"status\"\noutput \"last: give\"quotes: tag\"\"")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Load(sc)
+
+	sub := bus.Subscribe("module.discord.send_request")
+	defer bus.Unsubscribe(sub)
+
+	bus.Publish(context.Background(), eventbus.Event{
+		ID: "1", Topic: "module.discord.message_received", Source: "discord",
+		Payload: []byte(`{"channel_id":"1","content":"they tagged as pawns","author_bot":false}`),
+	})
+
+	// The capture lands in module_records under scenario.quotes and nowhere
+	// else. Polled, because the engine stores on its own goroutine.
+	var recs []store.Record
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		recs, _ = st.ListRecords(context.Background(), ModuleID, RecordTypePrefix+"quotes", 10)
+		if len(recs) > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("records = %d, want 1", len(recs))
+	}
+	var cr capturedRecord
+	if err := json.Unmarshal(recs[0].Payload, &cr); err != nil {
+		t.Fatal(err)
+	}
+	if cr.Key != "tag" || cr.Value != "they tagged as pawns" {
+		t.Errorf("record = %+v", cr)
+	}
+
+	// And a give reads it back.
+	bus.Publish(context.Background(), eventbus.Event{
+		ID: "2", Topic: "module.discord.message_received", Source: "discord",
+		Payload: []byte(`{"channel_id":"1","content":"status?","author_bot":false}`),
+	})
+	evt, ok := waitFor(t, sub, "module.discord.send_request")
+	if !ok {
+		t.Fatal("no reply to the give")
+	}
+	if !strings.Contains(string(evt.Payload), "they tagged as pawns") {
+		t.Errorf("give did not resolve: %s", evt.Payload)
+	}
+}
+
+// The negative case, and the one that matters most: a give can only name a
+// dataset a store directive created. There is no note that reads a secret, a
+// task, an event or another module's records, because the reader is bound to
+// this package's own module id and record-type prefix.
+func TestGiveCannotReachAnotherModulesRecords(t *testing.T) {
+	e, bus, st := newTestEngine(t)
+
+	// Something else's data, in the same table.
+	if _, err := st.SaveRecord(context.Background(), store.Record{
+		ModuleID: "telegram", RecordType: "credentials",
+		Payload: []byte(`{"key":"tag","value":"SECRET-TELEGRAM-DATA"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SaveRecord(context.Background(), store.Record{
+		ModuleID: ModuleID, RecordType: "credentials", // no scenario. prefix
+		Payload: []byte(`{"key":"tag","value":"SECRET-UNPREFIXED"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sc, err := Parse("bot-rules", "src", "input \"go\"\noutput \"got: give\"credentials: tag\"\"")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Load(sc)
+
+	sub := bus.Subscribe("module.discord.send_request")
+	defer bus.Unsubscribe(sub)
+
+	bus.Publish(context.Background(), eventbus.Event{
+		ID: "1", Topic: "module.discord.message_received", Source: "discord",
+		Payload: []byte(`{"channel_id":"1","content":"go","author_bot":false}`),
+	})
+
+	evt, ok := waitFor(t, sub, "module.discord.send_request")
+	if !ok {
+		t.Fatal("no reply at all — this test needs the reply to happen and be empty of secrets")
+	}
+	if strings.Contains(string(evt.Payload), "SECRET") {
+		t.Fatalf("a give reached data it must not: %s", evt.Payload)
+	}
+}
+
+// A note that stops compiling keeps the version that worked. A typo must not
+// silently switch a bot off.
+func TestABrokenNoteDoesNotUnloadTheWorkingOne(t *testing.T) {
+	e, bus, _ := newTestEngine(t)
+	good, _ := json.Marshal(readResult{Path: "bot rules.txt", Content: "input \"foo\"\noutput \"bar\""})
+	bus.Publish(context.Background(), eventbus.Event{
+		ID: "1", Topic: "module.notepadpp.read_result", Source: "notepadpp", Payload: good,
+	})
+	waitUntil(t, func() bool { return len(e.Scenarios()) == 1 }, "the note to load")
+
+	broken, _ := json.Marshal(readResult{Path: "bot rules.txt", Content: `input "foo"`})
+	bus.Publish(context.Background(), eventbus.Event{
+		ID: "2", Topic: "module.notepadpp.read_result", Source: "notepadpp", Payload: broken,
+	})
+	time.Sleep(100 * time.Millisecond)
+	if got := e.Scenarios(); len(got) != 1 || len(got[0].Replies) != 1 {
+		t.Fatalf("a broken save changed what is loaded: %+v", got)
+	}
+}
+
+// An emptied note removes its scenario — that is how you turn one off.
+func TestAnEmptiedNoteRemovesItsScenario(t *testing.T) {
+	e, bus, _ := newTestEngine(t)
+	good, _ := json.Marshal(readResult{Path: "bot rules.txt", Content: "input \"foo\"\noutput \"bar\""})
+	bus.Publish(context.Background(), eventbus.Event{
+		ID: "1", Topic: "module.notepadpp.read_result", Source: "notepadpp", Payload: good,
+	})
+	waitUntil(t, func() bool { return len(e.Scenarios()) == 1 }, "the note to load")
+
+	empty, _ := json.Marshal(readResult{Path: "bot rules.txt", Content: "just prose now"})
+	bus.Publish(context.Background(), eventbus.Event{
+		ID: "2", Topic: "module.notepadpp.read_result", Source: "notepadpp", Payload: empty,
+	})
+	waitUntil(t, func() bool { return len(e.Scenarios()) == 0 }, "the scenario to be removed")
+}
+
+func TestGiveOutputIsCapped(t *testing.T) {
+	long := make([]string, MaxGiveRecords+5)
+	for i := range long {
+		long[i] = "value"
+	}
+	got := join(long)
+	if !strings.Contains(got, "(5 more)") {
+		t.Errorf("record cap not applied: %q", got)
+	}
+	if n := len(join([]string{strings.Repeat("x", MaxGiveChars*2)})); n > MaxGiveChars+32 {
+		t.Errorf("character cap not applied: %d chars", n)
+	}
+}
+
+// quiet keeps the engine's own warnings out of the test output; every test
+// here asserts on behaviour, and two of them provoke a log line on purpose.
+func quiet() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+// waitForBriefly is waitFor's negative form: it asserts nothing arrives, so it
+// waits a short fixed time rather than a long one.
+func waitForBriefly(sub eventbus.Subscription, topic string) (eventbus.Event, bool) {
+	for {
+		select {
+		case evt, ok := <-sub.C():
+			if !ok {
+				return eventbus.Event{}, false
+			}
+			if evt.Topic == topic {
+				return evt, true
+			}
+		case <-time.After(250 * time.Millisecond):
+			return eventbus.Event{}, false
+		}
+	}
+}
+
+func waitUntil(t *testing.T, cond func() bool, what string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}

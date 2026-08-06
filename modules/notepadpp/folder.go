@@ -262,6 +262,36 @@ func (f *folder) writeFile(rel, content string) (string, error) {
 	return abs, nil
 }
 
+// readFile returns the whole contents of one file in the watched folder.
+//
+// The size ceiling is maxHashBytes, the same one hashFile uses, and it refuses
+// rather than truncates: a truncated file forwarded to another module's
+// write_request would be a silent, partial overwrite of the user's data, which
+// is the failure mode this whole change exists to remove. The caller reports
+// the error on read_result.
+func (f *folder) readFile(rel string) (string, error) {
+	abs, err := f.resolve(rel)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%q is not a regular file", rel)
+	}
+	if info.Size() > maxHashBytes {
+		return "", fmt.Errorf("%q is %d bytes, over the %d-byte limit for putting a file's "+
+			"contents on the bus", rel, info.Size(), maxHashBytes)
+	}
+	b, err := os.ReadFile(abs)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
 // modeFor is the permission a written file ends up with: whatever the existing
 // file had, or newFileMode when there is no existing file.
 func modeFor(abs string) os.FileMode {

@@ -18,6 +18,20 @@ var (
 	// folder. This module subscribes to it; anything on the bus may publish it.
 	// Payload is a JSON writeRequest.
 	topicWriteRequest = "module." + moduleID + ".write_request"
+
+	// topicReadRequest asks for the contents of one file in the watched
+	// folder. This module subscribes to it; anything on the bus may publish it.
+	// Payload is a JSON readRequest.
+	//
+	// It exists because file_changed announces that a file changed and cannot
+	// say what is in it — a size and a hash, deliberately, so that saving a
+	// large file does not put its bytes on the bus and into the event store for
+	// every subscriber. Something that wants the contents has to ask, and this
+	// is the asking. docs/SCENARIO_SPEC.md §5.
+	topicReadRequest = "module." + moduleID + ".read_request"
+
+	// topicReadResult answers one read_request. Payload is a JSON readResult.
+	topicReadResult = "module." + moduleID + ".read_result"
 )
 
 // The four kinds of change this module reports. They are the filesystem's
@@ -108,9 +122,80 @@ func parseWriteRequest(payload []byte) (writeRequest, error) {
 	if err := json.Unmarshal(payload, &req); err != nil {
 		return writeRequest{}, fmt.Errorf("write request: invalid JSON: %w", err)
 	}
+	// An *absent* content field is refused; an empty one is honoured. The
+	// distinction is the whole point, and it is not pedantry: file_changed
+	// carries {path, op, size, hash} and no content, so a rule wired straight
+	// from it to this topic used to arrive here, unmarshal cleanly, and write an
+	// empty file over the user's data with nothing logged anywhere. An empty
+	// file is a legitimate thing to ask for and a missing field is not a way to
+	// ask for one. docs/SCENARIO_AUDIT.md §2.1.
+	var probe struct {
+		Content *string `json:"content"`
+	}
+	if err := json.Unmarshal(payload, &probe); err != nil || probe.Content == nil {
+		return writeRequest{}, errors.New("write request: content is required; a payload " +
+			"with no content field would silently write an empty file (did a rule forward a " +
+			"file_changed or note_changed event here? those carry a hash, not the contents — " +
+			"ask for them with a read_request first)")
+	}
 	clean, err := cleanRelPath(req.Path)
 	if err != nil {
 		return writeRequest{}, fmt.Errorf("write request: %w", err)
+	}
+	req.Path = clean
+	return req, nil
+}
+
+// readRequest is the JSON payload of a topicReadRequest event: ask for one
+// file's contents.
+//
+//	{"path": "notes/handoff.txt"}
+//
+// Unknown fields are ignored, which is what lets a file_changed payload be
+// forwarded here unchanged — it carries path plus op, size and hash, and this
+// needs only the path. That is deliberate: it means the announce-then-read
+// chain is two plain republishes and needs nothing that can build a payload.
+type readRequest struct {
+	Path string `json:"path"`
+}
+
+// readResult is the JSON payload of a topicReadResult event.
+//
+//	{"path": "notes/handoff.txt", "content": "hello\n", "event_id": "9f8…"}
+//	{"path": "gone.txt", "event_id": "9f8…", "error": "open …: no such file"}
+//
+// The field names are writeRequest's on purpose: a read_result forwarded
+// unchanged to another module's write_request is the file-copy hop, with no
+// payload building anywhere in it. Renaming either half breaks that, which is
+// what scenario-test.sh step 9 exists to notice.
+type readResult struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+	// EventID echoes the id of the read_request this answers, which is the
+	// correlation convention proto/README.md states and workflows.Step expects.
+	EventID string `json:"event_id,omitempty"`
+	// Error is non-empty when the file could not be read; Content is then
+	// empty. It is reported rather than swallowed so that a consumer can tell
+	// "empty file" from "no file", and it is a field rather than a silence
+	// because silence is what made the original defect invisible.
+	Error string `json:"error,omitempty"`
+}
+
+// parseReadRequest decodes and validates one read request, returning the path
+// in its cleaned folder-relative form. It refuses exactly what parseWriteRequest
+// refuses — the containment rules are about which files this module may touch,
+// and reading the wrong one is a disclosure where writing it is a corruption.
+func parseReadRequest(payload []byte) (readRequest, error) {
+	if len(payload) == 0 {
+		return readRequest{}, errors.New("read request: payload is empty")
+	}
+	var req readRequest
+	if err := json.Unmarshal(payload, &req); err != nil {
+		return readRequest{}, fmt.Errorf("read request: invalid JSON: %w", err)
+	}
+	clean, err := cleanRelPath(req.Path)
+	if err != nil {
+		return readRequest{}, fmt.Errorf("read request: %w", err)
 	}
 	req.Path = clean
 	return req, nil

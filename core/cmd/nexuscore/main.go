@@ -30,6 +30,7 @@ import (
 	"nexuscore/core/internal/module/echomodule"
 	"nexuscore/core/internal/module/grpcmodule"
 	"nexuscore/core/internal/rules"
+	"nexuscore/core/internal/scenario"
 	"nexuscore/core/internal/scheduler"
 	"nexuscore/core/internal/secrets"
 	"nexuscore/core/internal/store"
@@ -291,6 +292,27 @@ func run(logger *slog.Logger) error {
 		// shutting down" is a better record than a timeout that implies the
 		// module was broken.
 		defer workflowEngine.Close()
+	}
+
+	// The scenario engine is the fourth orchestration component and the only
+	// one that builds a payload — see core/internal/scenario for why that does
+	// not reopen what the other three closed. It takes the store as a
+	// store.RecordStore (captures) and as an EventSaver (the replies it
+	// publishes), both of which every backend already satisfies, so unlike the
+	// three above it needs no migration of its own: a capture is a
+	// module_records row, which has existed since 0002.
+	if cfg.ScenarioEnabled {
+		scenarioEngine, err := scenario.New(scenario.Config{
+			Bus:                 bus,
+			Records:             st,
+			Events:              st,
+			MaxRepliesPerMinute: cfg.ScenarioMaxRepliesPerMinute,
+			Logger:              logger,
+		})
+		if err != nil {
+			return fmt.Errorf("starting the scenario engine: %w", err)
+		}
+		defer scenarioEngine.Close()
 	}
 
 	// Task reporting is the one component here with no switch, and that is a

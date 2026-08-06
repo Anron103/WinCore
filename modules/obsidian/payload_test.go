@@ -50,6 +50,66 @@ func TestParseWriteRequestAcceptsAndCleans(t *testing.T) {
 	}
 }
 
+// A payload with **no** content field is refused, and the note_changed payload
+// is the one that matters: a rule forwarding note_changed — or Notepad++'s
+// file_changed, which has the same shape — straight to write_request used to
+// unmarshal cleanly here and write an empty note over the user's data,
+// silently. docs/SCENARIO_AUDIT.md §2.1.
+func TestParseWriteRequestRefusesAbsentContent(t *testing.T) {
+	changed, err := json.Marshal(noteChanged{Path: "note.md", Op: opModified, Size: 12, Hash: "abc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, payload string }{
+		{"a forwarded note_changed", string(changed)},
+		{"path only", `{"path":"note.md"}`},
+		{"content explicitly null", `{"path":"note.md","content":null}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseWriteRequest([]byte(tc.payload)); err == nil {
+				t.Fatal("accepted a request with no content; it would have written an empty note")
+			}
+		})
+	}
+}
+
+// The copy hop — read one note, write its contents somewhere else — is two
+// plain republishes with no payload building anywhere, and that only works
+// because readResult spells its fields the way writeRequest reads them. This is
+// the check that fails if either side is renamed. It is also what makes the
+// cross-module case work: Notepad++'s read_result is this struct's shape, so it
+// is a valid write_request here without translation.
+func TestReadResultIsAcceptedAsAWriteRequest(t *testing.T) {
+	out, err := json.Marshal(readResult{Path: "inbox/handoff.md", Content: "hello world\n", EventID: "9f8"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := parseWriteRequest(out)
+	if err != nil {
+		t.Fatalf("a read_result is not usable as a write_request: %v", err)
+	}
+	if req.Path != "inbox/handoff.md" || req.Content != "hello world\n" {
+		t.Errorf("round trip lost data: path=%q content=%q", req.Path, req.Content)
+	}
+}
+
+// And the first half of that chain: a note_changed payload is a usable
+// read_request as it stands, which is what lets "something changed" become
+// "fetch it" without anything in between that can build a payload.
+func TestNoteChangedIsAcceptedAsAReadRequest(t *testing.T) {
+	changed, err := json.Marshal(noteChanged{Path: "inbox/handoff.md", Op: opCreated, Size: 12, Hash: "abc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := parseReadRequest(changed)
+	if err != nil {
+		t.Fatalf("a note_changed is not usable as a read_request: %v", err)
+	}
+	if req.Path != "inbox/handoff.md" {
+		t.Errorf("path = %q", req.Path)
+	}
+}
+
 // The vault holds user data, so a request that could name a file outside it —
 // or a file the publisher did not mean — is refused before anything is written.
 func TestParseWriteRequestRefusesUnsafePaths(t *testing.T) {
