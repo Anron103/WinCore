@@ -10,6 +10,25 @@ nothing here is a defect report, which is `KNOWN_BUGS.md`.
 > and these five had already stopped listing `FIXING.md`, `FIXED_BUGS.md` and
 > `MANUAL_TESTS.md`.
 
+> **Before you decide this file is bloated and cut it: that has been measured
+> twice, and both assumptions were wrong.**
+>
+> The first was "ROADMAP duplicates `KNOWN_BUGS.md`'s worklist". It does not.
+> Its "Act on these" sections cite **five** KB numbers in total — KB-1, KB-2,
+> KB-3, KB-8, KB-9 — and three of those were already closed. The other ~875
+> lines are forward-looking design work with **no register entry at all**.
+> Deleting on the redundancy assumption would have destroyed the only copy.
+>
+> The second was "seven repeated headings should be collapsed". They are not
+> repeated at the same level: each sits under its own `# Part N`, so the nesting
+> was already right. What was actually wrong was that `## Act on these` carried
+> no part name, which made an outline view useless — fixed by renaming, in 14
+> lines.
+>
+> **This file is long because there are eight plans and eighty real items, not
+> because it is badly structured.** Length was never the defect. If you are here
+> to shorten it, measure what cites what first.
+
 Merged from `PLAN_BDEFGH_MERGE.md` (the module/gRPC lineage: Plans B, D, E, F,
 G, H), `PLAN_C_MERGE.md` (the web dashboard, which is independent of that
 lineage), `PLAN_I_MERGE.md` (the rule engine), `PLAN_J_MERGE.md` (the

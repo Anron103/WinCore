@@ -2,8 +2,11 @@ package module
 
 import (
 	"context"
+	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // The first test in this package. docs/ORDER_OF_WORK.md's open observations
@@ -106,6 +109,76 @@ func TestStopAllDoesNotRaceWithStart(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+// Two concurrent Starts must not both reach the module.
+//
+// Start's comment has always said it "claims the start before releasing the
+// lock, so two concurrent Starts cannot both get past the guard" — but the
+// claim it wrote was StatusRegistered, which is the status every module begins
+// life in, and the guard refuses only running and unhealthy. So the claim
+// claimed nothing: both callers passed, both spawned a process, and each
+// overwrote the other's references. That is KB-4's failure mode, which the file
+// itself records as having no recovery short of restarting Core, and it is
+// reachable from two POST /api/v1/modules/{name}/start requests.
+//
+// StatusStarting is a claim the guard refuses, which is what makes the comment
+// true. Verified by putting StatusRegistered back and watching starts == 2.
+func TestTwoConcurrentStartsOnlyOneWins(t *testing.T) {
+	mgr := NewManager(Deps{})
+	mod := &countingModule{release: make(chan struct{})}
+	if err := mgr.Register(mod); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i := range errs {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			errs[i] = mgr.Start(context.Background(), mod.Name())
+		}(i)
+	}
+	// Both goroutines are now inside or about to enter Start. Releasing only
+	// after a beat means the loser meets the claim rather than a finished start.
+	time.Sleep(50 * time.Millisecond)
+	close(mod.release)
+	wg.Wait()
+
+	if n := mod.starts.Load(); n != 1 {
+		t.Errorf("the module was started %d times, want 1; each start spawns a process "+
+			"and overwrites the other's references (KB-4)", n)
+	}
+	refused := 0
+	for _, err := range errs {
+		if errors.Is(err, ErrAlreadyRunning) {
+			refused++
+		}
+	}
+	if refused != 1 {
+		t.Errorf("%d of 2 Starts were refused with ErrAlreadyRunning, want 1: %v", refused, errs)
+	}
+}
+
+// countingModule records how many times Start actually reached the module,
+// which is the number the guard is supposed to hold at one.
+type countingModule struct {
+	release chan struct{}
+	starts  atomic.Int32
+}
+
+func (m *countingModule) Name() string { return "counted" }
+
+func (m *countingModule) Start(ctx context.Context, _ Deps) error {
+	m.starts.Add(1)
+	select {
+	case <-m.release:
+	case <-ctx.Done():
+	}
+	return nil
+}
+
+func (m *countingModule) Stop(context.Context) error { return nil }
 
 // And the consequence, stated as its own check: a module that was started must
 // be stopped. This is the assertion that fails if the flag is ever read from a

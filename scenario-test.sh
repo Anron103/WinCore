@@ -72,6 +72,34 @@ AUTH="Authorization: Bearer $TOKEN"
 PORT=8340
 BASE="http://127.0.0.1:$PORT"
 
+# Every port this run will bind, checked before anything is built or started.
+#
+# Without this the harness has the failure mode MANUAL_TESTS §5.3 describes for
+# the web mock: a Core left behind by an earlier run still answers /healthz on
+# 8340, step 1 polls it, gets 200, and reports "Core came up" — then every
+# assertion afterwards runs against a Core with different configuration and
+# different modules. The output is a scatter of unrelated failures with nothing
+# naming the cause. Observed once as 33 passed / 5 failed on a tree that gives
+# 42 / 0, which is the worst kind of result: not reproducible, and not the code.
+#
+# curl exits 7 for "could not connect". Anything else means something answered,
+# and something answering here is never this run.
+busy=""
+for off in 0 1 2 3 4 5 6; do
+  p=$((PORT+off))
+  curl -s -o /dev/null -m 2 "http://127.0.0.1:$p/" 2>/dev/null
+  [ $? -ne 7 ] && busy="$busy $p"
+done
+if [ -n "$busy" ]; then
+  echo "scenario-test: these ports are already in use:$busy" >&2
+  echo "  This run needs $PORT-$((PORT+6)) to itself. Something is listening — almost" >&2
+  echo "  always a Core left behind by an interrupted run of this script." >&2
+  echo "  Unix:    pkill -f nexuscore" >&2
+  echo "  Windows: Stop-Process -Name nexuscore,notepadpp,obsidian,ping -ErrorAction SilentlyContinue" >&2
+  echo "  Running anyway would test whatever holds the port, not this tree." >&2
+  exit 2
+fi
+
 step "0. build"
 if go build -o "$BIN/nexuscore$EXE" nexuscore/core/cmd/nexuscore 2>"$WORK/build.log" \
    && go build -o "$BIN/ping$EXE" nexuscore/modules/ping 2>>"$WORK/build.log"; then
@@ -817,10 +845,10 @@ else
   mods=""
   for _ in $(seq 1 40); do
     mods="$(curl -s -m 5 -H "$AUTH" "$OBASE/api/v1/modules")"
-    echo "$mods" | grep -q '"status":"registered"' || break
+    echo "$mods" | grep -qE '"status":"(registered|starting)"' || break
     sleep 0.5
   done
-  if echo "$mods" | grep -q '"status":"registered"'; then
+  if echo "$mods" | grep -qE '"status":"(registered|starting)"'; then
     bad "a module never left 'registered' — Start was still running after 20s" "$mods"
   fi
   running="$(echo "$mods" | grep -o '"status":"running"' | wc -l | tr -d ' ')"

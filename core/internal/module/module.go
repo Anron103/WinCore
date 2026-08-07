@@ -81,6 +81,19 @@ const (
 	StatusStopped    Status = "stopped"
 	StatusFailed     Status = "failed"
 
+	// StatusStarting is "Start has been claimed and has not returned yet".
+	//
+	// It does two jobs, and the second is why it exists. Start's guard refuses
+	// it, which is what makes claiming a start *actually* exclusive — the claim
+	// used to be written as StatusRegistered, the status every module begins
+	// life in, so the guard let a second concurrent Start straight through.
+	// And it is readable: `registered` meant both "never asked to start" and
+	// "starting right now", so GET /api/v1/modules could not distinguish a
+	// module nobody had started from one that was three seconds into a slow
+	// spawn. Spawning a process and dialling gRPC is slow enough on Windows for
+	// that window to be the one an operator sees.
+	StatusStarting Status = "starting"
+
 	// StatusUnhealthy is "started, still running, and not working" — the
 	// module's own HealthCheck says no. It is deliberately distinct from
 	// StatusFailed (never got going) and from StatusRunning (Start returned
@@ -264,7 +277,7 @@ func (m *Manager) Start(ctx context.Context, name string) error {
 		m.mu.Unlock()
 		return fmt.Errorf("module: %q is not registered", name)
 	}
-	if e.status == StatusRunning || e.status == StatusUnhealthy {
+	if e.status == StatusRunning || e.status == StatusUnhealthy || e.status == StatusStarting {
 		// The status is copied before the unlock, not read after it while
 		// formatting. StopAll writes e.status under this same mutex, so reading
 		// it here unlocked is a data race — and `Status` is a string, whose
@@ -272,11 +285,28 @@ func (m *Manager) Start(ctx context.Context, name string) error {
 		// message. Found by the first test this package ever had.
 		was := e.status
 		m.mu.Unlock()
-		return fmt.Errorf("%w: %q is already %s; stop it first", ErrAlreadyRunning, name, was)
+		hint := "; stop it first"
+		if was == StatusStarting {
+			hint = "; wait for it to finish"
+		}
+		return fmt.Errorf("%w: %q is already %s%s", ErrAlreadyRunning, name, was, hint)
 	}
 	// Claim the start before releasing the lock, so two concurrent Starts
 	// cannot both get past the guard.
-	e.status = StatusRegistered
+	//
+	// This used to write StatusRegistered, which is the status a module *starts
+	// life in* — so the guard above, which refuses only running and unhealthy,
+	// let a second Start straight through and the comment described a protection
+	// the code did not provide. Two Starts then both spawned a process and both
+	// overwrote the references to the other: KB-4's failure mode, which had no
+	// recovery short of restarting Core.
+	//
+	// StatusStarting is a real claim because the guard refuses it. It also
+	// closes an observability gap that cost a Windows run: `registered` meant
+	// both "never started" and "starting right now", so an operator reading
+	// GET /api/v1/modules during a slow start could not tell a module that had
+	// not been asked to start from one that was busy doing it.
+	e.status = StatusStarting
 	e.started = true
 	m.mu.Unlock()
 
