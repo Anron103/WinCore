@@ -29,6 +29,7 @@ for and how you know it is done.
 | [B4](#block-b4--the-injection-surface-http--web--api-done) | Scenarios over HTTP; the panel deferred, deliberately | Anyone | **API done**, panel deferred |
 | [B5](#block-b5--the-capture-written-back-into-the-note--done) | The `{ … }` the plan draws | Anyone | **done** |
 | [B6](#block-b6--run-it-for-real) | Live bots, real folders, one machine | **You.** Needs 0 + 2 | **next** |
+| [B8](#block-b8--one-bot-many-conversations-separate-memory) | Per-conversation capture memory | **You.** Needs B6 | after B6 |
 | [B7](#block-b7--the-second-node) | PC + server split | **You.** Needs B6 | last |
 | [A4](#track-a-phase-4--the-defect-register) | 30 live entries (KB-9 closed; KB-8 and KB-20 part-closed; KB-53 new) | Anyone | parallel |
 | [A5](#track-a-phase-5--roadmap-design-work) | 80 design items | After A4 | parallel |
@@ -106,11 +107,12 @@ boot, so a `memstore` Core answers `give` with nothing after each restart.
 
 ## Phase 3 — manual verification, only a human can do these
 
-[MANUAL_TESTS.md](MANUAL_TESTS.md) has eight procedures. **This order**, because
+[MANUAL_TESTS.md](MANUAL_TESTS.md) has nine procedures, and its §0 states the
+terminal each one runs in and what to kill between them. **This order**, because
 of dependencies:
 
 ```
-2 → 1 → 7 → 6      then    3 → 4 → 5 → 8      (last four in any order)
+2 → 1 → 7 → 6 → 8      then    3 → 4 → 5      then 9
 ```
 
 - **§2 Docker** first, because it is the easiest way to satisfy §1. Destructive:
@@ -119,11 +121,16 @@ of dependencies:
 - **§7 restart recovery** — read check 4 carefully. An interrupted workflow run
   must come back `failed`; `running` is a row that will never change again.
 - **§6 two-node replication** needs two databases on `wal_level = logical`.
-- **§3 Windows** is the only way KB-7 moves off PARTLY FIXED.
+- **§3 Windows** is the only thing that ever verifies KB-7's job-object half, and
+  it is what moved that entry to FIXED. Re-run it after any change to
+  `reap_windows.go`; nothing automated can.
 - **§4 live APIs** spends money on the AI half.
 - **§5 dashboard** — the sixth item matters most: kill the mock and confirm the
   UI says *disconnected* rather than freezing quietly.
-- **§8** drives rules, schedules, tasks and workflows by hand over HTTP.
+- **§8** drives rules, schedules, tasks and workflows by hand — rules and
+  workflows over HTTP, schedules and tasks with SQL because those two have no
+  API.
+- **§9 is B6**, and runs last: it needs §1 and §4 to have passed.
 
 Three of the eight take `ALLOW_DESTROY`, `NEXUSCORE_DATABASE_URL` or live tokens
 and **refuse with exit 2** if they are missing. A refusal is not a failure.
@@ -372,6 +379,63 @@ Everything it needs — a Windows host, two bot tokens, a database, the real
 editors — is phase 0, which is yours. What has been done for it is the
 preflight above and the runbook it prints.
 
+## Block B8 — one bot, many conversations, separate memory
+
+**What is already true, and was not obvious.** Nothing configures a channel or
+a chat at runtime. `NEXUSCORE_DISCORD_TEST_CHANNEL_ID` and
+`NEXUSCORE_TELEGRAM_TEST_CHAT_ID` are read by `discordcheck` and
+`telegramcheck` and by nothing else — grep the two modules and there is no
+runtime equivalent. The engine answers by taking the **inbound payload and
+replacing its content**, so the routing field the platform cares about is
+already in the message being answered.
+
+That means **one bot already serves any number of users, channels and groups,
+with no configuration and nothing to rewire.** Add the bot to a second server
+and it answers there too. There is no initial chat to fetch.
+
+**What is missing is memory, and only memory.** A capture files a
+`capturedRecord{key, value, source, author, at}` under
+`record_type = scenario.<dataset>`, and `give` reads the dataset. Neither
+carries a conversation. So two channels share one `quotes`, and a `give` in one
+channel can read what somebody said in another. That is a disclosure across
+conversations, and it is currently **an unstated property rather than a
+decision** — SCENARIO_SPEC §2.2 now states it.
+
+**Why it is not a one-line fix, and what the collision is.** Keying memory by
+conversation means identifying the conversation, and Core is deliberately
+forbidden from knowing that Discord routes on `channel_id` and Telegram on
+`chat_id` — that ignorance is the reason the reply mechanism is shaped the way
+it is (SCENARIO_AUDIT §3.5). Teaching the engine those two field names to get
+per-chat memory would undo the one decision that keeps it platform-agnostic.
+
+**The third option: the module supplies the key.** Each chat module already
+knows its own routing field. Have `message_received` carry an additional
+`conversation_id` — a string, opaque to Core, whose *meaning* is the module's
+and whose *name* is shared. Core learns one agreed key and still never learns
+which platform field produced it. It is `modulekit`'s shape again: one
+vocabulary, module-specific meaning, and the knowledge stays where it already
+lives.
+
+Then:
+
+- `capturedRecord` gains `conversation`, filled from that field when present.
+- `give` filters to the current conversation **by default**, because the
+  surprising direction is the one that leaks.
+- A note that wants the shared view asks for it — one new selector, not a new
+  directive. `give"quotes: tag @all"` or similar; the grammar stays five
+  directives wide.
+- A record written before this exists has no conversation and must remain
+  readable, or the upgrade silently empties everybody's datasets.
+
+**Why here.** It needs B6 first. Every part of it is about behaviour across two
+real conversations, and until a real bot is in two real channels there is
+nothing to observe — the harness simulates one webhook and would happily pass a
+wrong answer.
+
+**Done when** two Discord channels capture into the same dataset name and a
+`give` in one returns only its own, with the shared view still reachable and
+pre-existing records still readable.
+
 ## Block B7 — the second node
 
 **What.** The PC + Linux server split: folder modules on Windows, bots on the
@@ -477,11 +541,15 @@ an entry `defectcheck` cannot provoke would weaken it.
   sandbox cannot delete files on the mounted folder. **It is expected to pass on
   Windows.** Step 19 of `autotest.sh` is the only red line in an otherwise green
   suite, and this is why.
-- **Repo hygiene, still open.** Five `*.go.<digits>` files (Go's failed-atomic-
-  write leftovers — full stale copies of live sources that answer every grep),
-  four `bin/*.exe`, two built binaries in `modules/discord/`, and
-  `tmp-watch/mail.txt` are **committed**. Delete them; add `*.go.[0-9]*`,
-  `/bin/`, `/tmp-watch/` to `.gitignore`.
+- **Repo hygiene, still open — and smaller than this entry used to claim.**
+  Counted with `git ls-files`, not from memory: **five** `*.go.<digits>` files
+  (Go's failed-atomic-write leftovers — full stale copies of live sources that
+  answer every grep), **two** built binaries in `modules/discord/`, and
+  `tmp-watch/mail.txt`. Seven files. The `four bin/*.exe` this entry used to
+  name are **already untracked**; `git ls-files bin/` is empty.
+  `.gitignore` now covers all of them, which does **not** untrack them —
+  `git rm --cached` does, and [MANUAL_TESTS.md](MANUAL_TESTS.md)'s blocked-work
+  table carries the exact command.
 - **`core/internal/module` (the `Manager`) has no tests at all.** It is the
   process supervisor for every module in the scenario.
 - **A lock naming a recycled pid no longer refuses the boot forever.**
@@ -514,8 +582,9 @@ an entry `defectcheck` cannot provoke would weaken it.
 - **Phases 1–3 are shared.** After that, pick a track and finish the block.
 - **Track B is B6 next, and B6 is yours.** B1, B2, B3, B4's API and B5 have all
   shipped and are held by `scenario-test.sh`. B4's panel is deferred with a
-  reason. Everything left is deployment — real bots, real folders, a Windows box
-  — which needs phase 0 and cannot be done from a test harness.
+  reason. Everything left needs real bots, real folders and a Windows box: B6 is
+  the deployment, B8 (per-conversation memory) and B7 (the second node) both
+  wait on it because neither can be observed against one simulated webhook.
 - **Track A phase 4 before phase 5**, and KB-20 first within it.
 - **Phase 3 is still the only place the remaining truth lives.** A green suite
   skips nine register entries, both live API halves, all of replication, and

@@ -114,6 +114,15 @@ Adjusted, and why:
 - **The primary key is not unique.** Many messages match one `require`. `key` is
   what you select on; the row's `id` and `created_at` order them. A "primary
   key" that silently overwrote yesterday's capture would lose data.
+- **A dataset is shared by every conversation the bot is in.** A capture records
+  `key`, `value`, `source` (the module id) and `author` — **not** which channel
+  or chat it came from. So a `give` in one Discord channel returns what was said
+  in another, and a bot in two groups pools their memory. Replying is already
+  per-conversation and needs no configuration: the answer is the inbound payload
+  with its content replaced, so it goes back where the message came from. It is
+  **memory** that is global, and it is stated here rather than discovered.
+  `ORDER_OF_WORK.md` B8 is the fix, and it is deferred until B6 because it
+  cannot be observed against a single simulated webhook.
 - **The append to the note is one line per capture, indented, under the
   directive.** It is the module's own write path (`write_request`), so KB-9's
   ownership guard applies — see §6.

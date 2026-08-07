@@ -265,8 +265,14 @@ func (m *Manager) Start(ctx context.Context, name string) error {
 		return fmt.Errorf("module: %q is not registered", name)
 	}
 	if e.status == StatusRunning || e.status == StatusUnhealthy {
+		// The status is copied before the unlock, not read after it while
+		// formatting. StopAll writes e.status under this same mutex, so reading
+		// it here unlocked is a data race — and `Status` is a string, whose
+		// header is two words: a torn read is a crash, not a wrong word in a
+		// message. Found by the first test this package ever had.
+		was := e.status
 		m.mu.Unlock()
-		return fmt.Errorf("%w: %q is already %s; stop it first", ErrAlreadyRunning, name, e.status)
+		return fmt.Errorf("%w: %q is already %s; stop it first", ErrAlreadyRunning, name, was)
 	}
 	// Claim the start before releasing the lock, so two concurrent Starts
 	// cannot both get past the guard.
@@ -338,13 +344,22 @@ func (m *Manager) StopAll(ctx context.Context) error {
 	for i := len(order) - 1; i >= 0; i-- {
 		name := order[i]
 
+		// `started` is copied **inside** the lock, the way Stop does it three
+		// functions up. Reading e.started after the RUnlock is a data race
+		// against Start, which writes it under m.mu — and the losing outcome is
+		// not a garbled bool but a *skipped stop*: a module whose Start had just
+		// finished reads as not-started, StopAll walks past it, and the process
+		// is left running with Core gone. That is KB-7's symptom arriving by a
+		// route KB-7's fix cannot cover, because the job object is only closed
+		// when Core exits and this is Core deciding not to stop something first.
 		m.mu.RLock()
 		e, ok := m.entries[name]
+		started := ok && e.started
 		m.mu.RUnlock()
 		// Same rule as Stop: anything that was started gets stopped, even if
 		// its recorded status says it failed — that is the case where a
 		// process is most likely to have been left behind.
-		if !ok || !e.started {
+		if !started {
 			continue
 		}
 

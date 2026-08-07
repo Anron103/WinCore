@@ -460,13 +460,21 @@ NOTE
     else
       # The payload is what matters: "bar" (built by the engine, present in no
       # inbound event) and the routing field carried through from the message.
-      body="$(fapi "$FBASE/api/v1/events?limit=100" \
-              | tr '{' '\n' | grep 'send_request' | head -1 \
+      # Match on the payload with every space removed. What is being asserted is
+      # that the reply *says* bar and *is addressed* to c1 — not how many spaces
+      # a serialiser put after a colon. A Windows run produced
+      # `{"text": "bar", "content": "bar", ...}` here and failed a check the
+      # product had passed, which is the check being wrong about its own subject.
+      raw="$(fapi "$FBASE/api/v1/events?limit=100")"
+      body="$(echo "$raw" | tr '{' '\n' | grep 'send_request' | head -1 \
               | sed -n 's/.*"payload":"\([^"]*\)".*/\1/p' | base64 -d 2>/dev/null)"
-      if echo "$body" | grep -q '"content":"bar"' && echo "$body" | grep -q '"channel_id":"c1"'; then
+      flat="$(printf '%s' "$body" | tr -d ' \n\t')"
+      if echo "$flat" | grep -q '"content":"bar"' && echo "$flat" | grep -q '"channel_id":"c1"'; then
         ok "the answer says what the note said, addressed back to where the message came from"
       else
-        bad "the answer is wrong" "payload was: ${body:-<undecodable>}"
+        bad "the answer is wrong" "decoded payload: ${body:-<undecodable>}
+        If that payload looks right, the extraction picked the wrong event. Every
+        send_request the Core has: $(echo "$raw" | tr '{' '\n' | grep -c 'send_request')"
       fi
     fi
 
@@ -562,19 +570,41 @@ if [ "$loaded" = yes ]; then
   # Stopping the step-9/10 Core, and *confirming* it stopped.
   #
   # `kill $!` is not reliable everywhere: on Windows under Git Bash/MSYS, `$!`
-  # is the shell's job pid and not the Win32 pid Go reports — step 6 documents
-  # the same trap. If the old Core survives, its notepadpp instance keeps
-  # watching the same folder as the new one's, and the failure that produces
-  # ("the restarted Core did not pick the note back up") points at the scenario
-  # engine, which is innocent. So the port is polled until it stops answering,
-  # and a Core that will not die is reported as itself.
+  # is the shell's job pid and not the Win32 pid Go reports — that is KB-48, and
+  # step 6 already fixed it *there* by reading the pid out of the lock file.
+  # This kill had the same defect and did not, so on Windows the old Core
+  # survived, its notepadpp went on watching $NOTES beside the new one's, and
+  # every step after this ran with two watchers on one folder — which is KB-9,
+  # the exact state this suite exists to make impossible.
+  #
+  # So: kill the pid Core recorded about *itself*, then escalate, then **fail**.
+  # `down` used to be computed and only ever quoted in another check's failure
+  # message; a Core that would not die carried on into steps 13-15 silently.
   kill "$FOLDER_CORE_PID" 2>/dev/null; wait "$FOLDER_CORE_PID" 2>/dev/null
+  lock_pid="$(sed -n 's/.*"pid"[: ]*\([0-9]*\).*/\1/p' "$WORK/folders.lock" 2>/dev/null | head -1)"
+  [ -n "$lock_pid" ] && kill "$lock_pid" 2>/dev/null
   down=no
   for _ in $(seq 1 20); do
     [ "$(curl -s -o /dev/null -m 2 -w '%{http_code}' "$FBASE/healthz" 2>/dev/null)" = "200" ] || { down=yes; break; }
     sleep 0.5
   done
+  if [ "$down" != yes ] && [ -n "$lock_pid" ]; then
+    kill -9 "$lock_pid" 2>/dev/null
+    for _ in $(seq 1 10); do
+      [ "$(curl -s -o /dev/null -m 2 -w '%{http_code}' "$FBASE/healthz" 2>/dev/null)" = "200" ] || { down=yes; break; }
+      sleep 0.5
+    done
+  fi
   FOLDER_CORE_PID=""
+  if [ "$down" = yes ]; then
+    ok "the step-9/10 Core stopped, so only one module watches the folder"
+  else
+    bad "the step-9/10 Core is still answering on $FBASE" \
+        "Two notepadpp instances now watch $NOTES. Every save is published twice, each
+        announces the other's writes, and steps 13-15 are running in that state —
+        their results cannot be trusted and the counts they assert will be multiples.
+        Lock file pid: ${lock_pid:-<unreadable>}. Kill it by hand before reading anything below."
+  fi
   RPORT=$((PORT+5)); RBASE="http://127.0.0.1:$RPORT"
   NEXUSCORE_LISTEN_ADDR="127.0.0.1:$RPORT" \
   NEXUSCORE_ADMIN_TOKEN="$TOKEN" \
@@ -715,14 +745,19 @@ if [ "$reloaded" = yes ]; then
       -H 'Content-Type: application/json' -d "$msg" "$RBASE/api/v1/webhooks/msg"
   answered=no
   for _ in $(seq 1 20); do
+    # Whitespace-stripped, for the reason step 10 explains: the assertion is
+    # about what the reply says, not about how it was spaced.
     body="$(curl -s -m 5 -H "$AUTH" "$RBASE/api/v1/events?limit=100" \
             | tr '{' '\n' | grep 'send_request' \
-            | sed -n 's/.*"payload":"\([^"]*\)".*/\1/p' | base64 -d 2>/dev/null)"
+            | sed -n 's/.*"payload":"\([^"]*\)".*/\1/p' | base64 -d 2>/dev/null | tr -d ' \n\t')"
     echo "$body" | grep -q '"content":"pong"' && { answered=yes; break; }
     sleep 0.5
   done
   [ "$answered" = yes ] && ok "the posted scenario answered a message, like a note would" \
-    || bad "the posted scenario did not answer" "no send_request carrying pong"
+    || bad "the posted scenario did not answer" \
+        "no send_request carrying pong. Loaded scenarios were:
+        $(curl -s -m 5 -H "$AUTH" "$RBASE/api/v1/scenarios" | head -c 400)
+        Engine stats: $(curl -s -m 5 -H "$AUTH" "$RBASE/api/v1/scenarios/stats")"
 
   # DELETE says how many it removed, because two scenarios can share a name.
   del="$(curl -s -m 10 -H "$AUTH" -X DELETE "$RBASE/api/v1/scenarios/posted")"
@@ -772,9 +807,22 @@ done
 if [ "$oup" != yes ]; then
   bad "the overlap Core never came up" "$(tail -5 "$WORK/overlap.log")"
 else
-  # Give both modules their chance to start.
-  sleep 3
-  mods="$(curl -s -m 5 -H "$AUTH" "$OBASE/api/v1/modules")"
+  # Give both modules their chance to start — polled, not slept.
+  #
+  # A fixed `sleep 3` was enough on Linux and not on Windows, where spawning a
+  # process and dialling gRPC is slower: the second module was still
+  # `registered` (Start not finished) when the assertions ran, so a check about
+  # *why* a module failed read a module that had not failed yet. Wait for the
+  # set of statuses to settle instead of for a number of seconds.
+  mods=""
+  for _ in $(seq 1 40); do
+    mods="$(curl -s -m 5 -H "$AUTH" "$OBASE/api/v1/modules")"
+    echo "$mods" | grep -q '"status":"registered"' || break
+    sleep 0.5
+  done
+  if echo "$mods" | grep -q '"status":"registered"'; then
+    bad "a module never left 'registered' — Start was still running after 20s" "$mods"
+  fi
   running="$(echo "$mods" | grep -o '"status":"running"' | wc -l | tr -d ' ')"
   if [ "$running" = "1" ]; then
     ok "exactly one of the two modules took the folder"
@@ -865,8 +913,21 @@ NOTE
     if [ "$lines" = "2" ]; then
       ok "the note gained one line per capture, and the second did not replace the first"
     else
+      # Name the cause, not only the count. A multiple of 2 means the message was
+      # captured more than once, and there are only two ways that happens: more
+      # than one scenario matched, or more than one Core/module is acting on this
+      # folder. Both are visible, so print both rather than leaving the next
+      # reader to guess — a Windows run produced 8 here and the count alone said
+      # nothing about which.
+      matching="$(curl -s -m 5 -H "$AUTH" "$RBASE/api/v1/scenarios" \
+                  | tr '{' '\n' | grep -c 'capture-rules' || echo '?')"
       bad "the note has $lines capture line(s), want 2" \
-          "a whole-file write would leave 1; no append at all leaves 0. The note is now:
+          "a whole-file write would leave 1; no append at all leaves 0; a multiple
+        means the capture ran more than once.
+        scenarios named capture-rules that are loaded: $matching  (want 1)
+        engine stats (replies/captures/refused): $(curl -s -m 5 -H "$AUTH" "$RBASE/api/v1/scenarios/stats")
+        is the step-9/10 Core still up? $(curl -s -o /dev/null -m 2 -w '%{http_code}' "$FBASE/healthz" 2>/dev/null) (000 = down, good)
+        The note is now:
 $(cat "$NOTE5")"
     fi
 

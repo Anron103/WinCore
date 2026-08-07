@@ -124,8 +124,16 @@ with anything left to do:
 ## KB-7
 ### Module processes got orphaned
 
-**Status: PARTLY FIXED.** The Unix half is in and exercised. The Windows half is
-implemented and **cross-compiles, but has not run on a Windows host.**
+**Status: FIXED**, both halves. The Unix process group is exercised by every
+module harness on every run. The Windows job object was verified by hand —
+`scripts/manual/windows_test.ps1`, Windows 11, native PowerShell 5.1,
+2026-08-02, five checks including the one that matters: `taskkill /F` on Core
+killed the module with it. [MANUAL_TESTS.md §3](MANUAL_TESTS.md) is the
+procedure.
+
+*This entry read PARTLY FIXED long after the index row had been updated with
+the run that closed it. The index was right and the body was stale — which is
+the failure the index exists to prevent, in the one direction nobody checks.*
 
 **Symptom.** Core is gone and `bin/obsidian` is still running, still holding its
 port, still watching, and failing every publish. Nothing warns you.
