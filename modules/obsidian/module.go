@@ -17,6 +17,7 @@ import (
 
 	modulev1 "nexuscore/proto/gen/go/modulev1"
 	"nexuscore/proto/modulekit"
+	"nexuscore/proto/modulekit/folderkit"
 )
 
 // defaultModuleID is the id this binary assumes when Core did not name one:
@@ -56,7 +57,7 @@ type server struct {
 	// guard is what keeps this module from announcing its own writes. It
 	// belongs to the process rather than to one Start, so it is created with
 	// the server and is never nil.
-	guard *writeGuard
+	guard *folderkit.WriteGuard
 
 	// mu guards the lifecycle fields below; only Start and Stop take it. The
 	// goroutines Start launches deliberately capture what they need as locals,
@@ -78,14 +79,18 @@ type server struct {
 	// modules whose outside dependency is a network service, this one can
 	// afford to look rather than remember.
 	watching atomic.Bool
-	vault    atomic.Pointer[vault]
+
+	// claimed says this module holds the folder's owner marker, so teardown
+	// releases it exactly once and never releases one it did not take.
+	claimed atomic.Bool
+	vault   atomic.Pointer[folderkit.Dir]
 }
 
 func newServer(coreAddr string) *server {
 	return &server{
 		coreAddr: coreAddr,
 		getenv:   os.Getenv,
-		guard:    newWriteGuard(selfWriteTTL),
+		guard:    folderkit.NewWriteGuard(folderkit.SelfWriteTTL),
 	}
 }
 
@@ -153,6 +158,15 @@ func (s *server) Start(_ context.Context, _ *modulev1.StartRequest) (_ *modulev1
 		return nil, err
 	}
 
+	//    And claim it, before anything is watched. Two folder modules pointed at
+	//    one folder publish every save twice, each announces the other's writes,
+	//    and a rule joining them is an unbounded loop the rule engine's chain
+	//    bound cannot catch. docs/KNOWN_BUGS.md KB-9.
+	if err := v.Claim(moduleID); err != nil {
+		return nil, fmt.Errorf("obsidian: %w", err)
+	}
+	s.claimed.Store(true)
+
 	// 2. Core: nowhere to publish without it, and no write requests to serve.
 	conn, err := grpc.NewClient(s.coreAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -169,7 +183,7 @@ func (s *server) Start(_ context.Context, _ *modulev1.StartRequest) (_ *modulev1
 	//    up and quietly reports nothing.
 	watcher, err := newVaultWatcher(v)
 	if err != nil {
-		return nil, fmt.Errorf("obsidian: watch %q: %w", v.root, err)
+		return nil, fmt.Errorf("obsidian: watch %q: %w", v.Root(), err)
 	}
 	s.watcher = watcher
 
@@ -243,7 +257,7 @@ func (s *server) Start(_ context.Context, _ *modulev1.StartRequest) (_ *modulev1
 	}()
 
 	log.Printf("obsidian: started; watching %s (%d folders), publishing %s, serving %s and %s",
-		v.root, len(watcher.dirs), topicNoteChanged, topicWriteRequest, topicReadRequest)
+		v.Root(), len(watcher.dirs), topicChanged, topicWriteRequest, topicReadRequest)
 	return &modulev1.StartResponse{}, nil
 }
 
@@ -253,7 +267,7 @@ func (s *server) Start(_ context.Context, _ *modulev1.StartRequest) (_ *modulev1
 // Nothing in here is fatal. A watcher error, an unreadable file and a failed
 // publish are all logged and stepped over, because the alternative — stopping —
 // would leave a running module that reports nothing.
-func (s *server) watchVault(ctx context.Context, vw *vaultWatcher, core modulev1.CoreServiceClient, v *vault) {
+func (s *server) watchVault(ctx context.Context, vw *vaultWatcher, core modulev1.CoreServiceClient, v *folderkit.Dir) {
 	ticker := time.NewTicker(flushInterval)
 	defer ticker.Stop()
 
@@ -276,26 +290,26 @@ func (s *server) watchVault(ctx context.Context, vw *vaultWatcher, core modulev1
 			log.Printf("obsidian: watcher: %v", err)
 		case now := <-ticker.C:
 			s.publishChanges(ctx, core, v, vw.due(now))
-			s.guard.sweep()
+			s.guard.Sweep()
 		}
 	}
 }
 
 // publishChanges turns coalesced changes into events on Core's bus, skipping
 // the ones this module caused itself.
-func (s *server) publishChanges(ctx context.Context, core modulev1.CoreServiceClient, v *vault, changes []noteChange) {
+func (s *server) publishChanges(ctx context.Context, core modulev1.CoreServiceClient, v *folderkit.Dir, changes []noteChange) {
 	for _, c := range changes {
 		if ctx.Err() != nil {
 			return // Stop is running.
 		}
-		payload := noteChanged{Path: c.Path, Op: c.Op}
+		payload := changed{Path: c.Path, Op: c.Op}
 		if c.Op != opDeleted && c.Op != opRenamed {
 			// The fingerprint is both a fact worth publishing and the thing the
 			// guard compares against, so it is read once and used twice.
-			if hash, size, ok := v.hashFile(c.Path); ok {
+			if hash, size, ok := v.Hash(c.Path); ok {
 				payload.Hash, payload.Size = hash, size
 			}
-			if s.guard.isOwnWrite(c.Path, payload.Hash) {
+			if s.guard.IsOwnWrite(c.Path, payload.Hash) {
 				// We wrote this. Publishing it would announce our own write,
 				// and any rule that answers note_changed with a write_request
 				// would then run forever.
@@ -310,7 +324,7 @@ func (s *server) publishChanges(ctx context.Context, core modulev1.CoreServiceCl
 // not use the module's run context: a change observed just before Stop is still
 // worth reporting, and Stop waits for it (the connection back to Core is closed
 // last, after the drain, for exactly this reason).
-func (s *server) publishChange(core modulev1.CoreServiceClient, change noteChanged) {
+func (s *server) publishChange(core modulev1.CoreServiceClient, change changed) {
 	payload, err := json.Marshal(change)
 	if err != nil {
 		log.Printf("obsidian: encode change for %q: %v", change.Path, err)
@@ -319,9 +333,9 @@ func (s *server) publishChange(core modulev1.CoreServiceClient, change noteChang
 	ctx, cancel := context.WithTimeout(context.Background(), publishTimeout)
 	defer cancel()
 	if _, err := core.PublishEvent(ctx, &modulev1.PublishEventRequest{
-		Event: &modulev1.Event{Topic: topicNoteChanged, Payload: payload},
+		Event: &modulev1.Event{Topic: topicChanged, Payload: payload},
 	}); err != nil {
-		log.Printf("obsidian: publish %s for %q: %v", topicNoteChanged, change.Path, err)
+		log.Printf("obsidian: publish %s for %q: %v", topicChanged, change.Path, err)
 	}
 }
 
@@ -347,8 +361,8 @@ func (s *server) announceExisting() bool {
 // present. It stops at the first sign of shutdown: a census interrupted halfway
 // is no worse than one that never ran, and both are better than a Stop that
 // waits for a vault on a slow network share.
-func (s *server) announceExistingFiles(ctx context.Context, core modulev1.CoreServiceClient, v *vault) {
-	existing := v.walkExisting()
+func (s *server) announceExistingFiles(ctx context.Context, core modulev1.CoreServiceClient, v *folderkit.Dir) {
+	existing := v.WalkExisting()
 	if len(existing) == 0 {
 		return
 	}
@@ -368,7 +382,7 @@ func (s *server) announceExistingFiles(ctx context.Context, core modulev1.CoreSe
 // a bad publisher must not take the vault watch down with it. Writes are
 // serial, so two requests for the same path cannot interleave and produce a
 // half-and-half note.
-func (s *server) watchWriteRequests(ctx context.Context, stream modulev1.CoreService_SubscribeEventsClient, v *vault) {
+func (s *server) watchWriteRequests(ctx context.Context, stream modulev1.CoreService_SubscribeEventsClient, v *folderkit.Dir) {
 	for {
 		evt, err := stream.Recv()
 		if err != nil {
@@ -378,7 +392,7 @@ func (s *server) watchWriteRequests(ctx context.Context, stream modulev1.CoreSer
 			}
 			return
 		}
-		req, err := parseWriteRequest(evt.GetPayload())
+		req, err := v.ParseWriteRequest(evt.GetPayload())
 		if err != nil {
 			log.Printf("obsidian: dropping event %s: %v", evt.GetId(), err)
 			continue
@@ -399,7 +413,7 @@ func (s *server) watchWriteRequests(ctx context.Context, stream modulev1.CoreSer
 // no other way to tell "this note could not be read" from "this module is not
 // running", and the difference decides whether it retries or gives up. The
 // error goes in the payload; the loop goes on.
-func (s *server) watchReadRequests(ctx context.Context, stream modulev1.CoreService_SubscribeEventsClient, core modulev1.CoreServiceClient, v *vault) {
+func (s *server) watchReadRequests(ctx context.Context, stream modulev1.CoreService_SubscribeEventsClient, core modulev1.CoreServiceClient, v *folderkit.Dir) {
 	for {
 		evt, err := stream.Recv()
 		if err != nil {
@@ -408,7 +422,7 @@ func (s *server) watchReadRequests(ctx context.Context, stream modulev1.CoreServ
 			}
 			return
 		}
-		req, err := parseReadRequest(evt.GetPayload())
+		req, err := v.ParseReadRequest(evt.GetPayload())
 		if err != nil {
 			// Nothing to answer *about*: without a usable path there is no
 			// correlation a consumer could match this to beyond the event id,
@@ -417,7 +431,7 @@ func (s *server) watchReadRequests(ctx context.Context, stream modulev1.CoreServ
 			continue
 		}
 		out := readResult{Path: req.Path, EventID: evt.GetId()}
-		if content, err := v.readNote(req.Path); err != nil {
+		if content, err := v.Read(req.Path); err != nil {
 			out.Error = err.Error()
 			log.Printf("obsidian: read request for %q: %v", req.Path, err)
 		} else {
@@ -454,12 +468,23 @@ func (s *server) publishReadResult(core modulev1.CoreServiceClient, res readResu
 // The guard entry is recorded before the write, not after, so it cannot lose
 // the race against the change event the write is about to produce. A write that
 // then fails leaves a harmless entry behind, which expires on its own.
-func (s *server) writeNote(v *vault, req writeRequest) error {
-	s.guard.record(req.Path, hashBytes([]byte(req.Content)))
-	if _, err := v.writeNote(req.Path, req.Content); err != nil {
+func (s *server) writeNote(v *folderkit.Dir, req writeRequest) error {
+	// What actually lands on disk, which for an append is the existing note plus
+	// the addition. The guard is fingerprinted on *that*, not on req.Content, or
+	// an appended line would be announced as somebody else's edit.
+	content, err := v.ContentFor(req)
+	if err != nil {
 		return fmt.Errorf("write request for %q: %w", req.Path, err)
 	}
-	log.Printf("obsidian: wrote %q (%d bytes)", req.Path, len(req.Content))
+	s.guard.Record(req.Path, folderkit.HashBytes([]byte(content)))
+	if _, err := v.Write(req.Path, content, tempPrefix, tempSuffix); err != nil {
+		return fmt.Errorf("write request for %q: %w", req.Path, err)
+	}
+	if req.Append {
+		log.Printf("obsidian: appended %d bytes to %q (now %d)", len(req.Content), req.Path, len(content))
+	} else {
+		log.Printf("obsidian: wrote %q (%d bytes)", req.Path, len(content))
+	}
 	return nil
 }
 
@@ -493,6 +518,14 @@ func (s *server) teardownLocked(context.Context) {
 		s.watcher = nil
 	}
 	s.watching.Store(false)
+	// Give the folder up, so the next start — or the other module — is not
+	// refused by a claim nobody holds. A claim left behind by a crash is
+	// reclaimed anyway; this is the orderly path.
+	if s.claimed.Swap(false) {
+		if d := s.vault.Load(); d != nil {
+			d.Release(moduleID)
+		}
+	}
 	s.vault.Store(nil)
 
 	// Only now wait: a change observed just before the cancel is still
@@ -511,5 +544,5 @@ func (s *server) teardownLocked(context.Context) {
 // alive.
 func (s *server) HealthCheck(context.Context, *modulev1.HealthCheckRequest) (*modulev1.HealthCheckResponse, error) {
 	v := s.vault.Load()
-	return &modulev1.HealthCheckResponse{Healthy: s.watching.Load() && v != nil && v.accessible()}, nil
+	return &modulev1.HealthCheckResponse{Healthy: s.watching.Load() && v != nil && v.Accessible()}, nil
 }

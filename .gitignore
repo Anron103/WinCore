@@ -62,3 +62,17 @@ Thumbs.db
 /modules/*/ai
 /modules/*/ping
 *-go-tmp-umask
+
+# Live-test credentials: bot tokens, chat ids, a database URL. Written by
+# scripts/manual/credentials.sh, typed once, never committed. If this line is
+# ever removed, a token goes into the history and has to be revoked.
+/deploy/credentials.env
+credentials.env
+
+# vite writes these beside the config while building and removes them after; a
+# build interrupted by a filesystem it cannot delete on leaves them behind.
+web/vite.config.js.timestamp-*
+
+# 'go build' with no -o drops the binary in the working directory.
+/defectcheck
+/nexuscore

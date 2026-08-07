@@ -41,6 +41,7 @@ const (
 	suffixMessageReceived = ".message_received"
 	suffixReadResult      = ".read_result"
 	suffixSendRequest     = ".send_request"
+	suffixWriteRequest    = ".write_request"
 )
 
 // DefaultMaxRepliesPerMinute bounds how many replies the engine will send
@@ -172,6 +173,31 @@ func (e *Engine) Load(sc Scenario) {
 	e.scenarios[sc.Source] = sc
 	e.logger.Info("scenario: loaded", "name", sc.Name, "source", sc.Source,
 		"replies", len(sc.Replies), "captures", len(sc.Captures))
+}
+
+// Remove unloads every scenario with this name and reports how many that was.
+//
+// By *name* and not by source, because a name is what an operator has: it is
+// what the admin surface lists and what a give's dataset defaults to. Two
+// scenarios can share one — the engine keys on source, so notes at
+// "notes/a.txt" and "archive/a.txt" both compile to "a" and both run — and
+// removing "what the name means" is more honest than picking one of them.
+//
+// A note-compiled scenario removed this way is not gone for good: the note is
+// still on disk and comes back on the next save or the next boot census. That
+// is the folder being the source of truth, working as designed.
+func (e *Engine) Remove(name string) int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	removed := 0
+	for source, sc := range e.scenarios {
+		if sc.Name == name {
+			delete(e.scenarios, source)
+			removed++
+			e.logger.Info("scenario: removed", "name", name, "source", source)
+		}
+	}
+	return removed
 }
 
 // Scenarios returns what is loaded, for an admin surface and for tests.
@@ -337,6 +363,109 @@ func (e *Engine) capture(ctx context.Context, sc Scenario, c Capture, moduleID, 
 	e.captures++
 	e.mu.Unlock()
 	e.logger.Debug("scenario: captured", "scenario", sc.Name, "dataset", c.Store, "key", c.Require)
+
+	// The record is the data; this is the display. Only after the store
+	// succeeded, so the note never shows a capture the database does not have.
+	e.noteCapture(ctx, sc, content)
+}
+
+// noteCapture writes the capture back into the note that asked for it, as the
+// line docs/SCENARIO_SPEC.md draws:
+//
+//	require "tag"
+//	store "quotes"
+//	  { they tagged as pawns }
+//
+// # Why an append and not a write
+//
+// This engine does not keep the note's text. It could — onReadResult has it —
+// but a copy held in Core goes stale the moment somebody types in the editor
+// that is sitting open on that file, and replaying it would erase their edit.
+// Appending asks the module that owns the folder to read what is actually there
+// one instant before it writes, so the only thing this package has to know is
+// the line it wants added. It also keeps the note's text out of
+// GET /api/v1/scenarios, which would otherwise start returning whole documents.
+//
+// # Why this cannot loop
+//
+// The write produces a file change, and the folder module's own write guard
+// suppresses it (fingerprint plus a 5s window, verified in folderkit's tests and
+// by step 15 of scenario-test.sh). But suppression is not what bounds this:
+// a capture fires on an inbound *message*, never on a file change, so even a
+// guard that missed entirely would recompile the note once and stop. The
+// appended line is prose to the parser — it starts with "{", which is not a
+// directive — so recompiling changes nothing.
+func (e *Engine) noteCapture(ctx context.Context, sc Scenario, content string) {
+	moduleID, path, ok := splitFolderSource(sc.Source)
+	if !ok {
+		// A scenario posted over HTTP has no file to write into. The capture is
+		// in the database either way; there is simply nothing to display it in.
+		return
+	}
+	payload, err := json.Marshal(map[string]any{
+		"path":    path,
+		"content": captureLine(content),
+		"append":  true,
+	})
+	if err != nil {
+		e.logger.Error("scenario: encode capture line", "scenario", sc.Name, "error", err)
+		return
+	}
+	out := eventbus.Event{
+		ID:        newEventID(),
+		Topic:     "module." + moduleID + suffixWriteRequest,
+		Source:    SourceName,
+		Payload:   payload,
+		CreatedAt: time.Now().UTC(),
+	}
+	e.bus.Publish(ctx, out)
+	if e.events != nil {
+		if err := e.events.SaveEvent(ctx, out); err != nil {
+			e.logger.Error("scenario: wrote a capture back but failed to persist the event",
+				"scenario", sc.Name, "event", out.ID, "error", err)
+		}
+	}
+	e.logger.Debug("scenario: capture appended to the note", "scenario", sc.Name,
+		"module", moduleID, "path", path)
+}
+
+// captureLine renders one captured message as the single note line it becomes.
+//
+// **Every newline is collapsed to a space, and that is a security property, not
+// tidiness.** The captured text is a message a stranger typed into a chat
+// channel. A message containing a newline followed by `output "…"` would append
+// a line that the parser reads as a directive on the next compile — an author
+// who wrote `require "tag"` would find their bot answering words they never
+// wrote. Collapsed to one line, the text always sits behind the leading "{",
+// which no directive can start with, so there is nothing to escape.
+//
+// The length cap is MaxGiveChars for the reason it already exists: it is this
+// package's standing answer to "how much user text may we put somewhere", and a
+// second number would be a second thing to keep in step.
+func captureLine(content string) string {
+	one := strings.Join(strings.Fields(content), " ")
+	if len(one) > MaxGiveChars {
+		cut := MaxGiveChars
+		for cut > 0 && !isRuneStart(one[cut]) {
+			cut--
+		}
+		one = one[:cut] + "…"
+	}
+	return "  { " + one + " }\n"
+}
+
+// splitFolderSource pulls the module id and path out of a folder-compiled
+// scenario's Source ("notepadpp:bot rules.txt").
+//
+// A source from the HTTP door is "api:<name>" (APISource), which names no file
+// and is reported as not a folder source rather than being written to a module
+// called "api".
+func splitFolderSource(source string) (moduleID, path string, ok bool) {
+	moduleID, path, ok = strings.Cut(source, ":")
+	if !ok || moduleID == "" || moduleID == apiSourcePrefix || path == "" {
+		return "", "", false
+	}
+	return moduleID, path, true
 }
 
 // reply builds and publishes the answer.

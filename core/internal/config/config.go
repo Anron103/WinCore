@@ -139,6 +139,36 @@ type Config struct {
 	// NEXUSCORE_SCENARIO_ENABLED, default false.
 	ScenarioEnabled bool
 
+	// SecretsPath is where the encrypted secrets file lives when the file
+	// backend is in use. Empty means secrets' own default,
+	// "<os.UserConfigDir()>/nexuscore/secrets.enc".
+	//
+	// It exists because that default is a **shared, machine-wide** location:
+	// every Core on the machine, including every one a test harness starts,
+	// reads and writes the same file. scenario-test.sh stores credentials for
+	// its throwaway instances, so running the suite wrote test values into the
+	// developer's real credential store — and, with a fresh random
+	// NEXUSCORE_SECRETS_KEY each run, left behind entries nothing can decrypt.
+	// secrets.Config documented this field as something config should set; it
+	// never did.
+	//
+	// NEXUSCORE_SECRETS_PATH.
+	SecretsPath string
+
+	// SecretsForceFile skips the OS-keyring probe and uses the encrypted file
+	// backend directly.
+	//
+	// secrets.Config says to set this explicitly for headless servers and CI
+	// "rather than relying on probe-then-fallback, so a temporarily-flaky
+	// keyring probe can never silently switch a real server onto the wrong
+	// backend". It is also the other half of SecretsPath: redirecting the file
+	// keeps a test out of the developer's *file* store, and on a desktop
+	// session the keyring is preferred anyway, so without this a harness still
+	// seeds the machine's keyring with its throwaway credentials.
+	//
+	// NEXUSCORE_SECRETS_FORCE_FILE.
+	SecretsForceFile bool
+
 	// ScenarioMaxRepliesPerMinute bounds replies across all scenarios per
 	// rolling minute. 0 means the package default, negative means unlimited.
 	// Ignored when ScenarioEnabled is false.
@@ -252,6 +282,13 @@ type Config struct {
 //	                          optional, default the host's local zone, e.g.
 //	                          "Europe/Prague" — what "0 7 * * *" means
 //	NEXUSCORE_WORKFLOWS_ENABLED
+//	NEXUSCORE_SECRETS_PATH    optional — where the encrypted secrets file lives.
+//	NEXUSCORE_SECRETS_FORCE_FILE
+//	                          optional, default false — skip the keyring probe and
+//	                          use the encrypted file. Set it on a headless server,
+//	                          in CI, and in any harness.
+//	                          Default is machine-wide; set it to keep a test or a
+//	                          second Core out of your real credential store.
 //	NEXUSCORE_SCENARIO_ENABLED
 //	                          optional, default false — the in-Core scenario
 //	                          engine: notes that tell bots what to answer.
@@ -357,6 +394,14 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.ScenarioEnabled = scenarioEnabled
+
+	cfg.SecretsPath = strings.TrimSpace(os.Getenv("NEXUSCORE_SECRETS_PATH"))
+
+	secretsForceFile, err := getBool("NEXUSCORE_SECRETS_FORCE_FILE", false)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.SecretsForceFile = secretsForceFile
 
 	scenarioPerMin, err := getInt("NEXUSCORE_SCENARIO_MAX_REPLIES_PER_MINUTE", 0)
 	if err != nil {

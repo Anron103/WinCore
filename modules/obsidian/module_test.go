@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"nexuscore/proto/modulekit/folderkit"
 	"os"
 	"path/filepath"
 	"strings"
@@ -72,9 +73,23 @@ func TestHealthCheckReflectsWatchAndVault(t *testing.T) {
 			if tc.has {
 				dir := root
 				if tc.remove {
+					// The vault goes away *after* the module opened it —
+					// a removable drive unplugged, a share unmounted, someone
+					// deleting it. Open validates, so the handle has to be
+					// taken while it is still there, which is also what
+					// actually happens.
 					dir = filepath.Join(root, "removed")
+					if err := os.MkdirAll(dir, 0o755); err != nil {
+						t.Fatal(err)
+					}
 				}
-				s.vault.Store(&vault{root: dir})
+				d := mustDir(t, dir)
+				if tc.remove {
+					if err := os.RemoveAll(dir); err != nil {
+						t.Fatal(err)
+					}
+				}
+				s.vault.Store(d)
 			}
 			resp, err := s.HealthCheck(context.Background(), &modulev1.HealthCheckRequest{})
 			if err != nil {
@@ -176,13 +191,13 @@ type fakeCore struct {
 
 	mu        sync.Mutex
 	topics    []string
-	published []noteChanged
+	published []changed
 }
 
 func (f *fakeCore) PublishEvent(_ context.Context, in *modulev1.PublishEventRequest, _ ...grpc.CallOption) (*modulev1.PublishEventResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	var change noteChanged
+	var change changed
 	if err := json.Unmarshal(in.GetEvent().GetPayload(), &change); err != nil {
 		return nil, err
 	}
@@ -191,10 +206,10 @@ func (f *fakeCore) PublishEvent(_ context.Context, in *modulev1.PublishEventRequ
 	return &modulev1.PublishEventResponse{Event: in.GetEvent()}, nil
 }
 
-func (f *fakeCore) changes() []noteChanged {
+func (f *fakeCore) changes() []changed {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]noteChanged(nil), f.published...)
+	return append([]changed(nil), f.published...)
 }
 
 func (f *fakeCore) publishedTopics() []string {
@@ -206,9 +221,9 @@ func (f *fakeCore) publishedTopics() []string {
 // A change someone else made is published on this module's own topic, with the
 // path, the size and the fingerprint of what is on disk now.
 func TestPublishChangesPublishesForeignChanges(t *testing.T) {
-	v := testVault(t)
+	v := testDir(t)
 	const content = "# a note\n"
-	if err := os.WriteFile(filepath.Join(v.root, "note.md"), []byte(content), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(v.Root(), "note.md"), []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	core := &fakeCore{}
@@ -220,8 +235,8 @@ func TestPublishChangesPublishesForeignChanges(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("published %d change(s), want 1", len(got))
 	}
-	if topics := core.publishedTopics(); topics[0] != topicNoteChanged {
-		t.Errorf("published on %q, want %q", topics[0], topicNoteChanged)
+	if topics := core.publishedTopics(); topics[0] != topicChanged {
+		t.Errorf("published on %q, want %q", topics[0], topicChanged)
 	}
 	if got[0].Path != "note.md" || got[0].Op != opModified {
 		t.Errorf("change = %+v", got[0])
@@ -229,7 +244,7 @@ func TestPublishChangesPublishesForeignChanges(t *testing.T) {
 	if got[0].Size != int64(len(content)) {
 		t.Errorf("size = %d, want %d", got[0].Size, len(content))
 	}
-	if got[0].Hash != hashBytes([]byte(content)) {
+	if got[0].Hash != folderkit.HashBytes([]byte(content)) {
 		t.Errorf("hash = %q, want the file's fingerprint", got[0].Hash)
 	}
 }
@@ -237,7 +252,7 @@ func TestPublishChangesPublishesForeignChanges(t *testing.T) {
 // The loop this module must not close: a write request writes a note, the
 // watcher sees the file change, and the module announces a change it caused.
 func TestPublishChangesSuppressesOurOwnWrite(t *testing.T) {
-	v := testVault(t)
+	v := testDir(t)
 	core := &fakeCore{}
 	s := newServer("127.0.0.1:1")
 
@@ -251,7 +266,7 @@ func TestPublishChangesSuppressesOurOwnWrite(t *testing.T) {
 	}
 
 	// But an edit made afterwards is somebody else's, and is announced.
-	if err := os.WriteFile(filepath.Join(v.root, "inbox", "note.md"), []byte("edited by the user"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(v.Root(), "inbox", "note.md"), []byte("edited by the user"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	s.publishChanges(context.Background(), core, v, []noteChange{{Path: "inbox/note.md", Op: opModified}})
@@ -265,10 +280,10 @@ func TestPublishChangesSuppressesOurOwnWrite(t *testing.T) {
 // A deletion is published with neither size nor hash — there is nothing left to
 // measure — and is never suppressed, because this module never deletes.
 func TestPublishChangesPublishesDeletions(t *testing.T) {
-	v := testVault(t)
+	v := testDir(t)
 	core := &fakeCore{}
 	s := newServer("127.0.0.1:1")
-	s.guard.record("gone.md", hashBytes([]byte("whatever")))
+	s.guard.Record("gone.md", folderkit.HashBytes([]byte("whatever")))
 
 	s.publishChanges(context.Background(), core, v, []noteChange{{Path: "gone.md", Op: opDeleted}})
 
@@ -284,7 +299,7 @@ func TestPublishChangesPublishesDeletions(t *testing.T) {
 // Every write request on the subscription is served, and a malformed one is
 // dropped without taking the loop — or the vault — down with it.
 func TestWatchWriteRequestsWritesAndSurvivesBadRequests(t *testing.T) {
-	v := testVault(t)
+	v := testDir(t)
 	s := newServer("127.0.0.1:1")
 
 	stream := &fakeStream{events: []*modulev1.Event{
@@ -297,24 +312,24 @@ func TestWatchWriteRequestsWritesAndSurvivesBadRequests(t *testing.T) {
 
 	s.watchWriteRequests(context.Background(), stream, v)
 
-	if got := readFile(t, filepath.Join(v.root, "inbox", "one.md")); got != "first" {
+	if got := readFile(t, filepath.Join(v.Root(), "inbox", "one.md")); got != "first" {
 		t.Errorf("inbox/one.md = %q", got)
 	}
 	// The request after the malformed ones was still served: one bad publisher
 	// must not stop the module.
-	if got := readFile(t, filepath.Join(v.root, "inbox", "two.md")); got != "second" {
+	if got := readFile(t, filepath.Join(v.Root(), "inbox", "two.md")); got != "second" {
 		t.Errorf("inbox/two.md = %q", got)
 	}
-	if _, err := os.Stat(filepath.Join(filepath.Dir(v.root), "escape.md")); err == nil {
+	if _, err := os.Stat(filepath.Join(filepath.Dir(v.Root()), "escape.md")); err == nil {
 		t.Fatal("a file was written outside the vault")
 	}
-	assertNoTempFiles(t, v.root)
+	assertNoTempFiles(t, v.Root())
 }
 
 // Serving a write request must leave the change unannounced, or a rule that
 // answers note_changed with a write_request runs forever.
 func TestWatchWriteRequestsRecordsTheWriteBeforeMakingIt(t *testing.T) {
-	v := testVault(t)
+	v := testDir(t)
 	s := newServer("127.0.0.1:1")
 
 	stream := &fakeStream{events: []*modulev1.Event{
@@ -322,11 +337,57 @@ func TestWatchWriteRequestsRecordsTheWriteBeforeMakingIt(t *testing.T) {
 	}}
 	s.watchWriteRequests(context.Background(), stream, v)
 
-	hash, _, ok := v.hashFile("note.md")
+	hash, _, ok := v.Hash("note.md")
 	if !ok {
 		t.Fatal("the note was not written")
 	}
-	if !s.guard.isOwnWrite("note.md", hash) {
+	if !s.guard.IsOwnWrite("note.md", hash) {
 		t.Error("the write was not recorded, so its change event would be announced")
+	}
+}
+
+// mustDir opens a Dir at an existing path, for a test that has already made the
+// folder and only needs the handle.
+func mustDir(t *testing.T, path string) *folderkit.Dir {
+	t.Helper()
+	d, err := folderkit.Open(path, "NEXUSCORE_TEST_PATH", nouns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+// envMap turns a fixed map into the getenv function openVault takes, so a test
+// can supply configuration without mutating the process environment.
+func envMap(m map[string]string) func(string) string {
+	return func(k string) string { return m[k] }
+}
+
+// readFile reads a file the test just caused to be written.
+func readFile(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return string(b)
+}
+
+// assertNoTempFiles fails if an atomic write left its scratch file behind. The
+// write itself lives in folderkit now; that this module's temp prefix is the
+// one it passes, and that nothing is left over, is still this module's to check.
+func assertNoTempFiles(t *testing.T, root string) {
+	t.Helper()
+	err := filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if strings.HasPrefix(filepath.Base(p), tempPrefix) {
+			t.Errorf("a temporary file was left behind: %s", p)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", root, err)
 	}
 }

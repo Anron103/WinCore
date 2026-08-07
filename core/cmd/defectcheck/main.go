@@ -35,6 +35,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -43,11 +44,13 @@ import (
 	"nexuscore/core/internal/auth"
 	"nexuscore/core/internal/config"
 	"nexuscore/core/internal/eventbus"
+	"nexuscore/core/internal/instance"
 	"nexuscore/core/internal/module"
 	"nexuscore/core/internal/rules"
 	"nexuscore/core/internal/secrets"
 	"nexuscore/core/internal/store/memstore"
 	"nexuscore/core/internal/workflows"
+	"nexuscore/proto/modulekit/folderkit"
 )
 
 type check struct {
@@ -82,6 +85,7 @@ func main() {
 		{"KB-5", "FIXED", "memstore is bounded", checkMemstoreBounded},
 		{"KB-8", "FIXED", "a dropped event is counted and logged, not silent", checkDropObservable},
 		{"KB-8", "OPEN", "the bus still drops past the buffer rather than blocking", checkBusStillDrops},
+		{"KB-8", "FIXED", "the drop counters are readable over HTTP", checkBusStatsOverHTTP},
 		{"KB-6", "FIXED", "an open SSE stream can be ended for shutdown", checkStreamsCloseable},
 		{"KB-13", "FIXED", "the start route uses a process-lifetime context", checkStartRouteContext},
 		{"KB-3", "FIXED", "an unhealthy module is reported as unhealthy", checkHealthPolling},
@@ -90,7 +94,7 @@ func main() {
 		{"KB-2", "FIXED", "the engine refuses actions past its total ceiling", checkTotalCeiling},
 		{"KB-21", "FIXED", "an oversized body is reported as oversized", checkOversizedBody},
 		{"KB-21", "FIXED", "a config error is not prefixed twice", checkSinglePrefix},
-		{"KB-9", "OPEN", "nothing stops two watchers being pointed at one folder", checkOverlapUnchecked},
+		{"KB-9", "FIXED", "a second module cannot claim a folder another one is watching", checkOverlapRefused},
 		{"KB-12", "OPEN", "the webhook route still requires the admin token", checkWebhookNeedsToken},
 		{"KB-29", "FIXED", "autotest.sh gives each run its own output file", checkAutotestOutputPerRun},
 		{"KB-30", "FIXED", "the rules API exists, so OPERATIONS.md may not say otherwise", checkRulesAPIDocumented},
@@ -98,6 +102,10 @@ func main() {
 		{"KB-31", "OPEN", "a non-positive ?limit= silently becomes 100, not 'no limit'", checkLimitSilentlyDefaults},
 		{"KB-33", "OPEN", "a workflow step is not counted by the rule engine's budget", checkWorkflowBypassesSpendLimit},
 		{"KB-34", "OPEN", "a step against a module that answers nothing still succeeds", checkFireAndForgetAlwaysSucceeds},
+		{"KB-49", "FIXED", "a write request with no content field is refused, not treated as empty", checkAbsentContentRefused},
+		{"KB-50", "FIXED", "a module's settings are read per instance, not from a constant", checkInstanceSettingsAreConfiguration},
+		{"KB-51", "FIXED", "a lock naming a recycled pid is reclaimed; a live holder still refuses", checkRecycledPIDReclaimed},
+		{"KB-52", "FIXED", "the secrets file's location is configuration, not machine-wide only", checkSecretsPathConfigurable},
 	}
 
 	var failed int
@@ -1043,22 +1051,76 @@ func checkSinglePrefix() error {
 // checkOverlapUnchecked: nothing in Core compares module folder paths, so two
 // watchers can be pointed at one folder and each will announce the other's
 // writes. Asserted as still-true so the register does not claim otherwise.
-func checkOverlapUnchecked() error {
-	defer restoreEnv("NEXUSCORE_MODULES", "NEXUSCORE_OBSIDIAN_VAULT_PATH", "NEXUSCORE_NOTEPADPP_FOLDER_PATH")()
-	os.Setenv("NEXUSCORE_MODULES", "obsidian,notepadpp")
-	os.Setenv("NEXUSCORE_MODULE_OBSIDIAN_ADDR", "127.0.0.1:1")
-	os.Setenv("NEXUSCORE_MODULE_NOTEPADPP_ADDR", "127.0.0.1:2")
-	os.Setenv("NEXUSCORE_OBSIDIAN_VAULT_PATH", "/tmp/shared-folder")
-	os.Setenv("NEXUSCORE_NOTEPADPP_FOLDER_PATH", "/tmp/shared-folder")
-	defer func() {
-		os.Unsetenv("NEXUSCORE_MODULE_OBSIDIAN_ADDR")
-		os.Unsetenv("NEXUSCORE_MODULE_NOTEPADPP_ADDR")
-	}()
-
-	if _, err := loadConfig(); err != nil {
-		return fmt.Errorf("configuration failed for an unrelated reason: %w", err)
+func checkOverlapRefused() error {
+	dir, err := os.MkdirTemp("", "defectcheck-folder")
+	if err != nil {
+		return err
 	}
-	// No error: two modules pointed at one folder is accepted. Still open.
+	defer os.RemoveAll(dir)
+
+	first, err := folderkit.Open(dir, "NEXUSCORE_NOTEPADPP_FOLDER_PATH",
+		folderkit.Nouns{Item: "file", Place: "watched folder"})
+	if err != nil {
+		return err
+	}
+	if err := first.Claim("notepadpp"); err != nil {
+		return fmt.Errorf("the first module could not claim a free folder: %w", err)
+	}
+
+	// The same folder, opened by the other module — which is what pointing both
+	// at one folder looks like from inside.
+	second, err := folderkit.Open(dir, "NEXUSCORE_OBSIDIAN_VAULT_PATH",
+		folderkit.Nouns{Item: "note", Place: "vault"})
+	if err != nil {
+		return err
+	}
+	err = second.Claim("obsidian")
+	if err == nil {
+		return errors.New("a second module claimed a folder another module is already watching: " +
+			"every save is published twice, each module announces the other's writes, and a rule " +
+			"joining them is an unbounded loop the rule engine's chain bound cannot catch")
+	}
+	if !strings.Contains(err.Error(), "notepadpp") {
+		return fmt.Errorf("the refusal does not name the holder, so nobody can act on it: %v", err)
+	}
+	// And the same module restarting is not a conflict, or a crash would leave
+	// the folder unusable and teach people to delete the marker by hand.
+	if err := first.Claim("notepadpp"); err != nil {
+		return fmt.Errorf("a module could not reclaim its own folder: %w", err)
+	}
+	return nil
+}
+
+// checkBusStatsOverHTTP: KB-8's remaining half. The drop counters existed
+// in-process and nothing exposed them, so "is this Core losing events" could
+// only be answered by reading a log on a machine you may not be on.
+func checkBusStatsOverHTTP() error {
+	st := memstore.New()
+	bus := eventbus.New(2) // tiny, so a drop is one publish away
+	srv := api.New(bus, st, newManager(),
+		secrets.Unavailable(errors.New("defectcheck: no secrets")),
+		api.Config{CORSOrigins: "*"}, quiet())
+	h := srv.Handler()
+
+	sub := bus.Subscribe("check.*")
+	defer bus.Unsubscribe(sub)
+	for i := 0; i < 6; i++ {
+		bus.Publish(context.Background(), eventbus.Event{ID: "e", Topic: "check.alive", Source: "defectcheck"})
+	}
+
+	body, status := doJSON(h, "GET", "/api/v1/bus", "")
+	if status != http.StatusOK {
+		return fmt.Errorf("GET /api/v1/bus returned %d: %s", status, body)
+	}
+	if !strings.Contains(body, `"dropped"`) {
+		return fmt.Errorf("/api/v1/bus does not report drops: %s", body)
+	}
+	if strings.Contains(body, `"dropped":0,"subscribers"`) {
+		return fmt.Errorf("the bus dropped deliveries and /api/v1/bus reports none: %s", body)
+	}
+	if !strings.Contains(body, `"pattern":"check.*"`) {
+		return fmt.Errorf("/api/v1/bus does not say *who* is behind: %s", body)
+	}
 	return nil
 }
 
@@ -1308,4 +1370,168 @@ func checkFireAndForgetAlwaysSucceeds() error {
 		time.Sleep(5 * time.Millisecond)
 	}
 	return fmt.Errorf("no run finished within the deadline")
+}
+
+// checkAbsentContentRefused: KB-49. A write request with no content *field* is
+// refused, so a rule forwarding a change event straight into a write cannot
+// blank a file.
+//
+// Checked by reading the parser rather than by running a module: the parsers
+// live in proto/modulekit/folderkit, which this binary may import — but the
+// property that matters is that **both** folder modules route through that one
+// parser, and a copy reappearing in a module is the regression. So the check is
+// that neither module declares its own.
+func checkAbsentContentRefused() error {
+	kit := filepath.Join(resolvedRoot, "proto", "modulekit", "folderkit", "parse.go")
+	src, err := os.ReadFile(kit)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", kit, err)
+	}
+	if !strings.Contains(string(src), "content is required") {
+		return fmt.Errorf("%s no longer refuses a write request with no content field; a rule "+
+			"forwarding file_changed into write_request would blank the file, silently", kit)
+	}
+	for _, mod := range []string{"notepadpp", "obsidian"} {
+		p := filepath.Join(resolvedRoot, "modules", mod, "payload.go")
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", p, err)
+		}
+		if strings.Contains(string(b), "func parseWriteRequest") {
+			return fmt.Errorf("%s declares its own parseWriteRequest again; the shared one in "+
+				"folderkit is what keeps the two modules from drifting (KB-20)", p)
+		}
+	}
+	return nil
+}
+
+// checkInstanceSettingsAreConfiguration: KB-50. A module's settings are read
+// per *instance*, not from a compiled-in constant, or two instances of one
+// template share one folder.
+func checkInstanceSettingsAreConfiguration() error {
+	// Read rather than run: defectcheck lives in core's module graph and
+	// proto/modulekit lives in proto's, so this asserts the property at its
+	// source — that the folder modules resolve their settings through
+	// modulekit.SettingFrom and not from a constant of their own.
+	for _, tc := range []struct{ mod, file, constant string }{
+		{"notepadpp", "folder.go", "NEXUSCORE_NOTEPADPP_FOLDER_PATH"},
+		{"obsidian", "vault.go", "NEXUSCORE_OBSIDIAN_VAULT_PATH"},
+	} {
+		p := filepath.Join(resolvedRoot, "modules", tc.mod, tc.file)
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", p, err)
+		}
+		src := string(b)
+		if !strings.Contains(src, "modulekit.SettingFrom(") {
+			return fmt.Errorf("%s no longer resolves its folder path per instance: two instances "+
+				"of one template would read one variable and watch the same folder, publishing "+
+				"every save twice and each seeing the other's writes as external edits", p)
+		}
+		if strings.Contains(src, "getenv("+strconv.Quote(tc.constant)+")") {
+			return fmt.Errorf("%s reads %s directly again; that constant is the *fallback*, not "+
+				"the setting", p, tc.constant)
+		}
+	}
+	return nil
+}
+
+// checkRecycledPIDReclaimed: KB-51. A lock naming a pid that is alive but is a
+// *different, newer* process is reclaimed. Otherwise a crash plus a reboot
+// refuses every future boot, naming a pid that is not NexusCore.
+func checkRecycledPIDReclaimed() error {
+	dir, err := os.MkdirTemp("", "defectcheck-lock")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "recycled.lock")
+
+	// This process stands in for the recycled pid: alive, and certainly not
+	// started in 2020.
+	rec := instance.Record{
+		PID: os.Getpid(), NodeID: "crashed-core",
+		StartedAt: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC),
+	}
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		return err
+	}
+
+	lock, err := instance.Acquire(path, instance.Record{NodeID: "new-core"})
+	if err != nil {
+		return fmt.Errorf("a lock held by a recycled pid was not reclaimed: %w\n"+
+			"             Core would refuse to start until somebody deleted the lock file, "+
+			"which is the habit this guard must not teach", err)
+	}
+	defer lock.Release()
+
+	// The other direction matters more: a genuinely live holder is still
+	// refused, or two Cores run.
+	live := instance.Record{PID: os.Getpid(), NodeID: "running-core", StartedAt: time.Now().UTC()}
+	data, err = json.Marshal(live)
+	if err != nil {
+		return err
+	}
+	livePath := filepath.Join(dir, "live.lock")
+	if err := os.WriteFile(livePath, data, 0o600); err != nil {
+		return err
+	}
+	if l, err := instance.Acquire(livePath, instance.Record{NodeID: "second-core"}); err == nil {
+		l.Release()
+		return errors.New("a second Core took a lock held by a live process")
+	}
+	return nil
+}
+
+// checkSecretsPathConfigurable: KB-52. The encrypted secrets file's location is
+// configuration, so a test harness or a second Core can keep out of the
+// developer's machine-wide credential store.
+func checkSecretsPathConfigurable() error {
+	restore := restoreEnv("NEXUSCORE_SECRETS_PATH")
+	defer restore()
+	os.Setenv("NEXUSCORE_SECRETS_PATH", "/tmp/defectcheck-secrets.enc")
+
+	cfg, err := loadConfig()
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+	if cfg.SecretsPath != "/tmp/defectcheck-secrets.enc" {
+		return fmt.Errorf("NEXUSCORE_SECRETS_PATH did not reach the config (got %q)", cfg.SecretsPath)
+	}
+	// Config carrying it is half the story; main.go has to hand it to the
+	// secrets package. It passed an empty Config for the whole life of the
+	// project while secrets.Config's own comment said config should set it.
+	p := filepath.Join(resolvedRoot, "core", "cmd", "nexuscore", "main.go")
+	src, err := os.ReadFile(p)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", p, err)
+	}
+	if !strings.Contains(string(src), "FilePath:  cfg.SecretsPath") {
+		return fmt.Errorf("%s does not pass cfg.SecretsPath to secrets.New; the setting exists "+
+			"and does nothing, and every Core on the machine shares one credential file", p)
+	}
+	// The file path alone is half of it. On a desktop session secrets.New
+	// prefers the OS keyring, so without ForceFile a harness still seeds the
+	// machine's keyring with its throwaway credentials — the redirect covers a
+	// backend that was not selected.
+	restoreForce := restoreEnv("NEXUSCORE_SECRETS_FORCE_FILE")
+	defer restoreForce()
+	os.Setenv("NEXUSCORE_SECRETS_FORCE_FILE", "1")
+	cfg, err = loadConfig()
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+	if !cfg.SecretsForceFile {
+		return errors.New("NEXUSCORE_SECRETS_FORCE_FILE did not reach the config")
+	}
+	if !strings.Contains(string(src), "ForceFile: cfg.SecretsForceFile") {
+		return fmt.Errorf("%s does not pass cfg.SecretsForceFile to secrets.New; on a desktop "+
+			"session the keyring is preferred, so a harness still writes into the machine's "+
+			"keyring however the file path is set", p)
+	}
+	return nil
 }

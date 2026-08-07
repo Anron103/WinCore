@@ -1,4 +1,4 @@
-# MANUAL_TESTS — the eight things `./autotest.sh` cannot reach
+# MANUAL_TESTS — everything that must be done by hand
 
 `./autotest.sh` is 20 steps and passes all 20. That is worth less than it looks
 like, and this file is the exact size of the difference.
@@ -9,9 +9,21 @@ harness skips replication entirely. **None of that is a gap in the suite** — i
 is a gap in what any automated run on one Linux box with no database, no
 container runtime and no API keys can possibly observe.
 
-Each section below closes one of those gaps with a file you run, prerequisites
-stated in full, and expected output written out so "did it pass" is not a
-judgement call.
+Every section below closes one of those gaps. Each states which terminal it runs
+in, where that terminal sits, what it leaves running, what must be killed
+afterwards, and — for every failure it can produce — **the known cause**, not
+just the fact that something failed.
+
+> **Section numbers are fixed.** `KNOWN_BUGS.md`, `ORDER_OF_WORK.md`,
+> `SCENARIO_AUDIT.md`, `scripts/manual/credentials.sh` and
+> `core/internal/api/admin_lifecycle_test.go` all cite them by number. §1 is
+> PostgreSQL for ever. Add sections at the end; never renumber.
+
+---
+
+## 0 — Read this first
+
+### 0.0 The nine, at a glance
 
 | § | Covers | File | Needs |
 | --- | --- | --- | --- |
@@ -22,20 +34,147 @@ judgement call.
 | [5](#5--the-dashboard-in-a-browser) | React components, SSE reconnect, token gate | `npm run mock` + checklist | a browser |
 | [6](#6--two-node-replication) | logical replication between two Cores | `synccheck` live half | two PG databases |
 | [7](#7--restart-and-crash-recovery) | reload at boot, abandoned workflow runs | `scripts/manual/restart_test.sh` | PostgreSQL 15+ |
-| [8](#8--driving-the-four-stored-components-by-hand) | rules, schedules, tasks, workflows over HTTP | walkthroughs, no script | PostgreSQL 15+ |
-
-**Order matters.** §1 is a prerequisite for §6 and §7, and §2 is the easiest way
-to satisfy §1. If you are doing all of them: 2 → 1 → 7 → 6, then 3, 4, 5 in any
-order.
+| [8](#8--driving-the-stored-components-by-hand) | rules, schedules, tasks, workflows against a running Core | walkthroughs, no script | PostgreSQL 15+ |
+| [9](#9--the-scenario-for-real-b6) | everything at once: real folders, real bots, real database | `scripts/manual/b6_preflight.sh`, then B6 | all of the above |
 
 **Recording a result.** When one of these verifies a `KNOWN_BUGS.md` entry, its
 *Verified by* column reads `manual: <file>`, never `defectcheck`. An entry that
 claims a check which does not exist is worse than one honestly marked
 unverified — see [FIXING.md §4](FIXING.md).
 
+### 0.1 The terminal roster
+
+Most of the lost hours in this file come from one mistake: the right command in
+the wrong window. Environment variables do not cross windows, and two of these
+sections need a long-running process in one window while you test from another.
+
+Open these as you need them, and **keep them distinct for the whole run**:
+
+| Name | Shell | Sits in | Holds | Lives for |
+| --- | --- | --- | --- | --- |
+| **PS-A** | PowerShell | `C:\Projects\Claude\WinCore` | your credentials (§4), and any Core you start by hand | the whole run |
+| **PS-B** | PowerShell | `C:\Projects\Claude\WinCore\web` | the mock, or Vite | §5 only |
+| **PS-C** | PowerShell | `C:\Projects\Claude\WinCore\web` | the other of the two | §5 only |
+| **BASH-A** | Git Bash | `/c/Projects/Claude/WinCore` | the scripts: `pg_test.sh`, `docker_test.sh`, `restart_test.sh`, `b6_preflight.sh` | the whole run |
+| **BASH-B** | Git Bash | `/c/Projects/Claude/WinCore` | `psql` and `curl` while something else runs in PS-A | §8 and §9 |
+
+**Windows path note.** Git Bash sees `C:\Projects\Claude\WinCore` as
+`/c/Projects/Claude/WinCore`. Both spellings reach the same directory; use the
+one that matches the shell you are in, or `cd` will fail with
+`No such file or directory` on a path that plainly exists.
+
+### 0.2 The three rules that prevent most failures
+
+**1. Variables do not cross windows.** `$env:X` set in PS-A is invisible to a
+Git Bash window you opened from the Start menu. If a live check reports `SKIP`,
+this is the first thing to suspect, before the credential itself. To carry
+PowerShell's environment into bash, launch bash *from that PowerShell window*:
+
+```powershell
+# PS-A
+& 'C:\Program Files\Git\bin\bash.exe'
+```
+
+**2. One listener per port.** These sections use `:8080` (mock, and a
+hand-started Core), `:5173` (Vite), `:8099` (`smoke-test.sh`), `:8231`
+(`pg_test.sh`), `:8241`/`:8242` (`windows_test.ps1`), `:8251`
+(`restart_test.sh`), `:5432` (Docker PostgreSQL). A section that will not start
+is usually a process the previous section left behind — see §0.4.
+
+**3. A `SKIP` is not a `PASS`.** Several harnesses report `SKIP` and exit 0 when
+a credential is absent. Exit status alone will tell you the run succeeded. Read
+the lines.
+
+### 0.3 Run order, and why
+
+```
+  §2  Docker            ─┐  gives you the database
+  §1  PostgreSQL        ─┘  everything stored depends on it
+  §7  Restart recovery      needs §1
+  §6  Two-node             needs §1 twice
+  §8  By hand              needs §1
+  ────────────────────────  the rest are independent
+  §3  Windows reaping       no database, no network
+  §4  Live APIs             credentials, no database
+  §5  Dashboard             no database, no Core (until Part B)
+  ────────────────────────
+  §9  The scenario for real  needs §1, §4 and a Windows host: last
+```
+
+Short version: **2 → 1 → 7 → 6 → 8, then 3, 4, 5 in any order, then 9.**
+
+§2 is destructive and drops the database volume, so it goes first — running it
+after §1 would destroy the data §1 just proved. If you already have PostgreSQL
+and do not care about §2, start at §1.
+
+### 0.4 Teardown between sections
+
+These run one after another in one sitting, and each leaves something behind.
+**Do this between sections**, in PS-A:
+
+```powershell
+# What is still listening, and who owns it
+Get-NetTCPConnection -LocalPort 8080,8099,8231,8241,8242,8251,5173,5432 -State Listen -ErrorAction SilentlyContinue |
+  Select-Object LocalPort, OwningProcess,
+    @{n='Process'; e={ (Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).ProcessName }}
+
+# Any Core or module still running
+Get-Process nexuscore,notepadpp,obsidian,discord,telegram,ping,ai -ErrorAction SilentlyContinue |
+  Select-Object Id, ProcessName, StartTime
+```
+
+Anything listed that you did not deliberately leave running must be stopped:
+
+```powershell
+Stop-Process -Name nexuscore,notepadpp,obsidian,discord,telegram,ping,ai -ErrorAction SilentlyContinue
+```
+
+**Kill Core, not the modules.** Core owns its modules through a job object on
+Windows (KB-7) and a process group on Unix, so stopping Core stops them. Killing
+a module first leaves Core supervising a corpse. The list above names the modules
+too because that is the state to *check for* — if Core is gone and a module is
+still there, KB-7 has regressed and §3 is the section that says so.
+
+**Docker.** `docker ps` should be empty of `nexuscore-*`, `pg-a` and `pg-b`
+between sections unless the next one needs them. §6's two containers are the
+ones most often left running; they hold 5433/5434 and about 400 MB.
+
+```bash
+# BASH-A
+docker rm -f pg-a pg-b 2>/dev/null
+docker ps
+```
+
+**Stray environment.** §1 and §7 start a Core and it inherits every
+`NEXUSCORE_*` you have exported. A `NEXUSCORE_ADMIN_TOKEN` left over from §4
+silently changes the mock's token in §5 and makes the documented `dev-token`
+fail at the gate, which reads as a broken token gate. Clear what you are not
+using:
+
+```powershell
+Get-ChildItem env:NEXUSCORE_* | Select-Object Name, Value          # look
+Remove-Item env:NEXUSCORE_ADMIN_TOKEN -ErrorAction SilentlyContinue
+```
+
+### 0.5 What each section leaves running
+
+| § | Leaves behind | Kill it before |
+| --- | --- | --- |
+| 1 | nothing; the script stops its own Core | — |
+| 2 | a `postgres:16` container on 5432 | §6, if you want 5433/5434 clean |
+| 3 | nothing if it passed; **modules if check 4 failed** | anything |
+| 4 | nothing | — |
+| 5 | mock on 8080, Vite on 5173, both in their own windows | §9, which wants 8080 |
+| 6 | `pg-a` and `pg-b` on 5433/5434 | anything needing those ports |
+| 7 | nothing; the script stops its own Core | — |
+| 8 | **a Core you started by hand, on 8080** | §5, §9 |
+| 9 | **Core + four modules, deliberately** | end of session |
+
 ---
 
 ## 1 — PostgreSQL
+
+**Terminal:** BASH-A, at the repository root. **Leaves nothing running.**
 
 **Why the suite cannot.** No server and no `psql` client on the machine that
 runs it. Everything store-related is verified against `memstore`, and the two
@@ -56,16 +195,13 @@ been applied at all (KB-16).
   `NEXUSCORE_*` variables of your own, Core inherits them — clear them first
   rather than debugging the result.
 
-**How to get one**
+**Steps**
 
 ```bash
-cd deploy && docker compose -f docker-compose.dev.yml up -d
+# BASH-A, at /c/Projects/Claude/WinCore
+cd deploy && docker compose -f docker-compose.dev.yml up -d && cd ..
 export NEXUSCORE_DATABASE_URL='postgres://nexuscore:nexuscore-dev@127.0.0.1:5432/nexuscore?sslmode=disable'
-```
-
-**Run** — from the repository root:
-
-```bash
+psql "$NEXUSCORE_DATABASE_URL" -c 'SELECT 1'      # prove it before blaming the script
 ./scripts/manual/pg_test.sh
 ```
 
@@ -74,11 +210,14 @@ Exit status is the failure count.
 
 **Reading a failure**
 
-| Failure | Means |
-| --- | --- |
-| `table X is MISSING` | KB-32 — a migration was added after the volume was created. Apply `deploy/migrations/*.sql` by hand; every file is idempotent. |
-| `wal_level=replica` | `NEXUSCORE_SYNC_ENABLED` will be refused at boot. Needs a **PostgreSQL** restart, not a Core restart. |
-| `re-applying NNNN.sql` | A migration is not idempotent. The documented recovery for KB-32 is then unsafe, which is a bigger problem than the migration. |
+| Failure | Known cause | Fix |
+| --- | --- | --- |
+| `table X is MISSING` | KB-32 — a migration was added after the volume was created, and the image only runs init scripts on an empty data directory | `for f in deploy/migrations/*.sql; do psql "$NEXUSCORE_DATABASE_URL" -f "$f"; done` — every file is idempotent |
+| `wal_level=replica` | The server default. `NEXUSCORE_SYNC_ENABLED` will be refused at boot and §6 cannot run | Needs a **PostgreSQL** restart, not a Core restart |
+| `re-applying NNNN.sql` failed | A migration is not idempotent | Bigger than the test: the documented KB-32 recovery is then unsafe. Fix the migration |
+| `connection refused` | Container not up, or a native PostgreSQL holds 5432 instead | `docker ps`; see §2's port note |
+| `password authentication failed` | A native PostgreSQL on 5432 answered instead of the container | Stop the Windows service for the duration, or move the container's published port |
+| Check 7 fails to boot Core | A `NEXUSCORE_*` variable of yours was inherited | `env | grep NEXUSCORE` and clear everything but the URL |
 
 **Not covered:** concurrency. Every check is single-connection. Two Cores
 against one database is §6.
@@ -86,6 +225,8 @@ against one database is §6.
 ---
 
 ## 2 — Docker compose
+
+**Terminal:** BASH-A. **Destructive.** **Leaves a `postgres:16` on 5432.**
 
 **Why the suite cannot.** No Docker daemon.
 
@@ -102,30 +243,49 @@ This is the only way that fix stays honest.
   in the container's place, and the failures then read as compose defects (*"the
   compose `command:` line was lost"*) rather than as a port collision. This is
   the normal layout on Windows, where §1 is usually satisfied by an installed
-  service — stop it for the duration. Check 2 asserts the cluster identity seen
-  over the published port matches the one seen inside the container, so a
-  collision now fails by name instead of by accusation.
+  service — stop it for the duration:
+
+  ```powershell
+  # PS-A, elevated
+  Get-Service postgresql* | Stop-Service
+  ```
+
+  Check 2 asserts the cluster identity seen over the published port matches the
+  one seen inside the container, so a collision now fails by name instead of by
+  accusation.
 
 **Destructive.** Step 3 runs `docker compose down -v`, dropping the
-`nexuscore-postgres-data` volume. Set `ALLOW_DESTROY=1` to confirm.
+`nexuscore-postgres-data` volume. Set `ALLOW_DESTROY=1` to confirm. **Run this
+before §1**, or it destroys the database §1 just proved.
 
-**Run**
+**Steps**
 
 ```bash
+# BASH-A
 ALLOW_DESTROY=1 ./scripts/manual/docker_test.sh
 ```
 
 **Expect** — eight `PASS` lines and `== docker_test: 8 passed, 0 failed ==`.
 
-Check 5 is the interesting one: it **expects the new migration to be missing**.
-That is KB-32 reproducing on purpose. Check 6 then asserts the documented
-recovery actually recovers it. If check 5 *fails* — the table appears without
-the recovery — the postgres image has changed behaviour and KB-32 needs
-re-reading before anyone trusts it.
+**Reading a failure**
+
+| Failure | Known cause |
+| --- | --- |
+| Refuses with exit 2 | `ALLOW_DESTROY=1` not set. A refusal is not a failure |
+| Check 2: cluster identity differs | Something other than the container holds 5432 — almost always a native PostgreSQL service |
+| **Check 5 passes when it should fail** | Check 5 *expects the new migration to be missing* — that is KB-32 reproducing on purpose. If the table appears without the recovery, the postgres image changed behaviour and **KB-32 needs re-reading before anyone trusts it** |
+| Check 6 fails | The documented KB-32 recovery no longer recovers. That is the defect, not the test |
+| `no configuration file provided` | Wrong directory. The compose file is in `deploy/` and the script `cd`s there itself — you are not at the repository root |
+
+**Leaves running:** the compose stack. §1 wants it. Tear it down with
+`cd deploy && docker compose -f docker-compose.dev.yml down` when you are done
+with §1, §7 and §8.
 
 ---
 
 ## 3 — Windows process reaping
+
+**Terminal:** PS-A, at the repository root. **Nothing else may be running.**
 
 **Why the suite cannot.** It runs on Linux, where `reap_unix.go`'s process-group
 path is exercised by all six module harnesses on every run. `reap_windows.go` —
@@ -145,9 +305,12 @@ leave every module running and holding its port.
 - A native checkout, not a `\\wsl$` share. Ports 8241 and 8242 free.
 - PowerShell 5.1 or 7.x, ordinary user, no elevation.
 
-**Run** — from the repository root:
+**Steps**
 
 ```powershell
+# PS-A, at C:\Projects\Claude\WinCore
+go env GOOS                                    # must print: windows
+Get-Process nexuscore,ping -ErrorAction SilentlyContinue   # must print nothing
 powershell -ExecutionPolicy Bypass -File .\scripts\manual\windows_test.ps1
 ```
 
@@ -162,11 +325,22 @@ PASS  port: the module port was released
 == windows_test: 5 passed, 0 failed ==
 ```
 
-**Check 4 is the whole point.** If it fails, the job object was not created or
-not assigned. `attachToJob` runs after `cmd.Start` and treats its own failure as
-non-fatal by design — so a broken job object produces a Core that looks
-completely healthy. Look for the warning it logs at start, then read
-`core/internal/module/grpcmodule/reap_windows.go`.
+**Reading a failure**
+
+| Failure | Known cause |
+| --- | --- |
+| `go env GOOS` says `linux` | You are in WSL or have `GOOS` exported. This section is meaningless there |
+| build fails | Cross-compiling: this needs a real `windows/amd64` toolchain, not `GOOS=windows` from Linux |
+| **Check 4 fails** | **The whole point of the section.** The job object was not created or not assigned. `attachToJob` runs after `cmd.Start` and treats its own failure as non-fatal *by design* — so a broken job object produces a Core that looks completely healthy. Look for the warning it logs at start, then read `core/internal/module/grpcmodule/reap_windows.go` |
+| Check 5 fails but 4 passed | The process died and the port lingered: Windows `TIME_WAIT`, not a leak. Re-run; if it repeats, the module is not closing its listener |
+| Ports 8241/8242 busy at start | A previous failed run left modules behind — which is itself the KB-7 symptom. `Stop-Process -Name ping` and note it |
+
+**If check 4 fails, clean up by hand** — the failing case is precisely the one
+that leaves orphans:
+
+```powershell
+Stop-Process -Name ping,nexuscore -ErrorAction SilentlyContinue
+```
 
 **If it passes,** KB-7 can move from PARTLY FIXED to FIXED, with *Verified by*
 reading `manual: scripts/manual/windows_test.ps1`.
@@ -179,14 +353,18 @@ even though those two doors are not. Five minutes by hand closes it.
 
 ## 4 — Live Discord, Telegram and AI
 
+**Terminal:** PS-A for the credentials, then either PS-A or a bash launched
+*from it*. **Leaves nothing running.** Sends real messages.
+
 **Why the suite cannot.** No credentials, and credentials must never be
 fabricated. The harnesses already handle this correctly: they run their offline
 half and print `SKIP` for the live one, saying which variable would enable it.
 
-That means **steps 6, 7 and 8 report PASS while never contacting the service.**
-What is verified offline is real and worth having — health before start, secret
-scope, that a bad token fails cleanly without leaking, clean stop. What is not
-verified is every line that talks to the actual API.
+That means **steps 6, 7 and 8 of `autotest.sh` report PASS while never
+contacting the service.** What is verified offline is real and worth having —
+health before start, secret scope, that a bad token fails cleanly without
+leaking, clean stop. What is not verified is every line that talks to the actual
+API.
 
 **Required and how to get it**
 
@@ -204,15 +382,34 @@ message.
 | AI | `NEXUSCORE_AI_TEST_MODEL` | A model the endpoint actually serves. Setting the base URL without this is a hard failure, not a skip. |
 | AI | `NEXUSCORE_AI_TEST_API_KEY` | Required **even when the endpoint ignores it** — `aicheck` skips the live half on an empty key. Any non-empty placeholder works for a local server. |
 
-### Setting the variables
+### 4.1 Setting the variables
 
-**PowerShell.** Quote every value. A Telegram token contains `:`, which the
-parser reads as a scope separator when unquoted, and quote characters pasted
-from a rendered document are typographic (`'`), not quotes — both produce
-`Unexpected token ' in expression or statement`. `Read-Host` sidesteps the
-parser entirely:
+**On bash, type them once.** `scripts/manual/credentials.sh` is the one place
+these live: it reads a file `.gitignore` covers, refuses one other users on the
+machine can read, exports the set and reports what is missing.
+
+```bash
+# BASH-A
+./scripts/manual/credentials.sh --check      # writes a template on first run, exports nothing
+# fill in deploy/credentials.env, then:
+. scripts/manual/credentials.sh              # source it: exports, then reports
+```
+
+`--check` writes `deploy/credentials.env` from a template the first time you run
+it, then only reports. The file is gitignored and the script refuses to read one
+other users on the machine can read.
+
+Retyping a bot token into a terminal several times a week is how one ends up
+pasted into the wrong window or left in a shared shell history.
+
+**PowerShell has no equivalent yet.** Quote every value. A Telegram token
+contains `:`, which the parser reads as a scope separator when unquoted, and
+quote characters pasted from a rendered document are typographic (`'`), not
+quotes — both produce `Unexpected token ' in expression or statement`.
+`Read-Host` sidesteps the parser entirely:
 
 ```powershell
+# PS-A
 $env:NEXUSCORE_DISCORD_BOT_TOKEN       = Read-Host 'discord bot token'
 $env:NEXUSCORE_DISCORD_TEST_CHANNEL_ID = Read-Host 'discord channel id'
 $env:NEXUSCORE_TELEGRAM_BOT_TOKEN      = Read-Host 'telegram bot token'
@@ -228,21 +425,15 @@ They last for the session only. Confirm they exist before blaming a harness:
 Get-ChildItem env:NEXUSCORE_*
 ```
 
-**bash:**
-
-```bash
-export NEXUSCORE_TELEGRAM_BOT_TOKEN='123456789:AA...'
-export NEXUSCORE_TELEGRAM_TEST_CHAT_ID='987654321'
-```
-
-### Run
+### 4.2 Run
 
 `./autotest.sh` is bash. On Windows it needs Git Bash or WSL, and **variables
 set with `$env:` reach it only if bash is launched from that same PowerShell
-session** — a separately opened Git Bash window has its own environment and
-every live half will skip:
+window** — a separately opened Git Bash has its own environment and every live
+half will skip:
 
 ```powershell
+# PS-A, the same window that holds the tokens
 & 'C:\Program Files\Git\bin\bash.exe' ./autotest.sh   # steps 6-8 run live
 ```
 
@@ -252,6 +443,7 @@ not optional on Windows — Go's spawner needs the real extension — and `/tmp`
 does not exist there:
 
 ```powershell
+# PS-A
 $bin = "$env:TEMP\nexuscore-manual"
 New-Item -ItemType Directory -Force -Path $bin | Out-Null
 
@@ -288,16 +480,25 @@ PASS: telegram module honours the contract ...
 ```
 
 `discordcheck` prints `live: Gateway open, HealthCheck healthy`, `aicheck`
-prints `live: <base url> answered with model <model>: "..."`. **A remaining
-`SKIP` is not a pass** — it means the variable never reached the harness, which
-is the common failure here. `live send:` skips independently of `live:`, so
-seeing one and not the other means the id is missing, not the token.
+prints `live: <base url> answered with model <model>: "..."`.
 
 **And check the chat.** `live send:` reports that the event was *published*, not
 that Telegram delivered anything. The message arriving is the part of this test
 that no exit code covers.
 
-### Getting Discord to accept the connection
+**Reading a failure**
+
+| Symptom | Known cause |
+| --- | --- |
+| `live:` still says `SKIP` | The variable never reached the harness. Almost always a bash window opened separately from the PowerShell that holds the tokens. **A remaining SKIP is not a pass** |
+| `live send:` skips but `live:` ran | The token is fine and the *id* is missing. They gate independently |
+| Discord `Start` fails, token verifies | The Message Content intent — see 4.3. Close code `4014` |
+| Telegram 409 on `getUpdates` | A webhook is set. `deleteWebhook`, see 4.4 |
+| Telegram `403: bot can't initiate conversation` | You never messaged the bot. It cannot write first |
+| AI live half fails rather than skips | The base URL is set and the model is not served. That is deliberate — a wrong model is an error, not a skip |
+| AI first call times out | Cold model load after a reboot takes up to a minute; the harness allows three |
+
+### 4.3 Getting Discord to accept the connection
 
 The module identifies with `GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT`
 (`modules/discord/module.go`). **`MESSAGE_CONTENT` is a privileged intent.**
@@ -318,12 +519,13 @@ is why it asks for the intent rather than degrading.
 module identifies with no intents, needs no portal toggle, and publishes
 nothing inbound. `discordcheck`'s live half still passes: it opens the Gateway
 and sends a message, neither of which reads content. Use this if the toggle is
-unavailable — past 10,000 users Discord gates it behind a review.
+unavailable. **This is not enough for §9** — the scenario needs inbound content.
 
 **Diagnosing a `Start` failure.** Check the token against the REST API first,
 which needs no intents and no gateway:
 
 ```powershell
+# PS-A
 $h = @{ Authorization = "Bot $env:NEXUSCORE_DISCORD_BOT_TOKEN" }
 Invoke-RestMethod -Uri 'https://discord.com/api/v10/users/@me' -Headers $h
 Invoke-RestMethod -Uri 'https://discord.com/api/v10/gateway/bot' -Headers $h
@@ -337,10 +539,13 @@ Invoke-RestMethod -Uri 'https://discord.com/api/v10/gateway/bot' -Headers $h
 - `session_start_limit.remaining` near zero — you have burned the daily session
   budget on failed connections. It resets after `reset_after` milliseconds.
 
+`./scripts/manual/b6_preflight.sh` answers the intent question directly, without
+a Gateway connection — see §9.
+
 Discord: [Gateway intents](https://discord.com/developers/docs/events/gateway#gateway-intents),
 [close event codes](https://discord.com/developers/docs/topics/opcodes-and-status-codes#gateway-gateway-close-event-codes).
 
-### Getting a Telegram chat id
+### 4.4 Getting a Telegram chat id
 
 Message the bot first — `/start` in the private chat with it. `getUpdates`
 returns only what arrived after the bot existed, and Telegram refuses
@@ -348,6 +553,7 @@ returns only what arrived after the bot existed, and Telegram refuses
 initiate conversation with a user`).
 
 ```powershell
+# PS-A
 $t = $env:NEXUSCORE_TELEGRAM_BOT_TOKEN
 (Invoke-RestMethod "https://api.telegram.org/bot$t/getUpdates").result |
   ForEach-Object { $_.message.chat | Select-Object id, type, username, title }
@@ -359,11 +565,13 @@ set, which makes `getUpdates` return 409 — clear it with
 poll already consumed the update, so send another message.
 
 For a group, add the bot, send a message, and expect a negative id (`-100…` for
-supergroups). Privacy mode hides ordinary text from bots, so send
-`/start@YourBotName` to make it visible. `@userinfobot` gives your own user id,
-which equals your private chat id — but it does not replace messaging your bot.
+supergroups). **Privacy mode hides ordinary text from bots**, so send
+`/start@YourBotName` to make it visible — and for §9 you must disable it
+outright: `@BotFather` → `/setprivacy` → Disable, then remove and re-add the bot
+to the group. `@userinfobot` gives your own user id, which equals your private
+chat id — but it does not replace messaging your bot.
 
-### Getting a local AI endpoint
+### 4.5 Getting a local AI endpoint
 
 `ollama : The term 'ollama' is not recognized` means it is not installed, or was
 installed in this session and PATH is stale. Install from
@@ -417,6 +625,9 @@ cannot cost anything.
 
 ## 5 — The dashboard in a browser
 
+**Terminals:** PS-B (the mock) and PS-C (Vite), both in `web\`. Plus a browser.
+**Leaves both running** until you stop them.
+
 **Why the suite cannot.** No browser. `npm run test` covers `format.js` and SSE
 frame parsing — the two pieces with logic, 14 tests. **No component is
 covered.** A change to any of the eight — `ConfigPanel.jsx`, `EmptyState.jsx`,
@@ -428,42 +639,32 @@ no database — `web/mock/server.js` stands in for both. The mock listens on 808
 and the dashboard reaches it through Vite's proxy, so everything is same-origin
 and no CORS is involved.
 
+### 5.1 The token, before anything else
+
 **The admin token is `dev-token`** — but only if `NEXUSCORE_ADMIN_TOKEN` is
 unset. `web/mock/server.js` reads
-`process.env.NEXUSCORE_ADMIN_TOKEN || 'dev-token'`, so a session that still has
+`process.env.NEXUSCORE_ADMIN_TOKEN || 'dev-token'`, so a window that still has
 that variable from §4 or the smoke test hands the mock a *different* token
 without saying so, and `dev-token` is then correctly rejected at the gate. That
 reads as a broken token gate and is the opposite: the gate working.
 
-There is no token to obtain, and `dev-token` is the literal string rather than a
-stand-in for one. The mock invents its token; a real Core requires you to supply
-`NEXUSCORE_ADMIN_TOKEN` yourself (see [SETUP.md](SETUP.md)) and refuses to boot
-without it.
+```powershell
+# PS-B, before starting the mock
+Remove-Item env:NEXUSCORE_ADMIN_TOKEN -ErrorAction SilentlyContinue
+```
 
-**Read it off the mock's first line rather than deducing it.** On a successful
-start it prints both facts you need — that it bound the port, and which token it
-took:
+**Read the token off the mock's first line rather than deducing it.** On a
+successful start it prints both facts you need — that it bound the port, and
+which token it took:
 
 ```
 mock NexusCore Core listening on http://localhost:8080 (token: dev-token)
 ```
 
 If that line is absent, the mock is not running and nothing you type at the gate
-can work. Check which one is in play in **the mock's window**:
+can work.
 
-```powershell
-if ($env:NEXUSCORE_ADMIN_TOKEN) { $env:NEXUSCORE_ADMIN_TOKEN } else { 'dev-token' }
-```
-
-To force the documented one for this section:
-
-```powershell
-Remove-Item env:NEXUSCORE_ADMIN_TOKEN -ErrorAction SilentlyContinue
-```
-
-**Run.** The mock belongs in its **own window**, not in the background: two of
-the checks below require killing and restarting it, and you want its log
-visible.
+### 5.2 Starting the two processes
 
 **Use `npm.cmd`, not `npm`.** In PowerShell the bare name resolves to
 `npm.ps1`, and a default Windows execution policy refuses to load it:
@@ -476,24 +677,35 @@ scripts is disabled on this system.
 `npm.cmd` is the same npm through the batch shim, which no policy governs. It
 is the fix that needs no privilege and changes nothing outside this command.
 The alternative, if you would rather type `npm`, is
-`Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` — but note that
-this lasts only for the current window and is **not** inherited by the mock's
-window, which is why the block below passes `-ExecutionPolicy Bypass` to it
-explicitly.
+`Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` — but note that it
+lasts only for the current window and is **not** inherited by the other one, so
+you would need it in both PS-B and PS-C.
 
 ```powershell
+# PS-B — the Core stand-in. Keep this window; two checks need to kill and restart it.
 cd C:\Projects\Claude\WinCore\web
+Remove-Item env:NEXUSCORE_ADMIN_TOKEN -ErrorAction SilentlyContinue
 npm.cmd ci
+npm.cmd run mock
+```
 
-# The Core stand-in, in a window of its own.
-Start-Process powershell -ArgumentList '-NoExit','-ExecutionPolicy','Bypass','-Command',
-  'cd C:\Projects\Claude\WinCore\web; npm.cmd run mock'
-
-# The dashboard, here. Ctrl+C stops it.
-  npm.cmd run dev
+```powershell
+# PS-C — the dashboard. Ctrl+C stops it.
+cd C:\Projects\Claude\WinCore\web
+npm.cmd run dev
 ```
 
 Then open <http://localhost:5173>.
+
+Do not use `cd web && npm ci` or `npm run mock &` from PowerShell 5.1 — it has
+neither `&&` nor a trailing `&`, and both are parse errors rather than quiet
+no-ops. On Linux or macOS the original still applies:
+
+```bash
+cd web && npm ci
+npm run mock &
+npm run dev
+```
 
 `npm ci` reports two vulnerabilities. They are four dev-server advisories in
 `vite` and `esbuild`, two of them Windows-only, with no fix on the 5.x line this
@@ -508,17 +720,24 @@ only verifies the platform binary, and `node_modules/@esbuild/win32-x64/` is
 already installed as an optional dependency. If Vite ever does complain about a
 missing esbuild binary, `npm.cmd approve-scripts --allow-scripts-pending`.
 
-Do not use the `cd web && npm ci` and `npm run mock &` from a bash shell here.
-PowerShell 5.1 has neither `&&` nor a trailing `&`, and both are parse errors
-rather than quiet no-ops.
+### 5.3 The port trap, which costs an hour if you meet it cold
 
-**`EADDRINUSE: address already in use :::8080`** means something already holds
-the port — most often a `nexuscore.exe` left over from `smoke-test.sh` or an
-earlier mock whose window was closed without stopping it. Node reports the
-address as `:::8080` because it binds dual-stack IPv6; an IPv4-only listener on
-8080 collides just the same. Find the owner by name, not just by pid:
+**A dead mock presents as a token failure, not as a dead mock.** If the mock
+exits on `EADDRINUSE` and you carry on to the dashboard, Vite still proxies
+`/api` to 8080 — so the login form reaches whatever *else* holds that port,
+which has its own admin token and refuses yours. `TokenGate.jsx` reports **"The
+Core rejected that token"**, which is accurate and completely misleading: a Core
+did reject it, just not the one you meant to run. Every token you try will fail,
+including the right one.
+
+`EADDRINUSE: address already in use :::8080` most often means a `nexuscore.exe`
+left over from §8 or `smoke-test.sh`, or an earlier mock whose window was closed
+without stopping it. Node reports the address as `:::8080` because it binds
+dual-stack IPv6; an IPv4-only listener on 8080 collides just the same. Find the
+owner by name, not just by pid:
 
 ```powershell
+# PS-A
 Get-NetTCPConnection -LocalPort 8080,5173 -State Listen -ErrorAction SilentlyContinue |
   Select-Object LocalPort, OwningProcess,
     @{n='Process'; e={ (Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).ProcessName }}
@@ -529,10 +748,10 @@ mock, which is the better choice when the thing on 8080 is a Core you meant to
 keep:
 
 ```powershell
-# the mock's window
+# PS-B, the mock's window
 $env:PORT = '8090'; npm.cmd run mock
 
-# the dashboard's window — Vite proxies to wherever you point it
+# PS-C, the dashboard's window — Vite proxies to wherever you point it
 $env:NEXUSCORE_CORE_URL = 'http://localhost:8090'; npm.cmd run dev
 ```
 
@@ -541,20 +760,10 @@ processes, and `NEXUSCORE_CORE_URL` is what `vite.config.js` proxies `/api` and
 `/healthz` to. Setting one without the other gives a dashboard that loads and
 then fails every request, which looks like a broken build.
 
-**A dead mock presents as a token failure, not as a dead mock.** This is the
-trap worth knowing before it costs you an hour. If the mock exits on
-`EADDRINUSE` and you carry on to the dashboard, Vite still proxies `/api` to
-8080 — so the login form reaches whatever *else* holds that port, which has its
-own admin token and refuses yours. `TokenGate.jsx` reports **"The Core rejected
-that token"**, which is accurate and completely misleading: a Core did reject
-it, just not the one you meant to run. Every token you try will fail, including
-the right one.
-
-Confirm the mock owns the port before touching the browser. It exits
+**Confirm the mock owns the port before touching the browser.** It exits
 immediately on a conflict, so a `npm.cmd run mock` that stays up and prints its
-`listening on ... (token: ...)` line *is* the confirmation. Starting it in a
-second window does not help: both instances fail against the same occupied
-port.
+`listening on … (token: …)` line *is* the confirmation. Starting it in a second
+window does not help: both instances fail against the same occupied port.
 
 To ask 8080 directly what it is, without the browser or the proxy in the way:
 
@@ -565,8 +774,8 @@ Invoke-RestMethod http://localhost:8080/api/v1/modules -Headers @{ Authorization
 `echo`, `discord` and `obsidian` come back only from the mock. A `401` means
 something else holds the port and wants a different token. Note that `/healthz`
 answers `{status, uptime_sec}` from both the mock and a real Core — by design,
-since the mock mirrors the Core — so it cannot tell them apart. `/api/v1/modules`
-can.
+since the mock mirrors the Core — so it cannot tell them apart.
+`/api/v1/modules` can.
 
 If that call succeeds but the gate still refuses `dev-token`, the problem is not
 a cached credential — the dashboard stores nothing, so a reload already clears
@@ -574,26 +783,20 @@ everything there is to clear. Look again at which process owns 8080.
 
 Nothing in this repository listens on 8080 by default except a plain
 `nexuscore.exe` (`NEXUSCORE_LISTEN_ADDR` defaults to `:8080`). `smoke-test.sh`
-uses `:8099`, `windows_test.ps1` uses 8241/8242, `pg_test.sh` uses `:8231`, and
-`docker-compose.dev.yml` exposes only 5432 — so a collision here is a Core
-started by hand, or an application that has nothing to do with NexusCore.
+uses `:8099`, `windows_test.ps1` uses 8241/8242, `pg_test.sh` uses `:8231`,
+`restart_test.sh` uses `:8251`, and `docker-compose.dev.yml` exposes only 5432 —
+so a collision here is a Core started by hand, or an application that has
+nothing to do with NexusCore.
 
-On Linux or macOS the original still applies:
-
-```bash
-cd web && npm ci
-npm run mock &
-npm run dev
-```
+### 5.4 Part A — the checklist against the mock
 
 **What the mock gives you.** Three modules — `echo` running, `discord` stopped,
 `obsidian` failed with `secrets backend unavailable` — one seeded secret whose
 value must never be rendered, two seeded events, and a heartbeat event every
 five seconds so the stream visibly moves.
 
-**Checklist** — all fourteen, after any component change. The first nine run
-against the mock as started above; the last five each need the mock restarted
-with a switch, and are called out below.
+All fourteen, after any component change. The first nine run against the mock as
+started above; the last five each need the mock restarted with a switch.
 
 ```
 [ ] Token gate: a wrong token is refused with a visible message, not a blank page
@@ -629,30 +832,31 @@ with a switch, and are called out below.
   admin bearer token surviving a reload would be the defect, not the feature.
 - *Start/stop* — `discord` starts stopped and `obsidian` is failed, so both
   buttons have something to act on. The rail must change without a reload.
-- *Kill the mock* — Ctrl+C in its window, or close it. Watch the dashboard, do
-  not reload it: the point is what an already-open page does.
-- *Restart it* — `npm.cmd run mock` again in that window.
+- *Kill the mock* — Ctrl+C in PS-B, or close it. Watch the dashboard, do not
+  reload it: the point is what an already-open page does.
+- *Restart it* — `npm.cmd run mock` again in PS-B.
 - *Secrets* — `discord.bot_token` is seeded with the value
   `seed-value-never-returned`. Search the rendered page and the network
   responses for that string; finding it anywhere is a KB-26 failure.
 - *Empty states* — the mock seeds modules and events, so this check is
-  unreachable by default. Start it with the seeds off:
+  unreachable by default. Start it with the seeds off, **in PS-B** — the
+  variable has to reach `node`, and PS-C is a different process:
 
   ```powershell
   $env:NEXUSCORE_MOCK_EMPTY = '1'; npm.cmd run mock
   ```
 
-  Set it in the mock's own window — the variable has to reach `node`, and the
-  dashboard's window is a different process.
-
   No modules, no secrets, no events, no heartbeat — a fresh Core, which is the
-  state a developer otherwise never sees.
+  state a developer otherwise never sees. **Unset it afterwards** or every later
+  check runs against an empty mock:
+  `Remove-Item env:NEXUSCORE_MOCK_EMPTY`.
 
-- *The four failure checks* — every route in the mock succeeds, so the last
-  four are unreachable by default for the same reason empty states were.
+- *The four failure checks* — every route in the mock succeeds, so the last four
+  are unreachable by default for the same reason empty states were.
   `NEXUSCORE_MOCK_FAIL` makes chosen routes answer 500:
 
   ```powershell
+  # PS-B
   $env:NEXUSCORE_MOCK_FAIL = 'start'; npm.cmd run mock
   ```
 
@@ -663,7 +867,7 @@ with a switch, and are called out below.
 
   Run them one at a time. `start` and `config` together tell you less than
   either alone, because a dashboard that renders one error well can hide
-  another.
+  another. **Unset it between runs.**
 
   The last check needs no switch — stop the mock entirely and try to log in.
   `TokenGate.jsx` distinguishes `UnauthorizedError` from everything else, so
@@ -675,24 +879,21 @@ The sixth is the one that matters most and is easiest to skip: a dashboard that
 silently stops updating is worse than one that reports being down, because it
 looks exactly like a quiet system.
 
-### Run it once against a real Core
+### 5.5 Part B — run it once against a real Core
 
 Everything above tests the dashboard against `web/mock/server.js`. **The mock is
 a second, hand-maintained implementation of the Core's HTTP surface, and nothing
 checks that the two agree.** If a route drifts, the dashboard passes all
 fourteen checks and fails against the Core it ships with. The heartbeat defect
-found on 2026-08-03 was that drift in miniature: harmless, and proof that
-nobody was looking.
+found on 2026-08-03 ([KB-43](KNOWN_BUGS.md#kb-43)) was that drift in miniature:
+harmless, and proof that nobody was looking.
 
-So the mock's convenience is also its limit — and the cure is to run the
-checklist once against the real thing. A Core needs no database for this; the
-default store is in-memory.
-
-**Stop the mock first** — the Core wants the same port — and note the `cd`.
-Every block above this one leaves you in `web\`, where `.\core\cmd\nexuscore`
-does not exist and `.\bin\nexuscore.exe` resolves to `web\bin\`:
+**Stop the mock in PS-B first** — the Core wants the same port — and note the
+`cd`. Every block above leaves you in `web\`, where `.\core\cmd\nexuscore` does
+not exist and `.\bin\nexuscore.exe` resolves to `web\bin\`:
 
 ```powershell
+# PS-A, at the repository root. PS-B is now free; PS-C keeps running Vite.
 cd C:\Projects\Claude\WinCore
 go build -o bin\nexuscore.exe .\core\cmd\nexuscore
 
@@ -705,11 +906,11 @@ $env:NEXUSCORE_RULES_ENABLED  = 'true'
 
 `bin\` is gitignored and is the recommended output directory; `go build` creates
 it. The Core listens on `:8080`, which is where `vite.config.js` already points,
-so the dashboard needs no change — leave its window in `web\` running
-`npm.cmd run dev`, and log in with `manual-test-token`.
+so the dashboard needs no change — leave PS-C running `npm.cmd run dev`, and log
+in with `manual-test-token`.
 
-Two windows in two directories is the whole trap here: the Core is run from the
-repository root, Vite from `web\`.
+**Two windows in two directories is the whole trap here:** the Core is run from
+the repository root (PS-A), Vite from `web\` (PS-C).
 
 **Which checks transfer, and which do not.** Checks 1–8 and 10 apply unchanged
 and are the point of the exercise: they are the first evidence that the
@@ -725,8 +926,16 @@ Two differences to expect rather than report:
 - **A real secret.** `PUT /api/v1/secrets/{key}` seeds one — the value must
   still never render, and now the encryption is real too.
 
-**A production build is separately worth running:** `npm run build` (43 modules).
-It catches import errors that `vite dev` tolerates. Note that `autotest.sh` step
+**Teardown.** Ctrl+C the Core in PS-A and Vite in PS-C. Then clear the two
+variables, or §9 inherits `NEXUSCORE_ADMIN_TOKEN=manual-test-token` and the
+tokens will not match what you type there:
+
+```powershell
+Remove-Item env:NEXUSCORE_ADMIN_TOKEN,env:NEXUSCORE_WEBHOOK_SECRET,env:NEXUSCORE_MODULES,env:NEXUSCORE_RULES_ENABLED -ErrorAction SilentlyContinue
+```
+
+**A production build is separately worth running:** `npm.cmd run build` (43
+modules). It catches import errors that `vite dev` tolerates. `autotest.sh` step
 19 already runs both `npm test` and `npm run build`, so a green suite has covered
 that half — **the nine checks above are the entire value of this section**, and
 none of them is reachable from a terminal.
@@ -734,6 +943,8 @@ none of them is reachable from a terminal.
 ---
 
 ## 6 — Two-node replication
+
+**Terminal:** BASH-A. **Leaves `pg-a` and `pg-b` running on 5433/5434.**
 
 **Why the suite cannot.** Needs two PostgreSQL databases with
 `wal_level = logical`. `synccheck` runs its offline half — it asserts that every
@@ -755,8 +966,10 @@ to when 5432 is taken, so on a machine that satisfied §1 with a native install,
 use 5443/5444 there instead, and change the two `export` lines to match.
 
 ```bash
+# BASH-A
 docker run -d --name pg-a -e POSTGRES_PASSWORD=x -p 5433:5432 postgres:16 -c wal_level=logical
 docker run -d --name pg-b -e POSTGRES_PASSWORD=x -p 5434:5432 postgres:16 -c wal_level=logical
+sleep 5
 for p in 5433 5434; do
   for f in deploy/migrations/*.sql; do
     psql "postgres://postgres:x@127.0.0.1:$p/postgres?sslmode=disable" -f "$f"
@@ -781,6 +994,16 @@ which did not: `replicates`, `filtered`, `local-only`, `idempotent`,
 `aggregate`. **`filtered` and `local-only` matter more than `replicates`** — a
 sync that copies everything is easy and wrong.
 
+**Reading a failure**
+
+| Symptom | Known cause |
+| --- | --- |
+| Still `SKIP` | One of the two variables is unset, or set in a different window |
+| Refuses at boot naming `wal_level` | The containers were started without `-c wal_level=logical`. Recreate them; a running server cannot be changed without a restart |
+| `replicates` fails, everything else passes | **[KB-44](KNOWN_BUGS.md#kb-44).** Node B's address is not resolvable from inside node A's container. `127.0.0.1` inside a container is the container |
+| Everything passes but no rows crossed | The publication exists and streams nothing — see below |
+| `psql: could not connect` on 5433 | A native PostgreSQL fell back to 5433 at install time. Use 5443/5444 |
+
 **The silent failure to watch for:** `CREATE PUBLICATION` succeeds on
 `wal_level = replica`. The catalog row appears, nothing errors, and the
 publication streams nothing to anybody forever. Core checks the setting at
@@ -788,9 +1011,18 @@ startup and refuses rather than allow it — if you have bypassed that check, yo
 have bypassed the only thing standing between you and a replica that is quietly
 empty.
 
+**Teardown** — these two containers are the most commonly forgotten thing in
+this file:
+
+```bash
+docker rm -f pg-a pg-b
+```
+
 ---
 
 ## 7 — Restart and crash recovery
+
+**Terminal:** BASH-A. **Leaves nothing running.**
 
 **Why the suite cannot.** Checking what survives a restart requires the process
 to actually end. `workflowcheck` covers the in-process restart; it does not
@@ -814,6 +1046,7 @@ Three claims depend on it:
 **Run**
 
 ```bash
+# BASH-A
 ./scripts/manual/restart_test.sh
 ```
 
@@ -828,6 +1061,15 @@ Three claims depend on it:
 | `running` | **The bad outcome.** Nothing will ever advance that row and nothing will ever tell you. A permanent lie in the runs table. |
 | `done` | **Worse.** It did not finish, and something recorded that it did. |
 
+**Reading a failure**
+
+| Symptom | Known cause |
+| --- | --- |
+| Refuses with exit 2 | `NEXUSCORE_DATABASE_URL` unset |
+| Port 8251 in use | A previous run of this script died without cleaning up. `Stop-Process -Name nexuscore` |
+| Checks 1–2 fail (nothing reloaded) | You are pointed at `memstore`, not Postgres. The URL is set but wrong, and Core fell back |
+| Check 4 says `running` | The abandon-on-boot path did not run. Read `workflows.Engine`'s startup, not the test |
+
 **Not covered:** killing Core mid-write. This stops Core *between* operations —
 the common case, not the cruel one. Torn writes are the database's problem and
 its answer is a transaction; to test that, `kill -9` during a burst rather than
@@ -835,15 +1077,16 @@ between two.
 
 ---
 
----
+## 8 — Driving the stored components by hand
 
-## 8 — Driving the four stored components by hand
+**Terminals:** PS-A holds a Core you start yourself; BASH-B drives it with
+`curl` and `psql`. **Leaves a Core on :8080 — stop it before §5 or §9.**
 
 **Why this is here.** The rule engine, the scheduler, the task manager and the
 workflow engine each have a harness that proves the component offline
 (`rulescheck`, `schedulercheck`, `taskcheck`, `workflowcheck`, steps 11-16).
 None of them shows you the thing an operator actually does: create the stored
-row over HTTP against a real Core and watch it fire.
+row against a real Core and watch it fire.
 
 All four need `pgstore`, because all four store their configuration and
 `memstore` starts empty at every boot — a `memstore` Core with the scheduler on
@@ -853,81 +1096,123 @@ These moved here from `TESTING.md`, which had grown a second half that
 duplicated `SETUP.md` and was superseded by `smoke-test.sh` and
 `scenario-test.sh`. These four were the only part of it nothing else covered.
 
-**Required:** §1 green, `NEXUSCORE_DATABASE_URL` set, and the matching
-`NEXUSCORE_*_ENABLED` flag for whichever one you are exercising.
+**Which of the four have an HTTP API, and which do not**
+
+This decides whether you use `curl` or `psql`, and it has changed:
+
+| Component | API | How you create one |
+| --- | --- | --- |
+| Rules | **Yes** — `GET/POST/PUT/DELETE /api/v1/rules`, `GET /api/v1/rules/budget` | `curl`. KB-1 is fixed |
+| Workflows | **Yes** — `GET/POST/PUT/DELETE /api/v1/workflows`, plus `/runs` and `/stats` | `curl` |
+| Scenarios | **Yes** — `GET/POST/DELETE /api/v1/scenarios`, `GET /api/v1/scenarios/stats` | `curl`, or save a note. §9 |
+| Schedules | **No** | `psql` |
+| Tasks | **No** | `psql`, and nothing writes one yet |
+
+**Start the Core once, for all of §8** — in PS-A, and leave it:
+
+```powershell
+# PS-A, at C:\Projects\Claude\WinCore
+$env:NEXUSCORE_DATABASE_URL     = 'postgres://nexuscore:nexuscore-dev@127.0.0.1:5432/nexuscore?sslmode=disable'
+$env:NEXUSCORE_ADMIN_TOKEN      = 'manual-8'
+$env:NEXUSCORE_WEBHOOK_SECRET   = 'manual-8-secret'
+$env:NEXUSCORE_RULES_ENABLED    = 'true'
+$env:NEXUSCORE_SCHEDULER_ENABLED= 'true'
+$env:NEXUSCORE_WORKFLOWS_ENABLED= 'true'
+.\bin\nexuscore.exe
+```
+
+Everything below runs in **BASH-B**, against that Core:
+
+```bash
+# BASH-B
+export B='http://localhost:8080' AUTH='Authorization: Bearer manual-8'
+export NEXUSCORE_DATABASE_URL='postgres://nexuscore:nexuscore-dev@127.0.0.1:5432/nexuscore?sslmode=disable'
+curl -s -H "$AUTH" "$B/healthz"        # prove the Core answers before anything else
+```
 
 ### 8.1 Rule engine, by hand
 
 `rulescheck` proves the engine against the real bus and store. This proves the
-*deployment* — that a rule written to the database is loaded by a running Core
-and fires on a real webhook. It needs Postgres, because with `memstore` there
-is no way to get a rule in front of a running Core at all.
+*deployment* — that a rule created against a running Core fires on a real
+webhook.
 
-There is **no rules API yet** (`KNOWN_BUGS.md` **KB-1**), so the rule goes in
-with SQL. That is the point of doing this by hand once.
+**There is a rules API now.** Use it: `POST /api/v1/rules` validates the body,
+takes effect immediately without a restart, and is what the dashboard and
+`scenario-test.sh` both use. Inserting into the `rules` table with SQL
+(`deploy/migrations/0003_rules.sql` for the schema; the columns are `name`,
+`topic`, `match_field`, `match_value`, `action_kind`, `action_topic`, `enabled`)
+still works, still needs a restart or `NEXUSCORE_RULES_RELOAD_INTERVAL`, and
+skips every validation the route performs — do that only to test the loader.
 
 ```bash
-# 1. Schema, including the rules table.
-psql "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0003_rules.sql
+# BASH-B
+curl -s -H "$AUTH" -X POST -H 'Content-Type: application/json' -d '{
+  "name":"github opened -> notepadpp",
+  "topic":"webhook.github",
+  "field":"action",
+  "equals":"opened",
+  "action":{"kind":"publish","topic":"module.notepadpp.write_request"}}' \
+  "$B/api/v1/rules"
 
-# 2. One rule: any signed webhook from "github" whose payload says
-#    action=opened becomes a Notepad++ write request.
-psql "$NEXUSCORE_DATABASE_URL" -c "
-INSERT INTO rules (name, topic, match_field, match_value, action_kind, action_topic, enabled)
-VALUES ('github opened -> notepadpp', 'webhook.github', 'action', 'opened',
-        'publish', 'module.notepadpp.write_request', true);"
+curl -s -H "$AUTH" "$B/api/v1/rules"          # it is there, and live
+```
 
-# 3. Start Core with the engine on. It logs the rule count at startup.
-export NEXUSCORE_RULES_ENABLED=true
-./nexuscore
-#   level=INFO msg="rules: engine started" rules=1 max_chain_depth=3 …
+Then send a signed webhook whose payload matches. The signature is HMAC-SHA256
+of the raw body with `NEXUSCORE_WEBHOOK_SECRET`:
 
-# 4. Send a signed webhook whose payload matches (see §6, Webhook route, for
-#    the signature). A payload with "action":"opened" and the path/content the
-#    Notepad++ module expects should write the file; "action":"closed" should
-#    write nothing.
+```bash
+# BASH-B
+body='{"action":"opened","path":"from-webhook.txt","content":"hello\n"}'
+sig="$(printf '%s' "$body" | openssl dgst -sha256 -hmac 'manual-8-secret' -hex | sed 's/^.*= //')"
+curl -s -X POST -H "X-NexusCore-Signature: $sig" -H 'Content-Type: application/json' \
+     -d "$body" "$B/api/v1/webhooks/github"
 ```
 
 **Expected:** the matching webhook produces **two** events in
 `GET /api/v1/events` — the `webhook.github` one, and a
-`module.notepadpp.write_request` with `"source":"rules"` and the *same* payload
-— and the file appears in the watched folder. The non-matching one produces
-only the first.
+`module.notepadpp.write_request` with `"source":"rules"` and the *same* payload —
+and, if a Notepad++ module is running, the file appears in the watched folder. A
+payload with `"action":"closed"` produces only the first.
 
-**After changing a rule in the database**, either restart Core or set
-`NEXUSCORE_RULES_RELOAD_INTERVAL=30s` before starting it. There is nothing to
-call `Reload()` until a rules API exists.
+```bash
+curl -s -H "$AUTH" "$B/api/v1/events?limit=10" | grep -o 'module.notepadpp.write_request'
+curl -s -H "$AUTH" "$B/api/v1/rules/budget"    # why a rule stopped firing
+```
+
+| Symptom | Known cause |
+| --- | --- |
+| `503` from `/api/v1/rules` | `NEXUSCORE_RULES_ENABLED` is not set on the Core in PS-A |
+| Rule created, nothing fires | The webhook signature is wrong — a `401` on the webhook route, which is a different response from the rule not matching |
+| Rule fires once, then never | The process-lifetime ceiling. `GET /api/v1/rules/budget` says so |
+| SQL-inserted rule does nothing | No reload. Restart Core, or set `NEXUSCORE_RULES_RELOAD_INTERVAL=30s` before starting it |
 
 **Do not point a rule at `module.ai.completion_request` and leave it running.**
-Nothing caps spend yet — `KNOWN_BUGS.md` **KB-2**.
+The rule engine's limits apply, but they are counts, not money — KB-2's fix caps
+actions and KB-28 is why no cap is denominated in currency.
 
 ### 8.2 Scheduler, by hand
 
 `schedulercheck` proves the Scheduler against the real bus and store. This
 proves the *deployment* — that a schedule written to the database is loaded by a
-running Core and fires on the clock. It needs Postgres, because with `memstore`
-there is no way to get a schedule in front of a running Core at all.
+running Core and fires on the clock.
 
-There is **no schedules API yet**, so the schedule goes in with SQL. That is the
-point of doing this by hand once.
+**There is no schedules API.** The schedule goes in with SQL, and the Core must
+be restarted to pick it up. That is the point of doing this by hand once.
 
 ```bash
-# 1. Schema, including the schedules table.
+# BASH-B — Core in PS-A must be stopped for step 2 to take effect
 psql "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0004_schedules.sql
-
-# 2. One schedule. Use a short interval for the test — a real one would be
-#    "0 7 * * *". The name is the topic, so it must be lowercase letters,
-#    digits and hyphens.
 psql "$NEXUSCORE_DATABASE_URL" -c "
 INSERT INTO schedules (name, cron_expr, enabled)
 VALUES ('heartbeat', '@every 1m', true);"
+```
 
-# 3. Start Core with the scheduler on. It logs the schedule count, the zone it
-#    resolved, and one line per schedule started.
-export NEXUSCORE_SCHEDULER_ENABLED=true
-./nexuscore
-#   level=INFO msg="scheduler: schedule started" schedule=… name=heartbeat cron="@every 1m" topic=scheduler.heartbeat.fired
-#   level=INFO msg="scheduler: started" schedules=1 location=Europe/Prague reload_interval=0s
+Restart the Core in PS-A. It logs the schedule count, the zone it resolved, and
+one line per schedule started:
+
+```
+level=INFO msg="scheduler: schedule started" schedule=… name=heartbeat cron="@every 1m" topic=scheduler.heartbeat.fired
+level=INFO msg="scheduler: started" schedules=1 location=Europe/Prague reload_interval=0s
 ```
 
 **Expected:** within a minute, `GET /api/v1/events` contains a
@@ -936,19 +1221,20 @@ naming the schedule, its id, its expression and the firing time — and the same
 event arrives live on `GET /api/v1/events/stream`.
 
 ```bash
-curl -s -H "Authorization: Bearer $NEXUSCORE_ADMIN_TOKEN" \
-  'http://localhost:8080/api/v1/events?limit=5' | jq '.[] | select(.source=="scheduler")'
+# BASH-B
+curl -s -H "$AUTH" "$B/api/v1/events?limit=5" | grep -o 'scheduler.heartbeat.fired'
 ```
 
 **To make it do something**, add a rule — this is the composition the two plans
-exist for, and the Scheduler on its own is deliberately inert:
+exist for, and the Scheduler on its own is deliberately inert. Over the API this
+time, because rules have one:
 
 ```bash
-psql "$NEXUSCORE_DATABASE_URL" -c "
-INSERT INTO rules (name, topic, action_kind, action_topic, enabled)
-VALUES ('heartbeat -> notepadpp', 'scheduler.heartbeat.fired',
-        'publish', 'module.notepadpp.write_request', true);"
-export NEXUSCORE_RULES_ENABLED=true
+curl -s -H "$AUTH" -X POST -H 'Content-Type: application/json' -d '{
+  "name":"heartbeat -> notepadpp",
+  "topic":"scheduler.heartbeat.fired",
+  "action":{"kind":"publish","topic":"module.notepadpp.write_request"}}' \
+  "$B/api/v1/rules"
 ```
 
 Each firing should now produce **two** events: the `scheduler.heartbeat.fired`
@@ -961,9 +1247,12 @@ something obviously different (`NEXUSCORE_SCHEDULER_TIMEZONE=UTC`) and confirm
 the startup log's `location=` says so. An unknown zone is refused at boot with
 the variable named, not silently ignored.
 
-**After changing a schedule in the database**, either restart Core or set
-`NEXUSCORE_SCHEDULER_RELOAD_INTERVAL=30s` before starting it. There is nothing
-to call `Reload()` until a schedules API exists.
+| Symptom | Known cause |
+| --- | --- |
+| Core refuses to boot | `0004_schedules.sql` not applied. Unlike tasks, the scheduler fails the whole boot on a missing table |
+| Nothing fires | The name must be lowercase letters, digits and hyphens — it becomes the topic |
+| Schedule edited, old behaviour | No reload. Restart, or `NEXUSCORE_SCHEDULER_RELOAD_INTERVAL=30s` |
+| Fires at the wrong hour | `location=` in the startup log is not the zone you assumed |
 
 **Two things worth knowing before you rely on this.** A Core that is down when a
 schedule was due simply misses that firing — there is no catch-up and no record
@@ -977,25 +1266,17 @@ and stop firing with only a log line to say so. `docs/ROADMAP.md` part 4.
 
 `taskcheck` proves the RPC and the store against a real gRPC connection. This
 proves the *deployment* — that a task a module reports is readable afterwards.
-It needs Postgres, because there is **no tasks API** and with `memstore` there
-is no way to see a task at all.
 
-There is a second reason this section is short: **no module reports task status
-yet**. `modules/ai` is the obvious first caller and building it is Part F's
-work, so until then the only way to create a task against a running Core is a
-client of your own speaking `CoreService`. What you can verify today is the
-schema and the read path.
+**There is no tasks API**, and there is a second reason this section is short:
+**no module reports task status yet**. `modules/ai` is the obvious first caller
+and building it is Part F's work, so until then the only way to create a task
+against a running Core is a client of your own speaking `CoreService`. What you
+can verify today is the schema and the read path.
 
 ```bash
-# 1. The tasks table. Note that unlike 0004, a Core started without this
-#    migration boots and serves normally — nothing loads tasks at startup.
+# BASH-B
 psql "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0005_tasks.sql
 
-# 2. There is no environment variable to set. Task reporting is on for every
-#    module that chooses to use it, and invisible to every module that does not.
-./nexuscore
-
-# 3. Read the table. This is the query a GET /api/v1/tasks would answer.
 psql "$NEXUSCORE_DATABASE_URL" -c "
 SELECT id, module_id, kind, status, error, updated_at
   FROM tasks ORDER BY updated_at DESC LIMIT 20;"
@@ -1024,6 +1305,210 @@ completion. `docs/ROADMAP.md` part 5.
 
 ### 8.4 Workflows, by hand
 
+`workflowcheck` proves the engine offline. This proves the *deployment* — that a
+workflow created against a running Core runs its steps in order and records the
+run, and that a run interrupted by a restart comes back `failed` rather than
+`running` (which is §7's check 4, from the other side).
+
+**Workflows have a full API.** Create one, then trigger it:
+
+```bash
+# BASH-B
+curl -s -H "$AUTH" -X POST -H 'Content-Type: application/json' -d '{
+  "name":"note then announce",
+  "trigger":"webhook.deploy",
+  "trigger_field":"action",
+  "trigger_equals":"released",
+  "steps":[
+    {"name":"write the note","topic":"module.notepadpp.write_request"},
+    {"name":"say so","topic":"module.telegram.send_request"}
+  ]}' "$B/api/v1/workflows"
+
+curl -s -H "$AUTH" "$B/api/v1/workflows"        # it is there
+```
+
+Trigger it with a signed webhook, exactly as in 8.1 but on `webhook.deploy` with
+`"action":"released"`. Then read the run:
+
+```bash
+curl -s -H "$AUTH" "$B/api/v1/workflows/runs"       # newest first
+curl -s -H "$AUTH" "$B/api/v1/workflows/runs/<id>"  # the steps, in order
+curl -s -H "$AUTH" "$B/api/v1/workflows/stats"
+```
+
+**Expected:** one run, `status: done`, with both steps recorded in the order
+written and each carrying the triggering payload through unchanged. The workflow
+engine sequences; it does not transform.
+
+| Symptom | Known cause |
+| --- | --- |
+| `503` from `/api/v1/workflows` | `NEXUSCORE_WORKFLOWS_ENABLED` not set on the Core in PS-A |
+| A step reports success against a stopped module | **[KB-34](KNOWN_BUGS.md#kb-34), open by decision.** A step with no `result_topic` is fire-and-forget and cannot mean more than "the request was sent". Do not "fix" it by making `result_topic` required — that removes four of five modules from every workflow |
+| A step spends money without a cap | **[KB-33](KNOWN_BUGS.md#kb-33), open.** The workflow engine publishes without going through `rules.Engine`'s budget |
+| Run stuck at `running` after a restart | §7 check 4 failed. That is the defect |
+
+**Teardown for all of §8** — Ctrl+C the Core in PS-A, then clear the variables so
+§5 and §9 do not inherit them:
+
+```powershell
+Remove-Item env:NEXUSCORE_ADMIN_TOKEN,env:NEXUSCORE_WEBHOOK_SECRET,env:NEXUSCORE_RULES_ENABLED,env:NEXUSCORE_SCHEDULER_ENABLED,env:NEXUSCORE_WORKFLOWS_ENABLED -ErrorAction SilentlyContinue
+```
+
+---
+
+## 9 — The scenario, for real (B6)
+
+**Terminals:** BASH-A for the preflight, PS-A for the Core, BASH-B for the two
+rules. Plus Notepad++, Obsidian, Discord and Telegram — the real ones.
+**Leaves Core and four modules running, deliberately.**
+
+Everything at once, and the only section whose last step cannot be a script.
+[ORDER_OF_WORK.md B6](ORDER_OF_WORK.md) is done when **you type `foo` in a
+Discord channel and the bot says `bar`, because of a note you saved in
+Notepad++**.
+
+That final step is irreducibly human, and not for the boring reason. The engine
+ignores any message whose author is a bot (SCENARIO_SPEC §6) — a deliberate
+guard against two Cores in one channel talking to each other for ever. So a
+harness that sent the message as the bot would be exercising a path the design
+switches off. Somebody has to type.
+
+**Prerequisites:** §1 green, §4 green (both bots live), and a Windows host with
+Notepad++ and Obsidian installed. Nothing from §5 or §8 still listening on 8080.
+
+### 9.1 Preflight
+
+Everything *before* the human step is checkable in advance, and three of B6's
+four traps are silent when you meet them live — the module starts, the bot
+connects, and nothing arrives.
+
+```bash
+# BASH-A
+. scripts/manual/credentials.sh
+export NEXUSCORE_DATABASE_URL='postgres://nexuscore:nexuscore-dev@127.0.0.1:5432/nexuscore?sslmode=disable'
+export NEXUSCORE_NOTEPADPP_FOLDER_PATH='/c/Users/you/NexusNotes'
+export NEXUSCORE_OBSIDIAN_VAULT_PATH='/c/Users/you/ObsidianVault'
+
+./scripts/manual/b6_preflight.sh
+```
+
+It sends nothing and inserts nothing. The one thing it writes is a dot-prefixed
+probe file in each folder, removed immediately, because "is this folder
+writable" cannot be answered on Windows by looking.
+
+| Trap | Symptom if you meet it live instead |
+| --- | --- |
+| Migrations not applied ([KB-16](KNOWN_BUGS.md#kb-16)) | Core starts cleanly, then the first write fails and blames whichever module wrote first |
+| Discord Message Content intent off | Every message arrives with empty content; no scenario ever matches; nothing is logged |
+| Telegram privacy mode on | Group messages never arrive at all |
+| Both folder modules on one folder ([KB-9](KNOWN_BUGS.md#kb-9)) | The second module refuses to start, and says which one holds it |
+
+**Expect** — a `PASS` line per check, then
+`== b6_preflight: N passed, 0 failed — ready for B6 ==` and the exact command to
+start Core.
+
+- A missing prerequisite is a **refusal — exit 2**, not a failure.
+- A **`SKIP` exits 1 and says "Not ready"**. B6 needs every check; a skipped one
+  is not a passed one.
+
+### 9.2 Start it
+
+Take the command the preflight printed. In outline, from PS-A at the repository
+root:
+
+```powershell
+mkdir bin -Force
+foreach ($m in 'notepadpp','obsidian','discord','telegram') { go build -o "bin\$m.exe" "./modules/$m" }
+go build -o bin\nexuscore.exe .\core\cmd\nexuscore
+
+$env:NEXUSCORE_ADMIN_TOKEN     = 'b6-token'
+$env:NEXUSCORE_WEBHOOK_SECRET  = 'b6-secret'
+$env:NEXUSCORE_SECRETS_KEY     = '<32 random bytes, base64>'
+$env:NEXUSCORE_DATABASE_URL    = 'postgres://…'
+$env:NEXUSCORE_RULES_ENABLED   = 'true'
+$env:NEXUSCORE_SCENARIO_ENABLED= 'true'
+$env:NEXUSCORE_MODULES         = 'notepadpp,obsidian,discord,telegram'
+$env:NEXUSCORE_MODULE_NOTEPADPP_COMMAND = '.\bin\notepadpp.exe'
+$env:NEXUSCORE_MODULE_OBSIDIAN_COMMAND  = '.\bin\obsidian.exe'
+$env:NEXUSCORE_MODULE_DISCORD_COMMAND   = '.\bin\discord.exe'
+$env:NEXUSCORE_MODULE_TELEGRAM_COMMAND  = '.\bin\telegram.exe'
+$env:NEXUSCORE_NOTEPADPP_FOLDER_PATH    = 'C:\Users\you\NexusNotes'
+$env:NEXUSCORE_OBSIDIAN_VAULT_PATH      = 'C:\Users\you\ObsidianVault'
+.\bin\nexuscore.exe
+```
+
+**The bot tokens go in the secrets store, not the environment** — under
+`discord.bot_token` and `telegram.bot_token` ([SETUP.md](SETUP.md) §4). §4's
+harness variables are for the harnesses; a module reads its own credential from
+secrets and fails to start without it.
+
+### 9.3 The two transfer rules
+
+```bash
+# BASH-B
+export B='http://localhost:8080' AUTH='Authorization: Bearer b6-token'
+curl -s -H "$AUTH" -X POST -H 'Content-Type: application/json' -d '{
+  "name":"a saved file is read","topic":"module.notepadpp.file_changed",
+  "field":"op","equals":"created",
+  "action":{"kind":"publish","topic":"module.notepadpp.read_request"}}' "$B/api/v1/rules"
+curl -s -H "$AUTH" -X POST -H 'Content-Type: application/json' -d '{
+  "name":"what was read is written to the vault","topic":"module.notepadpp.read_result",
+  "action":{"kind":"publish","topic":"module.obsidian.write_request"}}' "$B/api/v1/rules"
+```
+
+### 9.4 The note, and the human step
+
+Save this in the Notepad++ folder as `bot rules.txt`:
+
+```
+# bot rules
+
+input "foo"
+output "bar"
+
+require "quote"
+store "quotes"
+```
+
+Then check, in this order:
+
+1. `curl -s -H "$AUTH" "$B/api/v1/scenarios"` lists it, sourced
+   `notepadpp:bot rules.txt`.
+2. The same note appears in the Obsidian vault — that is B1's transfer.
+3. **Type `foo` in the Discord channel.** The bot answers `bar`.
+4. Type something containing `quote`. The note in Notepad++ gains a line:
+   `  { …what you typed… }`. That is B5.
+5. `curl -s -H "$AUTH" "$B/api/v1/scenarios/stats"` shows the replies and
+   captures counted.
+
+**Expect the note to grow.** B5 appends every capture back into it, one `{ … }`
+line per matched message. That is the feature, not a leak.
+
+**Reading a failure**
+
+| Symptom | Known cause |
+| --- | --- |
+| The note never appears in `/api/v1/scenarios` | The first transfer rule is missing, or the save produced `op: modified` rather than `created` — Notepad++'s delete-and-rewrite save setting. Watch `/api/v1/events` for what `op` actually arrived |
+| Scenario loaded, bot silent | Message Content intent (§4.3), or the bot is not in that channel. `/api/v1/scenarios/stats` shows whether a reply was refused by the engine's own limit |
+| Bot answers in Discord but not Telegram | Privacy mode (§4.4) |
+| Capture stored but the note gains no line | The note was deleted or renamed. The append is refused with `cannot append to …` in the log — **[KB-53](KNOWN_BUGS.md#kb-53)**: nothing unloads a scenario when its note goes away, so it keeps matching |
+| The note grows every second | Two folder modules on one folder, or the write guard is not suppressing. The preflight's KB-9 check should have caught the first |
+| One module failed to start | The log names the reason per module. A folder claim conflict says which module holds the folder and where the marker is |
+
+**Teardown.** Ctrl+C the Core in PS-A — that stops the four modules with it
+through the job object. Then confirm:
+
+```powershell
+Get-Process nexuscore,notepadpp,obsidian,discord,telegram -ErrorAction SilentlyContinue
+```
+
+**Anything still listed is a KB-7 regression**, and §3 is the section that
+proves it. The folder claim markers (`.nexuscore-folder-owner`) are removed on a
+clean stop and reclaimed automatically on the next start if they are not — you
+never need to delete one by hand.
+
+---
+
 ## Results on record
 
 | § | Run | Host | Outcome |
@@ -1031,10 +1516,25 @@ completion. `docs/ROADMAP.md` part 5.
 | 4 | 2026-08-03 | Windows, `autotest.sh` under Git Bash | **PASS, live.** All three live halves contacted the real service. Discord: Gateway open with the Message Content intent enabled in the portal, message delivered to the channel. Telegram: polling healthy, message delivered to the chat. AI: local Ollama `llama3.2:latest` at `http://localhost:11434/v1` answered. Both messages were confirmed by eye in the client, which is the half `live send:` cannot report. |
 | 5 | 2026-08-03 | Windows, Chrome, `web/mock/server.js` | **PASS, 9 of 9.** Including the two that matter most: killing the mock produced "unreachable" rather than a silent freeze, and restarting it re-established the stream. Empty states pass under `NEXUSCORE_MOCK_EMPTY=1` — the panels explain themselves rather than showing empty boxes. Check 2 was recorded as a failure and was not one; the checklist was wrong, see [KB-42](KNOWN_BUGS.md#kb-42). No component defect was found. |
 
-**Five of the seven are now on record.** §1, §2 and §3 were run on 2026-07-31
-and 2026-08-02 (see the *Verified by* column in
-[KNOWN_BUGS.md](KNOWN_BUGS.md) for KB-16, KB-32 and KB-7). §6 and §7 remain,
-and both need PostgreSQL — §2's compose file is the cheapest way to get it.
+**Five of the nine are on record.** §1, §2 and §3 were run on 2026-07-31 and
+2026-08-02 (see the *Verified by* column in [KNOWN_BUGS.md](KNOWN_BUGS.md) for
+KB-16, KB-32 and KB-7). §6 and §7 remain, and both need PostgreSQL — §2's
+compose file is the cheapest way to get it. §8 and §9 have never been run.
+
+**What §4 still does not cover, after that run.**
+
+- **The inbound half of Discord and Telegram.** Both harnesses open a
+  connection, report health, and send. Neither waits for a message to arrive,
+  so `onMessage` and the Telegram polling handler have never been observed
+  turning a real inbound message into a bus event. That is a gap in the
+  harness, not in the credentials — see `ROADMAP.md`. **§9 closes it**, because
+  the scenario only works if an inbound message becomes an event.
+- **`NEXUSCORE_DISCORD_INBOUND=false`.** The send-only path is covered by unit
+  tests in `modules/discord`, not by a live run. The run on record used the
+  default, with the privileged intent enabled.
+- **A paid AI provider.** Ollama is free and local, so nothing about billing,
+  rate limits, or a provider's error shapes was exercised. KB-28 stays open on
+  reasoning alone.
 
 **§5 note — the mock's heartbeat ignores module status.** Stopping `echo` in the
 rail does not stop `module.echo.tick` arriving every five seconds, because
@@ -1043,28 +1543,43 @@ consults the module map. The rail and the stream are both behaving correctly;
 the mock is the thing being inconsistent. Do not read it as a start/stop
 failure.
 
-**What §4 still does not cover, after that run.**
+---
 
-- **The inbound half of Discord and Telegram.** Both harnesses open a
-  connection, report health, and send. Neither waits for a message to arrive,
-  so `onMessage` and the Telegram polling handler have never been observed
-  turning a real inbound message into a bus event. That is a gap in the
-  harness, not in the credentials — see `ROADMAP.md`.
-- **`NEXUSCORE_DISCORD_INBOUND=false`.** The send-only path is covered by unit
-  tests in `modules/discord`, not by a live run. The run on record used the
-  default, with the privileged intent enabled.
-- **A paid AI provider.** Ollama is free and local, so nothing about billing,
-  rate limits, or a provider's error shapes was exercised. KB-28 stays open on
-  reasoning alone.
+## What could not be done from a Claude session, and must be done here
+
+Everything in this list was written, reasoned about and — where anything at all
+could be exercised — checked against stubs. **None of it has met the real
+thing.** It is here rather than in a commit message because a blocked session's
+honest output is the work plus an explicit statement of what is unverified
+([FIXING.md](FIXING.md) §4), and because this is the list somebody works
+through.
+
+Ordered by what blocks the most.
+
+| # | What | Why it could not be done | Who unblocks it | Section |
+| --- | --- | --- | --- | --- |
+| 1 | **`git checkout -- web/package-lock.json`** | An `npm install` chasing the web build rewrote it; the sandbox cannot delete on the mounted folder | you, one command | — |
+| 2 | **§9 — B6 itself.** No live run of the scenario has ever happened | Needs a Windows host, two bot tokens, PostgreSQL and the real editors — all phase 0 | you | [§9](#9--the-scenario-for-real-b6) |
+| 3 | **`scripts/manual/b6_preflight.sh` against real services.** Its refusals, version and migration checks, folder checks and both API parsers were exercised against stubs reproducing the documented response shapes — including Discord `flags` with bit 18, bit 19 and neither | No PostgreSQL, no Discord, no Telegram | you | [§9.1](#91-preflight) |
+| 4 | **§3 — Windows job objects (KB-7).** The one path with no automated coverage anywhere | Linux sandbox. WSL does not count: it runs the Unix path | you, a Windows box | [§3](#3--windows-process-reaping) |
+| 5 | **§6 and §7** — replication and restart recovery | Need PostgreSQL, and §6 needs two | you | [§6](#6--two-node-replication), [§7](#7--restart-and-crash-recovery) |
+| 6 | **§8.1 and §8.4 as rewritten.** The rule and workflow walkthroughs now use the HTTP API instead of raw SQL. The routes are exercised by `scenario-test.sh`; **these exact `curl` invocations are not** | Needs a Core on Postgres | you | [§8](#8--driving-the-stored-components-by-hand) |
+| 7 | **§5 — every dashboard component.** `npm run build` cannot run in the sandbox either: `npm install` fixes rollup's per-platform binary, and then vite fails emptying `dist/` because the sandbox cannot delete on the mounted folder. Expected to pass on Windows; it is `autotest.sh` step 19's only red line | No browser, no DOM in `node --test` | you | [§5](#5--the-dashboard-in-a-browser) |
+| 8 | **B4's dashboard panel.** Deliberately not built: rules, workflows and scenarios all have full APIs and no panel, and writing UI that cannot be rendered or tested is the confident-wrong-fix case | Same as 7 | you, or a session with a browser | `ORDER_OF_WORK.md` B4 |
+| 9 | **[KB-53](KNOWN_BUGS.md#kb-53)** — a deleted note keeps answering. Registered, not fixed; the harm B5 could have caused is closed | In scope but out of the block's scope; it is a design change, not a bug fix | anyone, ~15 lines | [§9.4](#94-the-note-and-the-human-step) |
+| 10 | **A module instance named exactly `api`** would collide with `scenario.APISource`'s prefix and its captures would silently never write back | Needs a naming rule in Core for a scenario-package reason | anyone, if it ever matters | — |
+| 11 | **Repo hygiene.** Five `*.go.<digits>` stale copies, `modules/discord/discord` and `tmp-watch/mail.txt` are still **committed** — `.gitignore` does not untrack | `git rm --cached`, which the sandbox cannot do safely on a mount | you | — |
+
+**Nothing in this list is marked done anywhere.** If you find a document that
+claims otherwise, that document is wrong and this table is right.
 
 ## When you have run these
 
-Update the *Verified by* column in `KNOWN_BUGS.md` for anything they cover, and
-say which host it was verified on — "Windows 11, 2026-07-31" ages honestly in a
-way that "verified" does not.
+Record what you ran and on which host, in *Results on record* above. "Windows
+11, 2026-08-05" ages honestly; "verified" does not.
 
-Anything still unverified after all seven stays unverified in writing. That is
-the whole discipline: [FIXING.md §4](FIXING.md) exists so that a blocked session
-produces *the fix, the test file, the instructions, and an explicit statement
-that it is unverified* — never a claim that something was checked when it was
-reasoned about instead.
+Then update the *Verified by* column in [KNOWN_BUGS.md](KNOWN_BUGS.md) for
+anything a run closed — `manual: scripts/manual/<file>` naming the file, never
+`defectcheck` for something `defectcheck` cannot reach. An entry claiming a
+check that does not exist is worse than one honestly marked unverified;
+[FIXING.md](FIXING.md) §4 is the rule.

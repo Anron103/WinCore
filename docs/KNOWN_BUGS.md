@@ -10,7 +10,7 @@ still has a regression check in `core/cmd/defectcheck`, and each still carries
 the reasoning a future change needs in order not to undo it. They moved so that
 this file answers one question only: *what is broken right now.*
 
-**The index below stays complete.** All 48 entries are listed, fixed and live
+**The index below stays complete.** All 53 entries are listed, fixed and live
 alike, and the last column says which file holds the body. Source comments
 across the tree cite `docs/KNOWN_BUGS.md KB-N`; every one of those still lands
 here and is forwarded from this table, so nothing was orphaned by the split.
@@ -45,7 +45,7 @@ non-fix next to it:
 
 Ordered by how much they block the system doing what it was built for.
 
-## Index — all 48, fixed and live
+## Index — all 53, fixed and live
 
 | Ref | What | Status | Verified by | Body |
 | --- | --- | --- | --- | --- |
@@ -56,8 +56,8 @@ Ordered by how much they block the system doing what it was built for.
 | [KB-5](FIXED_BUGS.md#kb-5) | `echo` doubled every event; the store was unbounded | **FIXED** | `defectcheck` ×3 | FIXED_BUGS |
 | [KB-6](FIXED_BUGS.md#kb-6) | One SSE client ate the whole shutdown budget | **FIXED** | `defectcheck`, measured live | FIXED_BUGS |
 | [KB-7](#kb-7) | Module processes got orphaned | **FIXED** | manual: scripts/manual/windows_test.ps1 — Windows 11, native PowerShell 5.1, 2026-08-02 | here |
-| [KB-8](#kb-8) | The bus dropped at 64 events per subscriber, silently | **PARTLY FIXED** | `defectcheck` ×2 | here |
-| [KB-9](#kb-9) | Two folder watchers can be pointed at one folder | **OPEN** | `defectcheck` asserts it is still open | here |
+| [KB-8](#kb-8) | The bus dropped at 64 events per subscriber, silently | **PARTLY FIXED** | `defectcheck` ×3 | here |
+| [KB-9](#kb-9) | Two folder watchers can be pointed at one folder | **FIXED** | `defectcheck`, `folderkit` ×9, `scenario-test.sh` step 14 | here |
 | [KB-10](#kb-10) | A dropped subscription is never re-established | **OPEN** | not checked — needs KB-20 | here |
 | [KB-11](#kb-11) | `SubscribeEvents` had no readiness signal | **HALF FIXED** | Core sends it; no module waits on it yet | here |
 | [KB-12](#kb-12) | The webhook route requires the admin token | **OPEN, BY DECISION** | `defectcheck` asserts it is still open | here |
@@ -68,7 +68,7 @@ Ordered by how much they block the system doing what it was built for.
 | [KB-17](#kb-17) | Losing `NEXUSCORE_SECRETS_KEY` is unrecoverable | **BY DESIGN** | n/a | here |
 | [KB-18](FIXED_BUGS.md#kb-18) | Module ids were unvalidated | **FIXED** | `defectcheck` | FIXED_BUGS |
 | [KB-19](FIXED_BUGS.md#kb-19) | `store.Store` carried two unrelated responsibilities | **FIXED** | compiles; no behaviour to check | FIXED_BUGS |
-| [KB-20](#kb-20) | Six near-identical modules and seven near-identical harnesses | **OPEN** | design finding, not runtime behaviour | here |
+| [KB-20](#kb-20) | Six near-identical modules and seven near-identical harnesses | **PARTLY FIXED** | `modulekit`/`folderkit` shipped; lifecycle still ×5 | here |
 | [KB-21](FIXED_BUGS.md#kb-21) | Cosmetic: error prefixes, body messages, stale comments, missing docs | **FIXED** | `defectcheck` ×2 | FIXED_BUGS |
 | [KB-22](#kb-22) | A rename is two uncorrelated events | **OPEN** | module-level, documented | here |
 | [KB-23](#kb-23) | Watch coverage gaps: network shares, queue overflow, bulk moves | **OPEN, PARTLY INHERENT** | inherent to OS notification | here |
@@ -89,6 +89,11 @@ Ordered by how much they block the system doing what it was built for.
 | [KB-46](#kb-46) | Nothing stopped a second copy of one Core running the same modules | **PARTLY FIXED ×2** | `instance` tests ×12, `scenario-test.sh` ×2; orphan adoption open, cross-machine deferred | here |
 | [KB-47](FIXED_BUGS.md#kb-47) | A workflow test's own noise evicted the event it was waiting for | **FIXED** | `-count=20`: 7/20 fail before, 0/20 after | FIXED_BUGS |
 | [KB-48](FIXED_BUGS.md#kb-48) | `scenario-test.sh` compared a Windows pid against bash's job number | **FIXED** | step 20 prints the pid it matched | FIXED_BUGS |
+| [KB-49](FIXED_BUGS.md#kb-49) | A write request with no `content` field wrote an empty file over your data | **FIXED** | `defectcheck`, `scenario-test.sh` step 9 | FIXED_BUGS |
+| [KB-50](FIXED_BUGS.md#kb-50) | A module's settings were compiled in, so two instances shared one folder | **FIXED** | `defectcheck`, `modulekit` tests, `scenario-test.sh` step 11 | FIXED_BUGS |
+| [KB-51](FIXED_BUGS.md#kb-51) | A lock naming a recycled pid refused every future boot | **FIXED** | `defectcheck`, `instance` tests ×2 | FIXED_BUGS |
+| [KB-52](FIXED_BUGS.md#kb-52) | Running the test suite wrote into the developer's real credential store | **FIXED** | `defectcheck`, `scenario-test.sh` step 2 | FIXED_BUGS |
+| [KB-53](#kb-53) | Deleting a note does not turn its scenario off | **OPEN** | `scenario-test.sh` step 15 provokes it | here |
 | [KB-37](#kb-37) | `memstore` and `pgstore` answer the same list query in different orders | **FIXED** | `memstore` tests, manual: `go test` — Windows, 2026-08-03 | here |
 | [KB-38](#kb-38) | Replacing the secrets file fails on Windows while anything is reading it | **FIXED** | `TestSaveIsAtomic` — Windows, 2026-08-03 | here |
 | [KB-39](#kb-39) | Two tests asserted POSIX behaviour on every platform, and failed on Windows | **FIXED** | `go test` — Windows, 2026-08-03 | here |
@@ -100,7 +105,7 @@ Ordered by how much they block the system doing what it was built for.
 
 ## The live worklist
 
-Twenty-nine entries below. If you are picking work up, these are the only ones
+Thirty entries below. If you are picking work up, these are the only ones
 with anything left to do:
 
 | Blocks a real use | Ref |
@@ -111,6 +116,7 @@ with anything left to do:
 | Postgres cannot be brought up or upgraded without hand-applied migrations | [KB-16](#kb-16) |
 | Two watchers on one folder, and renames that arrive as two events | [KB-9](#kb-9), [KB-22](#kb-22) |
 | The bus still drops past the buffer, and `?limit=` still lies below zero | [KB-8](#kb-8), [KB-31](#kb-31) |
+| A deleted note goes on answering as if it were still there | [KB-53](#kb-53) |
 | Core adopts a module process it never spawned, and two Cores on one database are uncoordinated | [KB-46](#kb-46) |
 
 ---
@@ -183,7 +189,8 @@ pkill -f 'bin/(obsidian|notepadpp|ai|discord|telegram|ping)'
 ## KB-8
 ### The bus dropped at 64 events per subscriber, silently
 
-**Status: PARTLY FIXED.** The silence is fixed. The drop is by design and stays.
+**Status: PARTLY FIXED.** The silence is fixed and now reaches over HTTP. The
+drop itself is by design and stays.
 
 **Symptom.** Events were missing. No error, no log line, no metric.
 
@@ -218,9 +225,14 @@ made it feel handled. Documented is not observable.
   knowing. The rule engine is the first subscriber whose dropped event means an
   action did not happen — that is the sharpest case and it is why this
   mattered.
-- **Nothing exposes the counters over HTTP.** *Mitigation:* the log line is
-  there; `Bus.Stats()` is available to anything in-process. A
-  `GET /api/v1/bus` was left out as scope.
+- ~~**Nothing exposes the counters over HTTP.**~~ **Done.**
+  `GET /api/v1/bus` reports the process total and one entry per live
+  subscription — pattern, buffered, capacity, drops. It is the question
+  `/api/v1/rules/budget` and `/api/v1/scenarios/stats` answer for their
+  components: *why did something not happen*, answerable without a log on a
+  machine you may not be on. The number worth watching is **buffered against
+  capacity**: a subscriber near its ceiling is the one about to start dropping,
+  before `dropped` moves at all.
 - **A drop before you subscribed is not yours and is not counted for you.**
   *Mitigation:* documented on `Subscription.Dropped` — it is a lower bound on
   "events you did not see".
@@ -234,7 +246,7 @@ problem for a worse one, and `defectcheck` asserts the policy has *not* changed.
 ## KB-9
 ### Two folder watchers can be pointed at the same folder
 
-**Status: OPEN**, and more dangerous than before.
+**Status: FIXED**, including the half this entry said no check could reach.
 
 **Symptom.** Every save produces two events on two topics, and each module
 announces the other's writes.
@@ -242,45 +254,99 @@ announces the other's writes.
 **Why.** `modules/obsidian` and `modules/notepadpp` are the same watcher under
 two names, and each self-write guard is **per-process** — it suppresses that
 module's own writes and knows nothing about its twin's. Nothing in the design
-says which module owns a folder, and nothing checks for overlap at startup.
+said which module owns a folder, and nothing checked for overlap at startup.
 
-**Why it is worse now.** With KB-1 fixed, the loop is *writable*: a rule
-answering `module.obsidian.note_changed` with a `module.notepadpp.write_request`
-and a rule doing the reverse is an unbounded write loop across two modules, and
-it takes two `INSERT`s or two `POST`s. **The rule engine's chain-depth bound
-does not save you** — the bound counts hops through the engine, and this chain
-*leaves* the engine on every pass (engine → module → filesystem → module →
-engine), so each `note_changed` arrives as a fresh depth-0 event.
+**Why it was worse than it looked.** With KB-1 fixed the loop is *writable*: a
+rule answering `module.obsidian.note_changed` with a
+`module.notepadpp.write_request` and a rule doing the reverse is an unbounded
+write loop across two modules, and it takes two `POST`s. **The rule engine's
+chain-depth bound does not save you** — the bound counts hops through the
+engine, and this chain *leaves* the engine on every pass (engine → module →
+filesystem → module → engine), so each `note_changed` arrives as a fresh depth-0
+event.
 
-**The fix.** Short term, a startup check that refuses overlapping roots. Long
-term, resource ownership stated somewhere Core can see — which is the same
-answer the two-Cores case needs.
+**The fix.** A claim marker **inside the folder**: `.nexuscore-folder-owner`,
+naming the module id, host, pid and time. A folder module takes it at Start,
+before anything is watched, and refuses to start if a *different* module holds
+it. `proto/modulekit/folderkit/owner.go`.
 
-**Why it is not done.** The short-term check is awkward where it needs to live:
-folder paths are per-module environment variables that Core deliberately does
-not interpret (`grpcmodule` spawns with `os.Environ()` and Core never reads
-`NEXUSCORE_OBSIDIAN_VAULT_PATH`). Adding a Core-side check means Core starts
-knowing what a module's settings *mean*, which is the seam the whole design
-avoids. That is a real obstacle, not an excuse — but it is why this is not a
-ten-line fix.
+**Why it works, and why it is not the fix this entry originally proposed.** The
+original candidate was a startup check comparing resolved paths, and this entry
+named four things that defeat it — symlinks, bind mounts, case-insensitive
+filesystems, network paths spelled two ways — plus one it called unreachable:
+two *Cores* on one synced folder, where "no per-process check ever sees the
+other".
 
-**Where the candidate fix fails, and the mitigation.**
+All five fall away once the check is not about paths at all. Every spelling of a
+folder reaches the same directory, so every spelling finds the same marker;
+there is nothing to normalise. And a synced folder syncs the marker, so the Core
+on the other machine does see it — the medium that made the second case
+impossible for a path check is the medium that makes it work here. A claim from
+another host is refused whatever its pid says, because a pid from another
+machine means nothing locally.
 
-- **A startup path check is defeated by symlinks, bind mounts, case-insensitive
-  filesystems and network paths spelled two ways.** *Mitigation:* resolve with
-  `filepath.EvalSymlinks` and compare cleaned absolute paths; accept that it
-  catches the honest mistake and not the adversarial one.
-- **It cannot help two Cores.** The Windows one and the Linux one pointed at
-  the same synced folder do this across machines, and no per-process check ever
-  sees the other. *Mitigation:* none short of ownership metadata in the folder
-  itself.
+It is `core/internal/instance`'s shape (KB-46, KB-51) one layer down: a record
+naming the holder, a liveness check, and a dead holder reclaimed rather than
+left to be deleted by hand. The marker's name starts with a dot, so the watchers
+ignore it and claiming a folder produces no event of its own.
 
-**Meanwhile:** KB-2's action limits bound the *rate* of such a loop even though
-they do not prevent it, and `/api/v1/rules/budget` shows it happening.
+**A holder is dead when its pid is gone *or recycled*.** The first version of
+this took `processAlive` alone, which was `instance`'s check from before KB-51 —
+the copy was made from the wrong side of that fix. A marker survives a crash or
+a power loss, and pids are not unique over time, so after a reboot the recorded
+pid very likely belongs to something ordinary and the module refused to start
+forever, naming a pid that was not NexusCore. `liveOwner` now compares the
+holder's `claimed_at` against the process's own start time, exactly as
+`instance` does, with the same 30-second tolerance and the same "a zero time is
+not evidence of reuse" guard.
+
+**Why it was not done sooner.** The obstacle this entry named was real: a
+Core-side check would mean Core reading `NEXUSCORE_OBSIDIAN_VAULT_PATH` and so
+knowing what a module's settings *mean*, which is the seam the design avoids.
+The answer was that the check does not belong in Core at all. The module knows
+its own folder; the folder is where the claim goes.
+
+**Where the fix fails, and the mitigation.**
+
+- **The same module id claiming twice is allowed**, because that is a restart.
+  Two *instances* named `notes-a` and `notes-b` are different ids and are
+  refused correctly; two Cores each running an instance called `notepadpp` on
+  one synced folder are refused by the host check. What is not caught is one
+  machine running two processes under one id, which KB-46's instance lock
+  already refuses one layer up.
+- **A folder that cannot be written to cannot be claimed.** A read-only folder
+  now fails at Start rather than being watched. *Mitigation:* that is arguably
+  correct — these modules write into their folder by design — but it is a
+  behaviour change for a read-only watch, and it is stated here rather than
+  discovered.
+- **A crash on machine A leaves a claim that machine B cannot reclaim.** No
+  liveness check crosses hosts, and `claimed_at` is written once at Start and
+  never refreshed, so there is no freshness signal to fall back on either.
+  *Mitigation:* the refusal names the file and says it can be removed, which is
+  the one case where deleting the marker is the right answer. Giving machine B
+  a real answer needs the holder to refresh `claimed_at` on a timer; that is a
+  heartbeat, and it is not built.
+- **The staleness check is best-effort on non-Linux Unix.** `processStartedAt`
+  reads `/proc/<pid>/stat`, which macOS and the BSDs do not have, so there it
+  answers "unknown" and the check falls back to the bare pid — the pre-KB-51
+  behaviour on the platforms this does not run on in practice. Windows uses
+  `GetProcessTimes` and needs no fallback.
 
 **Refuse.** Making the self-write guard shared between the two modules in one
 process. It fixes the single-machine case, hides the design question, and does
-nothing for two Cores.
+nothing for two Cores — which is exactly the half this fix reaches.
+
+Also refuse copying a liveness check a third time. Two copies of
+`processAlive`/`processStartedAt` now exist — `core/internal/instance` and
+`proto/modulekit/folderkit` — because a module may not import `core/internal`,
+and this entry is what a stale copy costs. KB-20 carries that.
+
+**Verified by** `defectcheck` (KB-9), nine checks in `proto/modulekit/folderkit`
+including the symlink, other-host, recycled-pid and no-claim-time cases, and
+`scenario-test.sh` step 14: two modules pointed at one folder, exactly one
+starts, and the reason is in both the module list and the log. The recycled-pid
+check was verified by removing the comparison, flipping it, and dropping its
+zero-time guard in turn — three mutations, each caught by a different check.
 
 ---
 
@@ -549,18 +615,42 @@ the admin token. That trades an unrecoverable key for a guessable one.
 ## KB-20
 ### Six near-identical modules and seven near-identical harnesses
 
-**Status: OPEN**, and now the blocker for two other entries.
+**Status: PARTLY FIXED**, and still the blocker for two other entries.
+
+**What has shipped.** `proto/modulekit` holds the spawn env-var names, the "who
+am I" resolution and `Serve`; all six modules import it. `proto/modulekit/
+folderkit` holds the folder payload shapes, the op vocabulary, the path rules,
+the atomic write, the read, the census and the self-write guard — measured in
+lines carried *twice*: `guard.go` 56 → 1, `payload.go` 92 → 21, `folder.go`
+237 → 22, against 376 lines carried once. It also fixed KB-45 and KB-50 on the
+way, and it is where KB-9's claim marker lives.
+
+**What has not.** The **lifecycle**: `runState`, the teardown ordering and the
+refuse-then-drain shutdown are still the same code in `ai`, `discord`,
+`notepadpp`, `obsidian` and `telegram` — five copies, which is what this entry
+counted at the start. That is the half KB-10 and KB-11 need, so both stay
+blocked. The `core/cmd/*` harnesses are also still the same program seven times.
+
+Counted, not assumed: `grep -c runState modules/*/ *.go` answers 11 or 12 in
+each of the five. A status of "done" for this entry has to survive that grep.
+
+**Why the distinction matters.** The duplication this entry exists to stop has
+already cost something real *inside the fixed half*: `folderkit` copied
+`core/internal/instance`'s liveness check and copied the version from before
+KB-51, so a claim marker naming a recycled pid refused a folder forever. Both
+copies now carry the fix. A third copy of a liveness check is the thing to
+refuse.
 
 **Symptom.** Every cross-cutting fix — KB-10, KB-11's module half, the
 lifecycle, the env-var names — has to be made six times, and will drift.
 
-**Why.** A module may not import `core/internal/*`, and there is nowhere else
+**Why.** A module may not import `core/internal/*`, and there was nowhere else
 to put shared code, so each plan copied the previous one. `modules/ping`,
-`discord`, `telegram`, `ai`, `obsidian` and `notepadpp` re-declare the spawn
-env-var names and have the same `main.go` six times; `runState`, the teardown
-ordering and the refuse-then-drain lifecycle are the same code five times.
-`modules/notepadpp` is `modules/obsidian` with different nouns. The `core/cmd/*`
-harnesses are the same program seven times over now.
+`discord`, `telegram`, `ai`, `obsidian` and `notepadpp` re-declared the spawn
+env-var names and had the same `main.go` six times; `runState`, the teardown
+ordering and the refuse-then-drain lifecycle are the same code five times —
+still. `modules/notepadpp` was `modules/obsidian` with different nouns. The
+`core/cmd/*` harnesses are the same program seven times over now.
 
 **The fix.** A small helper under `proto/` — the one place both sides may
 import — holding the env-var constants, a `Serve(ModuleServiceServer)` entry
@@ -570,9 +660,15 @@ every module at once. Then a second helper for "watch a folder, write into it
 safely, do not echo yourself". Plus a shared "stand up real Core infrastructure
 and register one out-of-process module" test helper for the harnesses.
 
-**Why it is not done.** It is a refactor of six modules with no behaviour
-change, which is a plan, not a sweep. Doing it badly in the middle of a defect
-pass would risk six working modules to save future typing.
+The first and second exist (`proto/modulekit`, `proto/modulekit/folderkit`).
+**What remains is the lifecycle and the resubscribe**, which is the part KB-10
+and KB-11 are waiting on, and the harness helper.
+
+**Why the rest is not done.** It is a refactor of five modules' shutdown paths
+with no behaviour change, which is a plan, not a sweep. Doing it badly in the
+middle of a defect pass would risk five working modules to save future typing —
+and the shutdown path is where a wedged module hangs Core, so it is the worst
+place to be careless.
 
 **Where the fix fails, and the mitigation.**
 
@@ -1428,6 +1524,64 @@ collision and missed the address.
 
 ---
 
+
+## KB-53
+### Deleting a note does not turn its scenario off
+
+**Status: OPEN.** Found by B5, which is where it stopped being invisible.
+
+**Symptom.** Delete a note that had directives in it. The bot goes on answering
+from it, and captures go on being filed, for as long as Core runs. Nothing in
+the log says why.
+
+**Reproduce.** `scenario-test.sh` step 15 does it on purpose: it deletes the note
+and sends a matching message, and the engine still asks for the capture to be
+appended. The step asserts the *consequence* is contained, not that the defect is
+gone.
+
+**Why.** The engine loads a scenario from `read_result` and unloads one when the
+note compiles to nothing — that is what emptying a note does, and it is the only
+removal path there is. A **deleted** file produces `file_changed`/`note_changed`
+with `op: "deleted"` and no `read_result` at all, and the engine subscribes to
+neither. `docs/SCENARIO_SPEC.md` only ever documented emptying, so this is a gap
+in the design rather than a mistake in the code.
+
+**Why it matters more since B5.** A capture now writes back into the note that
+produced it. With the note gone there is nothing to write into, and the naive
+behaviour — create it — puts back a file the user deleted, holding the appended
+lines and none of the directives. The self-write guard suppresses the change, so
+nothing recompiles and nothing notices; the resurrected file grows on every
+matched message. **That half is closed:** `folderkit.ContentFor` refuses an
+append to a file that is not there and says why. What is still open is the
+scenario going on matching.
+
+**The fix.** The engine handles a delete the way it handles an empty note:
+subscribe to the two change topics, and on `op: "deleted"` remove the scenario
+whose `Source` is `<module id>:<path>`. `Load` already has the removal; this is
+a second way to reach it.
+
+**Why it works.** `Source` is exactly `<module id>:<path>`, built in
+`onReadResult` from the same two values a delete event carries, so the key is
+already there and needs no new bookkeeping.
+
+**Why it was not done sooner.** It was not visible. A scenario nobody can see is
+still answering looks like the bot working, and the folder is the source of
+truth only for notes that *exist* — nothing in B1–B4 ever asked what an absent
+one means.
+
+**Where the fix fails, and the mitigation.** The two folder modules name their
+change topic differently on purpose — `file_changed` and `note_changed` are the
+module's public contract — so the engine has to match both, which is the one
+place it would learn a module's vocabulary. *Mitigation:* two suffix constants
+beside the three it already has, matched the same way; it learns two strings, not
+what a module's settings mean. A rename with no delete event (KB-22) still leaves
+a stale scenario, and that is KB-22's to fix.
+
+**Refuse.** Unloading on *any* change event rather than on a delete. A save is a
+change too, and a scenario that unloaded on every save would be off for as long
+as the re-read took.
+
+---
 
 ## KB-46
 ### Nothing stopped a second copy of one Core running the same modules

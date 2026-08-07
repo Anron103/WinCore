@@ -3,6 +3,8 @@
 package instance
 
 import (
+	"time"
+
 	"golang.org/x/sys/windows"
 )
 
@@ -41,4 +43,31 @@ func processAlive(pid int) bool {
 	}
 	const stillActive = 259 // STILL_ACTIVE
 	return code == stillActive
+}
+
+// processStartedAt reports when the process with this pid was created, and
+// whether that could be determined at all.
+//
+// It is what makes a recycled pid distinguishable from the holder — see
+// holderIsStale. GetProcessTimes gives the creation time directly, so unlike
+// the Linux half this needs no clock-tick assumption and no boot time.
+//
+// The same narrow right the liveness check uses: PROCESS_QUERY_LIMITED_-
+// INFORMATION is enough for GetProcessTimes and is granted across integrity
+// levels, so this still answers for a Core running as a service.
+func processStartedAt(pid int) (time.Time, bool) {
+	if pid <= 0 {
+		return time.Time{}, false
+	}
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
+		return time.Time{}, false
+	}
+	defer windows.CloseHandle(h)
+
+	var creation, exit, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(h, &creation, &exit, &kernel, &user); err != nil {
+		return time.Time{}, false
+	}
+	return time.Unix(0, creation.Nanoseconds()).UTC(), true
 }

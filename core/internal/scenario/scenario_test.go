@@ -307,6 +307,126 @@ func TestCaptureAndGiveRoundTrip(t *testing.T) {
 	}
 }
 
+// B5: a capture appears in the note that asked for it, as an append addressed
+// to the module the note lives in — not to the module the message came from.
+func TestACaptureIsWrittenBackIntoTheNote(t *testing.T) {
+	e, bus, _ := newTestEngine(t)
+	sc, err := Parse("bot-rules", "notepadpp:bot rules.txt", "require \"tag\"\nstore \"quotes\"")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Load(sc)
+
+	sub := bus.Subscribe("module.notepadpp.write_request")
+	defer bus.Unsubscribe(sub)
+
+	// The message arrives on discord; the note lives in notepadpp. Getting this
+	// wrong sends the append to whichever chat module happened to be talking.
+	bus.Publish(context.Background(), eventbus.Event{
+		ID: "1", Topic: "module.discord.message_received", Source: "discord",
+		Payload: []byte(`{"channel_id":"1","content":"they tagged as pawns","author_bot":false}`),
+	})
+
+	evt, ok := waitFor(t, sub, "module.notepadpp.write_request")
+	if !ok {
+		t.Fatal("no capture was written back to the note")
+	}
+	var got struct {
+		Path    string `json:"path"`
+		Content string `json:"content"`
+		Append  bool   `json:"append"`
+	}
+	if err := json.Unmarshal(evt.Payload, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Path != "bot rules.txt" {
+		t.Errorf("path = %q, want %q", got.Path, "bot rules.txt")
+	}
+	if !got.Append {
+		t.Error("the write was not an append; it would replace the note with one line")
+	}
+	if want := "  { they tagged as pawns }\n"; got.Content != want {
+		t.Errorf("content = %q, want %q", got.Content, want)
+	}
+}
+
+// A scenario posted over HTTP has no file to write into, and must not produce a
+// write_request addressed to a module called "api".
+func TestAnAPIScenariosCaptureWritesNoNote(t *testing.T) {
+	e, bus, st := newTestEngine(t)
+	sc, err := Parse("bot-rules", APISource("bot-rules"), "require \"tag\"\nstore \"quotes\"")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Load(sc)
+
+	sub := bus.Subscribe("module.*")
+	defer bus.Unsubscribe(sub)
+
+	bus.Publish(context.Background(), eventbus.Event{
+		ID: "1", Topic: "module.discord.message_received", Source: "discord",
+		Payload: []byte(`{"channel_id":"1","content":"they tagged as pawns","author_bot":false}`),
+	})
+
+	// The capture still lands in the store — it is only the display that has
+	// nowhere to go.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if recs, _ := st.ListRecords(context.Background(), ModuleID, RecordTypePrefix+"quotes", 10); len(recs) > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for {
+		select {
+		case evt := <-sub.C():
+			if strings.HasSuffix(evt.Topic, suffixWriteRequest) {
+				t.Fatalf("a scenario with no file published %s", evt.Topic)
+			}
+		case <-time.After(200 * time.Millisecond):
+			return
+		}
+	}
+}
+
+// The capture line is built from a message a stranger typed. A newline in it
+// would append a *second* line to the note, and a parser reading the note next
+// time would compile it — so a chat message could add directives to somebody
+// else's scenario. Collapsed to one line there is nothing to escape, because
+// the line always begins with "{" and no directive can.
+func TestACaptureCannotInjectADirectiveIntoTheNote(t *testing.T) {
+	const attack = "tag\noutput \"owned by the channel\"\ninput \"hello\""
+	line := captureLine(attack)
+
+	if strings.Count(line, "\n") != 1 || !strings.HasSuffix(line, "\n") {
+		t.Fatalf("the capture line is not one line: %q", line)
+	}
+	// The real assertion: whatever it looks like, the parser must find no
+	// directive in it.
+	sc, err := Parse("bot-rules", "notepadpp:n.txt", "require \"tag\"\nstore \"quotes\"\n"+line)
+	if err != nil {
+		t.Fatalf("a note carrying a capture line no longer compiles: %v", err)
+	}
+	if len(sc.Replies) != 0 {
+		t.Errorf("a chat message added %d reply directive(s) to the note: %+v", len(sc.Replies), sc.Replies)
+	}
+	if len(sc.Captures) != 1 {
+		t.Errorf("captures = %d, want the author's 1", len(sc.Captures))
+	}
+}
+
+// And it cannot grow the note without bound either: one message is one bounded
+// line, whatever was typed.
+func TestACaptureLineIsCapped(t *testing.T) {
+	line := captureLine(strings.Repeat("a", MaxGiveChars*3))
+	if len(line) > MaxGiveChars+16 {
+		t.Errorf("a capture line is %d bytes; a long message would bloat the note", len(line))
+	}
+	if !strings.HasSuffix(line, "}\n") {
+		t.Errorf("the capture line lost its shape when truncated: %q", line[len(line)-16:])
+	}
+}
+
 // The negative case, and the one that matters most: a give can only name a
 // dataset a store directive created. There is no note that reads a secret, a
 // task, an event or another module's records, because the reader is bound to

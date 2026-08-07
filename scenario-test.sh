@@ -56,8 +56,9 @@ BIN="$WORK/bin"; mkdir -p "$BIN"
 CORE_PID=""
 FOLDER_CORE_PID=""
 INSTANCE_CORE_PID=""
+OVERLAP_CORE_PID=""
 cleanup() {
-  for pid in "$CORE_PID" "$FOLDER_CORE_PID" "$INSTANCE_CORE_PID"; do
+  for pid in "$CORE_PID" "$FOLDER_CORE_PID" "$INSTANCE_CORE_PID" "$OVERLAP_CORE_PID"; do
     [ -n "$pid" ] && kill "$pid" 2>/dev/null
     [ -n "$pid" ] && wait "$pid" 2>/dev/null
   done
@@ -91,6 +92,8 @@ NEXUSCORE_LISTEN_ADDR="127.0.0.1:$PORT" \
 NEXUSCORE_ADMIN_TOKEN="$TOKEN" \
 NEXUSCORE_WEBHOOK_SECRET="scenario-webhook-secret" \
 NEXUSCORE_SECRETS_KEY="$(openssl rand -base64 32)" \
+NEXUSCORE_SECRETS_PATH="$WORK/secrets.enc" \
+NEXUSCORE_SECRETS_FORCE_FILE=1 \
 NEXUSCORE_NODE_ID="scenario" \
 NEXUSCORE_INSTANCE_LOCK="$WORK/scenario.lock" \
 NEXUSCORE_RULES_ENABLED=1 \
@@ -162,6 +165,20 @@ if echo "$listed" | grep -q 'alpha-secret-value'; then
   bad "GET /api/v1/secrets returned a value, not just names"
 else
   ok "the secrets list returns names only, never a value"
+fi
+
+# And they went into this run's own file, not the machine-wide default.
+#
+# The default is "<user config dir>/nexuscore/secrets.enc", shared by every Core
+# on the machine. Before NEXUSCORE_SECRETS_PATH was wired up, running this suite
+# wrote bot-alpha/bot-beta credentials into the developer's real store — and
+# because each run invents a fresh NEXUSCORE_SECRETS_KEY, the entries it left
+# behind could never be decrypted again.
+if [ -f "$WORK/secrets.enc" ]; then
+  ok "the run's credentials went into its own file, not the machine-wide store"
+else
+  bad "no secrets file in this run's working directory" \
+      "the credentials went somewhere else — most likely <user config dir>/nexuscore/secrets.enc, which is the developer's own"
 fi
 
 step "3. storage round-trip"
@@ -310,6 +327,11 @@ if go build -o "$BIN/notepadpp$EXE" nexuscore/modules/notepadpp 2>"$WORK/fbuild.
   NEXUSCORE_ADMIN_TOKEN="$TOKEN" \
   NEXUSCORE_WEBHOOK_SECRET="scenario-webhook-secret" \
   NEXUSCORE_SECRETS_KEY="$(openssl rand -base64 32)" \
+  NEXUSCORE_SECRETS_PATH="$WORK/secrets.enc" \
+  NEXUSCORE_SECRETS_FORCE_FILE=1 \
+NEXUSCORE_SECRETS_FORCE_FILE=1 \
+NEXUSCORE_SECRETS_PATH="$WORK/secrets.enc" \
+NEXUSCORE_SECRETS_FORCE_FILE=1 \
   NEXUSCORE_NODE_ID="scenario-folders" \
   NEXUSCORE_INSTANCE_LOCK="$WORK/folders.lock" \
   NEXUSCORE_RULES_ENABLED=1 \
@@ -482,6 +504,8 @@ NEXUSCORE_LISTEN_ADDR="127.0.0.1:$IPORT" \
 NEXUSCORE_ADMIN_TOKEN="$TOKEN" \
 NEXUSCORE_WEBHOOK_SECRET="scenario-webhook-secret" \
 NEXUSCORE_SECRETS_KEY="$(openssl rand -base64 32)" \
+NEXUSCORE_SECRETS_PATH="$WORK/secrets.enc" \
+NEXUSCORE_SECRETS_FORCE_FILE=1 \
 NEXUSCORE_NODE_ID="scenario-instances" \
 NEXUSCORE_INSTANCE_LOCK="$WORK/instances.lock" \
 NEXUSCORE_MODULES="notes-a,notes-b" \
@@ -535,12 +559,32 @@ step "12. a restarted Core still knows the notes it was never re-saved"
 # the same folder with the census switched on, touches nothing, and asks whether
 # a message gets answered.
 if [ "$loaded" = yes ]; then
-  kill "$FOLDER_CORE_PID" 2>/dev/null; wait "$FOLDER_CORE_PID" 2>/dev/null; FOLDER_CORE_PID=""
+  # Stopping the step-9/10 Core, and *confirming* it stopped.
+  #
+  # `kill $!` is not reliable everywhere: on Windows under Git Bash/MSYS, `$!`
+  # is the shell's job pid and not the Win32 pid Go reports — step 6 documents
+  # the same trap. If the old Core survives, its notepadpp instance keeps
+  # watching the same folder as the new one's, and the failure that produces
+  # ("the restarted Core did not pick the note back up") points at the scenario
+  # engine, which is innocent. So the port is polled until it stops answering,
+  # and a Core that will not die is reported as itself.
+  kill "$FOLDER_CORE_PID" 2>/dev/null; wait "$FOLDER_CORE_PID" 2>/dev/null
+  down=no
+  for _ in $(seq 1 20); do
+    [ "$(curl -s -o /dev/null -m 2 -w '%{http_code}' "$FBASE/healthz" 2>/dev/null)" = "200" ] || { down=yes; break; }
+    sleep 0.5
+  done
+  FOLDER_CORE_PID=""
   RPORT=$((PORT+5)); RBASE="http://127.0.0.1:$RPORT"
   NEXUSCORE_LISTEN_ADDR="127.0.0.1:$RPORT" \
   NEXUSCORE_ADMIN_TOKEN="$TOKEN" \
   NEXUSCORE_WEBHOOK_SECRET="scenario-webhook-secret" \
   NEXUSCORE_SECRETS_KEY="$(openssl rand -base64 32)" \
+  NEXUSCORE_SECRETS_PATH="$WORK/secrets.enc" \
+  NEXUSCORE_SECRETS_FORCE_FILE=1 \
+NEXUSCORE_SECRETS_FORCE_FILE=1 \
+NEXUSCORE_SECRETS_PATH="$WORK/secrets.enc" \
+NEXUSCORE_SECRETS_FORCE_FILE=1 \
   NEXUSCORE_NODE_ID="scenario-restart" \
   NEXUSCORE_INSTANCE_LOCK="$WORK/restart.lock" \
   NEXUSCORE_RULES_ENABLED=1 \
@@ -568,14 +612,49 @@ if [ "$loaded" = yes ]; then
       "action":{"kind":"publish","topic":"module.notepadpp.read_request"}}' \
       "$RBASE/api/v1/rules" >/dev/null
 
+    # Restart the module now that the rule exists.
+    #
+    # The census is published inside the module's Start, which on a real
+    # deployment is *after* Core has loaded its rules from PostgreSQL — so the
+    # rule is already there and catches it. This harness runs on memstore, where
+    # nothing persists and a rule can only be created after Core is up, so the
+    # census always beats it. Without this the check was a race, and it passed
+    # twice before failing, which is the worst kind.
+    #
+    # Stop and start are polled rather than assumed: Stop tears down a watcher,
+    # a subscription and a spawned process, and a Start issued into the middle
+    # of that is refused with "already started" — a failure that would surface
+    # here as the scenario simply not loading.
+    curl -s -m 10 -H "$AUTH" -o /dev/null -X POST "$RBASE/api/v1/modules/notepadpp/stop"
+    for _ in $(seq 1 20); do
+      curl -s -m 2 -H "$AUTH" "$RBASE/api/v1/modules" | grep -q '"name":"notepadpp","status":"running"' || break
+      sleep 0.5
+    done
+    startbody="$(curl -s -m 10 -H "$AUTH" -X POST "$RBASE/api/v1/modules/notepadpp/start")"
+    restarted=no
+    for _ in $(seq 1 20); do
+      curl -s -m 2 -H "$AUTH" "$RBASE/api/v1/modules" | grep -q '"name":"notepadpp","status":"running"' && { restarted=yes; break; }
+      sleep 0.5
+    done
+
     reloaded=no
     for _ in $(seq 1 40); do
       grep -q 'scenario: loaded' "$WORK/restart.log" && { reloaded=yes; break; }
       sleep 0.5
     done
     if [ "$reloaded" != yes ]; then
+      # Say which link of the chain broke, rather than only that the end of it
+      # did. Each of these is a different bug in a different place.
+      why="the chain is: census -> rule -> read_request -> read_result -> compile"
+      [ "$down" != yes ] && why="the previous Core never stopped, so two notepadpp instances are watching one folder (kill \$! is unreliable on Windows — see step 6)"
+      [ "$restarted" != yes ] && why="the module did not come back after stop/start: $(echo "$startbody" | head -c 200)"
+      grep -q 'announcing .* op=existing' "$WORK/restart.log" || why="the module published no census — is NEXUSCORE_<ID>_ANNOUNCE_EXISTING set, and did the folder still have the note in it?"
+      grep -q 'scenario: note did not compile' "$WORK/restart.log" && why="the note was read but did not compile: $(grep 'did not compile' "$WORK/restart.log" | tail -1)"
       bad "the restarted Core did not pick the note back up" \
-          "$(grep -iE 'scenario|announc' "$WORK/restart.log" | tail -3)"
+          "$why
+        census:  $(grep -c 'announcing .* op=existing' "$WORK/restart.log") line(s)
+        events:  $(curl -s -m 5 -H "$AUTH" "$RBASE/api/v1/events?limit=100" | grep -o 'module.notepadpp.[a-z_]*' | sort | uniq -c | tr '\n' ' ')
+        log:     $(grep -iE 'scenario|announc|notepadpp:' "$WORK/restart.log" | tail -3)"
     else
       ok "a note already on disk was compiled at boot, with nobody re-saving it"
       curl -s -m 10 -H "$AUTH" -X POST -H 'Content-Type: application/json' -d '{
@@ -599,6 +678,258 @@ if [ "$loaded" = yes ]; then
   fi
 else
   bad "step 12 could not run" "step 10 never loaded a note to restart with"
+fi
+
+# ---------------------------------------------------------------------------
+step "13. a scenario posted over HTTP behaves like one saved as a note"
+# The second door. The folder is the first and is the design's premise, so this
+# exists for what the folder cannot serve: a Core whose folder modules are on
+# another machine, and a dashboard that wants to show what is loaded.
+# docs/ORDER_OF_WORK.md B4.
+#
+# It runs against the step-12 Core, which already has the scenario engine on and
+# a bot to answer with — and deliberately posts a *different* input, so a pass
+# cannot be the step-10 note answering.
+if [ "$reloaded" = yes ]; then
+  created="$(curl -s -m 10 -H "$AUTH" -X POST -H 'Content-Type: application/json' \
+    -d '{"name":"posted","text":"input \"ping\"\noutput \"pong\""}' \
+    "$RBASE/api/v1/scenarios")"
+  if echo "$created" | grep -q '"source":"api:posted"'; then
+    ok "a scenario posted as JSON compiled and says which door it came in by"
+  else
+    bad "POST /api/v1/scenarios did not compile the note" "$created"
+  fi
+
+  # It is listed beside the note-compiled one, not instead of it.
+  listed="$(curl -s -m 10 -H "$AUTH" "$RBASE/api/v1/scenarios")"
+  if echo "$listed" | grep -q 'api:posted' && echo "$listed" | grep -q 'notepadpp:'; then
+    ok "both doors' scenarios are listed together"
+  else
+    bad "the listing lost one of them" "$listed"
+  fi
+
+  # And it actually answers. This is the claim that matters: identical to a note.
+  msg='{"channel_id":"c2","content":"say ping please","author_bot":false}'
+  msig="$(printf '%s' "$msg" | openssl dgst -sha256 -hmac "scenario-webhook-secret" -hex | sed 's/^.*= //')"
+  curl -s -m 10 -H "$AUTH" -o /dev/null -X POST -H "X-NexusCore-Signature: $msig" \
+      -H 'Content-Type: application/json' -d "$msg" "$RBASE/api/v1/webhooks/msg"
+  answered=no
+  for _ in $(seq 1 20); do
+    body="$(curl -s -m 5 -H "$AUTH" "$RBASE/api/v1/events?limit=100" \
+            | tr '{' '\n' | grep 'send_request' \
+            | sed -n 's/.*"payload":"\([^"]*\)".*/\1/p' | base64 -d 2>/dev/null)"
+    echo "$body" | grep -q '"content":"pong"' && { answered=yes; break; }
+    sleep 0.5
+  done
+  [ "$answered" = yes ] && ok "the posted scenario answered a message, like a note would" \
+    || bad "the posted scenario did not answer" "no send_request carrying pong"
+
+  # DELETE says how many it removed, because two scenarios can share a name.
+  del="$(curl -s -m 10 -H "$AUTH" -X DELETE "$RBASE/api/v1/scenarios/posted")"
+  if echo "$del" | grep -q '"removed":1'; then
+    ok "DELETE removed it and said how many"
+  else
+    bad "DELETE did not remove the posted scenario" "$del"
+  fi
+else
+  bad "step 13 could not run" "step 12 left no Core with the engine on"
+fi
+
+# ---------------------------------------------------------------------------
+step "14. two folder modules cannot be pointed at one folder"
+# KB-9. Every save would be published twice on two topics, each module would
+# announce the other's writes, and a rule joining them is an unbounded loop the
+# rule engine's chain bound cannot catch — the chain leaves the engine on every
+# pass, so each change arrives as a fresh depth-0 event.
+#
+# The check is that the *second* module refuses to start and says who holds the
+# folder. The first must be unaffected: a guard that took both down would be
+# worse than the defect.
+OPORT=$((PORT+6))
+OBASE="http://127.0.0.1:$OPORT"
+mkdir -p "$WORK/shared"
+NEXUSCORE_LISTEN_ADDR="127.0.0.1:$OPORT" \
+NEXUSCORE_ADMIN_TOKEN="$TOKEN" \
+NEXUSCORE_WEBHOOK_SECRET="scenario-webhook-secret" \
+NEXUSCORE_SECRETS_KEY="$(openssl rand -base64 32)" \
+NEXUSCORE_SECRETS_PATH="$WORK/secrets.enc" \
+NEXUSCORE_SECRETS_FORCE_FILE=1 \
+NEXUSCORE_NODE_ID="scenario-overlap" \
+NEXUSCORE_INSTANCE_LOCK="$WORK/overlap.lock" \
+NEXUSCORE_MODULES="notepadpp,obsidian" \
+NEXUSCORE_MODULE_NOTEPADPP_COMMAND="$BIN/notepadpp$EXE" \
+NEXUSCORE_MODULE_OBSIDIAN_COMMAND="$BIN/obsidian$EXE" \
+NEXUSCORE_NOTEPADPP_FOLDER_PATH="$WORK/shared" \
+NEXUSCORE_OBSIDIAN_VAULT_PATH="$WORK/shared" \
+  "$BIN/nexuscore$EXE" >"$WORK/overlap.log" 2>&1 &
+OVERLAP_CORE_PID=$!
+
+oup=no
+for _ in $(seq 1 40); do
+  [ "$(curl -s -o /dev/null -m 2 -w '%{http_code}' "$OBASE/healthz" 2>/dev/null)" = "200" ] && { oup=yes; break; }
+  sleep 0.5
+done
+if [ "$oup" != yes ]; then
+  bad "the overlap Core never came up" "$(tail -5 "$WORK/overlap.log")"
+else
+  # Give both modules their chance to start.
+  sleep 3
+  mods="$(curl -s -m 5 -H "$AUTH" "$OBASE/api/v1/modules")"
+  running="$(echo "$mods" | grep -o '"status":"running"' | wc -l | tr -d ' ')"
+  if [ "$running" = "1" ]; then
+    ok "exactly one of the two modules took the folder"
+  else
+    bad "$running of 2 modules are watching one folder" \
+        "every save is published twice and each announces the other's writes: $mods"
+  fi
+  # The refusal has to name the holder, or an operator cannot act on it — and it
+  # has to be in *both* places a person looks. The module list is the
+  # authoritative record; the log is what someone reads first, and it used to say
+  # only "1 module(s) failed to start: [obsidian]".
+  if echo "$mods" | grep -q 'already being watched by module'; then
+    ok "the module list says which module holds the folder"
+  else
+    bad "the module list does not say why the module failed" "$mods"
+  fi
+  if grep -q 'already being watched by module' "$WORK/overlap.log"; then
+    ok "and so does the log, so an operator does not have to ask the API"
+  else
+    bad "the reason is not in the log" \
+        "the log names the module that failed and not why: $(grep -i 'failed to start' "$WORK/overlap.log" | tail -1)"
+  fi
+  kill "$OVERLAP_CORE_PID" 2>/dev/null; wait "$OVERLAP_CORE_PID" 2>/dev/null; OVERLAP_CORE_PID=""
+fi
+
+# ---------------------------------------------------------------------------
+step "15. a capture is written back into the note, and the note stops growing"
+# B5. The data is already in module_records after step 10; this is the display —
+# the note gains the line docs/SCENARIO_SPEC.md draws:
+#
+#   require "quote"
+#   store "sayings"
+#     { winter is coming }
+#
+# Two things have to hold at once, and only one of them is the feature. The
+# capture must appear, **and** the write must not come back as a change event:
+# the module writes into the folder it is watching, so without the self-write
+# guard every capture would re-announce the note. ORDER_OF_WORK B5 says to check
+# that claim rather than trust it, because the guard was written for a different
+# caller.
+#
+# It runs against the step-12 Core, which already watches $NOTES with the
+# scenario engine on. Its own note and its own dataset, so it does not depend on
+# what steps 10-13 left in the folder.
+if [ "$rup" = yes ]; then
+  # A new note has to be read before it can compile: the step-12 Core only has
+  # the census rule (op=existing), so this adds the saved-file one.
+  curl -s -m 10 -H "$AUTH" -X POST -H 'Content-Type: application/json' -d '{
+    "name":"scenario: a saved note is read",
+    "topic":"module.notepadpp.file_changed","field":"op","equals":"created",
+    "action":{"kind":"publish","topic":"module.notepadpp.read_request"}}' \
+    "$RBASE/api/v1/rules" >/dev/null
+
+  NOTE5="$NOTES/capture rules.txt"
+  cat > "$NOTE5" <<'NOTE'
+# capture rules
+
+require "quote"
+store "sayings"
+NOTE
+
+  c5=no
+  for _ in $(seq 1 40); do
+    grep -q 'scenario: loaded.*capture-rules' "$WORK/restart.log" && { c5=yes; break; }
+    sleep 0.5
+  done
+  if [ "$c5" != yes ]; then
+    bad "the capture note never compiled" "$(grep -i scenario "$WORK/restart.log" | tail -3)"
+  else
+    # Every file_changed this Core has published so far. Our own writes must not
+    # add to it — that is the guard, and it is the half that cannot be seen by
+    # looking at the note.
+    changed_before="$(curl -s -m 10 -H "$AUTH" "$RBASE/api/v1/events?limit=500" \
+                      | grep -o 'module.notepadpp.file_changed' | wc -l | tr -d ' ')"
+
+    # Two messages, so the second append has to build on the first rather than
+    # replacing it. Neither contains "tag", so the note from step 10 stays out
+    # of this.
+    for line in "winter is coming" "a Lannister always pays"; do
+      m="{\"channel_id\":\"c5\",\"content\":\"$line, a quote worth keeping\",\"author_bot\":false}"
+      s="$(printf '%s' "$m" | openssl dgst -sha256 -hmac "scenario-webhook-secret" -hex | sed 's/^.*= //')"
+      curl -s -m 10 -H "$AUTH" -o /dev/null -X POST -H "X-NexusCore-Signature: $s" \
+          -H 'Content-Type: application/json' -d "$m" "$RBASE/api/v1/webhooks/msg"
+      sleep 2
+    done
+
+    lines="$(grep -c '{ ' "$NOTE5" 2>/dev/null || echo 0)"
+    if [ "$lines" = "2" ]; then
+      ok "the note gained one line per capture, and the second did not replace the first"
+    else
+      bad "the note has $lines capture line(s), want 2" \
+          "a whole-file write would leave 1; no append at all leaves 0. The note is now:
+$(cat "$NOTE5")"
+    fi
+
+    # The author's directives are still there and still compile. If an append
+    # ever landed mid-line, or the capture line parsed as a directive, this is
+    # where a note quietly stops being the scenario its author wrote.
+    if grep -q '^require "quote"$' "$NOTE5" && grep -q '^store "sayings"$' "$NOTE5"; then
+      ok "the directives the author wrote survived the append"
+    else
+      bad "the append damaged the note" "$(cat "$NOTE5")"
+    fi
+    if grep -q 'scenario: note did not compile' "$WORK/restart.log"; then
+      bad "the note stopped compiling once it held a capture" \
+          "$(grep 'did not compile' "$WORK/restart.log" | tail -1)"
+    else
+      ok "and the note still compiles with captures in it"
+    fi
+
+    # The guard. Our two writes were into a watched folder; if they were
+    # announced, this count moved — and on a Core with the transfer rule above,
+    # every announcement is another read, another compile, and a note that grows
+    # on its own.
+    sleep 2
+    changed_after="$(curl -s -m 10 -H "$AUTH" "$RBASE/api/v1/events?limit=500" \
+                     | grep -o 'module.notepadpp.file_changed' | wc -l | tr -d ' ')"
+    if [ "$changed_after" = "$changed_before" ]; then
+      ok "the module did not announce its own writes, so the note does not feed itself"
+    else
+      bad "the capture write came back as a file change ($changed_before -> $changed_after)" \
+          "the self-write guard did not suppress it; the note is read again on every capture"
+    fi
+    # And the note is still exactly two lines after all of that.
+    final="$(grep -c '{ ' "$NOTE5" 2>/dev/null || echo 0)"
+    [ "$final" = "2" ] && ok "the note is still two lines a moment later — it is not growing" \
+      || bad "the note grew to $final capture lines on its own" "$(cat "$NOTE5")"
+
+    # Deleting the note must not bring it back. Nothing unloads a scenario when
+    # its note is deleted (KB-53), so the engine keeps matching and keeps asking
+    # for the append. If that append created the file, the user's deletion would
+    # be undone and the recreated file — directives gone, write guard suppressing
+    # the change that would notice — would grow for as long as Core ran.
+    rm -f "$NOTE5"
+    m='{"channel_id":"c5","content":"one more quote after the delete","author_bot":false}'
+    s="$(printf '%s' "$m" | openssl dgst -sha256 -hmac "scenario-webhook-secret" -hex | sed 's/^.*= //')"
+    curl -s -m 10 -H "$AUTH" -o /dev/null -X POST -H "X-NexusCore-Signature: $s" \
+        -H 'Content-Type: application/json' -d "$m" "$RBASE/api/v1/webhooks/msg"
+    sleep 3
+    if [ -e "$NOTE5" ]; then
+      bad "a deleted note was recreated by a capture" \
+          "the file is back with no directives in it and will grow on every match:
+$(cat "$NOTE5")"
+    else
+      ok "a deleted note stays deleted, and the refusal says so"
+    fi
+    if grep -q 'cannot append to' "$WORK/restart.log"; then
+      ok "and the operator is told why, rather than the capture failing silently"
+    else
+      bad "nothing was logged when the append had no note to write to" \
+          "$(grep -i 'notepadpp:' "$WORK/restart.log" | tail -3)"
+    fi
+  fi
+else
+  bad "step 15 could not run" "the Core from step 12 never came up"
 fi
 
 echo

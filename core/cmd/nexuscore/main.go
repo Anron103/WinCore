@@ -161,7 +161,10 @@ func run(logger *slog.Logger) error {
 	// should fail loudly when it tries to use Deps.Secrets, not get a nil
 	// pointer. See secrets.Unavailable.
 	ctxProbe, cancelProbe := context.WithTimeout(context.Background(), 5*time.Second)
-	secretsStore, err := secrets.New(ctxProbe, secrets.Config{})
+	secretsStore, err := secrets.New(ctxProbe, secrets.Config{
+		FilePath:  cfg.SecretsPath,
+		ForceFile: cfg.SecretsForceFile,
+	})
 	cancelProbe()
 	if err != nil {
 		logger.Warn(
@@ -301,8 +304,9 @@ func run(logger *slog.Logger) error {
 	// publishes), both of which every backend already satisfies, so unlike the
 	// three above it needs no migration of its own: a capture is a
 	// module_records row, which has existed since 0002.
+	var scenarioEngine *scenario.Engine
 	if cfg.ScenarioEnabled {
-		scenarioEngine, err := scenario.New(scenario.Config{
+		scenarioEngine, err = scenario.New(scenario.Config{
 			Bus:                 bus,
 			Records:             st,
 			Events:              st,
@@ -480,6 +484,7 @@ func run(logger *slog.Logger) error {
 		SecretsBackend: secrets.BackendName(secretsStore),
 		BaseContext:    ctx,
 		Rules:          ruleStore,
+		Scenario:       scenarioEngine,
 		RuleEngine:     ruleEngine,
 		Workflows:      workflowStore,
 		WorkflowEngine: workflowEngine,

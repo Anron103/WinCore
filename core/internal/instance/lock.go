@@ -146,7 +146,55 @@ func liveHolder(path string) (Record, bool) {
 	if !processAlive(rec.PID) {
 		return Record{}, false
 	}
+	if procStart, ok := processStartedAt(rec.PID); ok && holderIsStale(rec.StartedAt, procStart) {
+		return Record{}, false
+	}
 	return rec, true
+}
+
+// pidReuseTolerance is how much later than the lock record a process may have
+// started and still be believed to be its writer.
+//
+// It exists because the two timestamps come from different clocks: the record's
+// is Go's wall clock at the moment Acquire wrote the file, and the process's is
+// the kernel's, reconstructed on Linux from boot time plus clock ticks. A
+// genuine holder always starts *before* it writes its own lock, so any positive
+// margin here is slack for that reconstruction rather than for real elapsed
+// time.
+//
+// The asymmetry is deliberate. Being wrong towards "stale" starts a second
+// Core, which is the failure this whole package exists to prevent; being wrong
+// towards "held" refuses a boot that should have been allowed. So the tolerance
+// is generous.
+const pidReuseTolerance = 30 * time.Second
+
+// holderIsStale reports whether the process currently holding a pid is too
+// young to be the one that wrote the lock — which means the pid was recycled
+// and the real holder is gone.
+//
+// # Why this is not paranoia
+//
+// Without it, `processAlive` answers one question: does *a* process with this
+// pid exist. After a crash or a power loss the lock file survives on disk, and
+// pids are not unique over time — Linux restarts numbering low after a reboot,
+// so the pid a crashed Core held is very likely to belong to something ordinary
+// by the time the machine comes back. Core then refuses to start, naming a pid
+// that has nothing to do with NexusCore, and the only way out is deleting the
+// lock file — the exact habit this guard's design notes say must not be taught.
+//
+// The (pid, start time) pair is what makes the answer sound, and it is not a
+// new idea: it is what PostgreSQL's postmaster.pid records, for this reason.
+// A pid can be reused; a pid that has existed continuously since before a given
+// instant cannot be a different process.
+//
+// A zero record time means a lock written before this field existed. Those are
+// left alone: an old lock is not evidence of reuse, and treating it as stale
+// would reclaim a live holder.
+func holderIsStale(recordedAt, processStartedAt time.Time) bool {
+	if recordedAt.IsZero() || processStartedAt.IsZero() {
+		return false
+	}
+	return processStartedAt.After(recordedAt.Add(pidReuseTolerance))
 }
 
 func readLockFile(path string) (Record, error) {

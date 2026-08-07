@@ -224,6 +224,16 @@ func (m *Manager) StartAll(ctx context.Context) error {
 	for _, name := range order {
 		if err := m.Start(ctx, name); err != nil {
 			failed = append(failed, name)
+			// Log the *reason*, here, once per failure. The aggregate below
+			// names which modules failed and cannot say why, and the reason was
+			// otherwise only readable from GET /api/v1/modules — so an operator
+			// reading the log saw "obsidian failed to start" and had to go and
+			// ask the API what for. A module refusing a folder another module
+			// already watches (KB-9) says exactly what to do about it, and that
+			// sentence is worth nothing if nobody sees it.
+			if m.deps.Logger != nil {
+				m.deps.Logger.Error("module: failed to start", "module", name, "error", err)
+			}
 		}
 	}
 	if len(failed) > 0 {

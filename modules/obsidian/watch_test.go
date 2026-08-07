@@ -1,6 +1,7 @@
 package main
 
 import (
+	"nexuscore/proto/modulekit/folderkit"
 	"os"
 	"path/filepath"
 	"testing"
@@ -13,9 +14,9 @@ import (
 // filesystem notification API is the whole point of this file, so it is
 // exercised rather than faked; what is faked is time, so nothing here waits on
 // a debounce interval it could simply pass.
-func newTestWatcher(t *testing.T) (*vaultWatcher, *vault) {
+func newTestWatcher(t *testing.T) (*vaultWatcher, *folderkit.Dir) {
 	t.Helper()
-	v := testVault(t)
+	v := testDir(t)
 	vw, err := newVaultWatcher(v)
 	if err != nil {
 		t.Skipf("cannot watch a folder here (%v); the OS notification API is unavailable", err)
@@ -47,9 +48,9 @@ func settle(t *testing.T, vw *vaultWatcher) []noteChange {
 	}
 }
 
-func write(t *testing.T, v *vault, rel, content string) {
+func write(t *testing.T, v *folderkit.Dir, rel, content string) {
 	t.Helper()
-	p := filepath.Join(v.root, filepath.FromSlash(rel))
+	p := filepath.Join(v.Root(), filepath.FromSlash(rel))
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +74,7 @@ func TestWatcherReportsTheLifeOfANote(t *testing.T) {
 		t.Fatalf("after write: %+v, want one modified note.md", got)
 	}
 
-	if err := os.Remove(filepath.Join(v.root, "note.md")); err != nil {
+	if err := os.Remove(filepath.Join(v.Root(), "note.md")); err != nil {
 		t.Fatal(err)
 	}
 	if got := settle(t, vw); len(got) != 1 || got[0].Path != "note.md" || got[0].Op != opDeleted {
@@ -86,7 +87,7 @@ func TestWatcherReportsTheLifeOfANote(t *testing.T) {
 func TestWatcherFollowsNewFolders(t *testing.T) {
 	vw, v := newTestWatcher(t)
 
-	if err := os.MkdirAll(filepath.Join(v.root, "projects", "alpha"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(v.Root(), "projects", "alpha"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	// A folder is not a note: creating one publishes nothing.
@@ -121,7 +122,7 @@ func TestWatcherIgnoresHiddenEntries(t *testing.T) {
 func TestWatcherSeesAnAtomicWriteAsOneChangeToTheTarget(t *testing.T) {
 	vw, v := newTestWatcher(t)
 
-	if _, err := v.writeNote("atomic.md", "written atomically"); err != nil {
+	if _, err := v.Write("atomic.md", "written atomically", tempPrefix, tempSuffix); err != nil {
 		t.Fatal(err)
 	}
 	got := settle(t, vw)
@@ -181,5 +182,17 @@ func TestDueHonoursTheQuietPeriodAndItsLimit(t *testing.T) {
 // fakeEvent is a filesystem event for a path in the vault, built by hand so a
 // timing rule can be tested without waiting on a real editor.
 func fakeEvent(vw *vaultWatcher, rel string) fsnotify.Event {
-	return fsnotify.Event{Name: filepath.Join(vw.v.root, filepath.FromSlash(rel)), Op: fsnotify.Write}
+	return fsnotify.Event{Name: filepath.Join(vw.v.Root(), filepath.FromSlash(rel)), Op: fsnotify.Write}
+}
+
+// testDir opens a throwaway folder for the watch tests. It replaces the
+// per-module helper that lived in folder_test.go before that file's contents
+// moved to proto/modulekit/folderkit (KB-20).
+func testDir(t *testing.T) *folderkit.Dir {
+	t.Helper()
+	d, err := folderkit.Open(t.TempDir(), "NEXUSCORE_TEST_PATH", nouns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
 }

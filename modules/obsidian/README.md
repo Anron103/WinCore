@@ -64,11 +64,23 @@ reported as `created`, because that is what the filesystem says happened.
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `path` | yes | Where to write, relative to the vault root |
-| `content` | yes | The note's complete new contents. May be empty — creating an empty note is a legitimate request |
+| `content` | yes | The note's new contents. May be empty — creating an empty note is a legitimate request |
+| `append` | no | Add `content` to the end of the note instead of replacing it. Default false |
 
-This is a **whole-file write**, not an append or a patch: whatever is at `path`
-is replaced. A folder named in the path that does not exist yet is created;
-nothing is ever deleted.
+By default this is a **whole-file write**, not a patch: whatever is at `path` is
+replaced. A folder named in the path that does not exist yet is created; nothing
+is ever deleted.
+
+With `"append": true` the module reads the note, adds `content` to the end and
+writes the result — still through the same atomic replace, so a reader sees the
+old contents or the new ones and never a half-written note. One newline is
+inserted if the note did not end in one, so an addition cannot be joined onto the
+last line. Appending to a note that does not exist creates it.
+
+Append exists for the scenario engine writing a capture back into the note that
+produced it (docs/ORDER_OF_WORK.md B5). The engine does not hold the note's text
+— a copy in Core would go stale against Obsidian sitting open on the file — so
+the module that owns the vault reads it one instant before writing.
 
 Unknown fields are ignored in both directions, so fields may be added later
 without breaking an existing publisher — the same additive-only rule the proto

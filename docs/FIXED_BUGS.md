@@ -1320,3 +1320,247 @@ the build machine is worse than no check, because it trains you to ignore step
 **Verified by** step 20 of `./autotest.sh`, which now prints the pid it matched
 (`the refusal names the pid holding the lock (87)`) so a future mismatch shows
 both numbers instead of neither.
+
+---
+
+## KB-49
+### A write request with no `content` field wrote an empty file over your data
+
+**Status: FIXED.** The defect that made the whole Notepad++ → Obsidian hop look
+like it worked while producing blank notes.
+
+**Symptom.** The obvious wiring of the system's headline scenario — a file saved
+in one watched folder becoming a note in the other — produced a note with the
+right name and **nothing in it**. No error, no log line, nothing on the bus to
+say so.
+
+**Reproduce.** One rule, on any build before this:
+
+```console
+$ curl -X POST -H "$AUTH" -d '{"topic":"module.notepadpp.file_changed",
+    "action":{"kind":"publish","topic":"module.obsidian.write_request"}}' \
+    $U/api/v1/rules
+$ echo hello > "$NOTES/handoff.txt"
+$ cat "$VAULT/handoff.txt"      # empty
+```
+
+**Why.** `file_changed` carries `{path, op, size, hash}` — deliberately, so
+saving a large file does not put its bytes on the bus and into the event store
+for every subscriber. `write_request` consumes `{path, content}`. The rule
+engine carries a matched payload through unchanged (docs/ARCHITECTURE.md §4a),
+so the payload arrived with a `path` and no `content`, `encoding/json`
+zero-valued the missing field, and the module wrote the empty string. Every part
+behaved exactly as documented.
+
+**The fix.** Two halves, because the symptom had two causes:
+
+1. **Transport.** `read_request` / `read_result` on both folder modules, so
+   contents can be *asked for*. They are events, not RPCs, so there is no proto
+   change, no regenerated stub and no migration.
+2. **Silence.** The parser now distinguishes an *absent* `content` from an empty
+   one. An empty string is still honoured — creating an empty file is a
+   legitimate request — and a missing field is an error naming the likely cause.
+
+**Why it works.** `read_result` spells its fields the way `write_request` reads
+them, so the copy hop is **two pass-through rules with no payload building
+anywhere**:
+
+```
+module.notepadpp.file_changed (op == created) → module.notepadpp.read_request
+module.notepadpp.read_result                  → module.obsidian.write_request
+```
+
+That naming is the whole trick. The rule engine's refusal to build a payload is
+load-bearing (docs/SCENARIO_AUDIT.md §2.2), and this hop needs no exception to
+it — the fields were made to line up instead.
+
+**Why it was not done sooner.** Nothing could see it. Each module's tests assert
+its own payloads and both were correct; `scenario-test.sh`'s "a rule drives a
+module" check used the **ping** module, which proves routing and says nothing
+about payload adequacy. The gap lived exactly between two things that were each
+right.
+
+**Where the fix fails, and the mitigation.** A read is bounded by
+`folderkit.MaxHashBytes` (8 MiB) and **refuses rather than truncates** — a
+truncated file forwarded to a `write_request` is a silent partial overwrite,
+which is this defect again in a worse form. *Mitigation:* the refusal is
+reported on `read_result.error`, so a consumer can tell "too big" from "not
+there". A file over the cap simply cannot be copied this way.
+
+**Refuse.** Putting `content` on `file_changed`. It would fix the symptom in one
+line and put every saved file's bytes in front of every subscriber *and into the
+persisted event store* — a storage cost, a KB-8 drop amplifier, and any file
+with a credential in it living in the database forever.
+
+**Verified by** `defectcheck` (KB-49) and `scenario-test.sh` step 9, which
+writes a file into one folder and asserts the **bytes** arrive in the other. The
+check was written first and watched failing.
+
+---
+
+## KB-50
+### A module's settings were compiled in, so two instances shared one folder
+
+**Status: FIXED.** [KB-45](#kb-45) made a module's *identity* configuration and
+left its *settings* behind.
+
+**Symptom.** Two instances of one folder module, each given its own path,
+watched the **same** folder. Every save was published twice, and each instance
+saw the other's writes as external edits. Nothing errored.
+
+**Reproduce.** Measured, not reasoned about:
+
+```console
+$ NEXUSCORE_MODULES=notes-a,notes-b \
+  NEXUSCORE_MODULE_NOTES_A_COMMAND=./bin/notepadpp \
+  NEXUSCORE_MODULE_NOTES_B_COMMAND=./bin/notepadpp \
+  NEXUSCORE_NOTES_A_FOLDER_PATH=/tmp/a \
+  NEXUSCORE_NOTES_B_FOLDER_PATH=/tmp/b \
+  NEXUSCORE_NOTEPADPP_FOLDER_PATH=/tmp/a ./nexuscore
+notepadpp: started; watching /tmp/a
+notepadpp: started; watching /tmp/a      ← both
+```
+
+**Why.** Every module read a constant: `envFolderPath =
+"NEXUSCORE_NOTEPADPP_FOLDER_PATH"`. Non-secret configuration reaches a module
+through the environment at spawn time, and `grpcmodule` spawns with
+`os.Environ()`, so both instances saw one value. The same shape applied to
+`NEXUSCORE_AI_BASE_URL` and `NEXUSCORE_AI_MODEL`: two AI instances could not be
+two providers.
+
+**The fix.** `modulekit.Setting` resolves
+`NEXUSCORE_<THIS INSTANCE>_<SETTING>`, falling back to the module's historical
+variable. The derivation matches `config.envName` exactly, which is the other
+half of the same contract — an operator who wrote
+`NEXUSCORE_MODULE_NOTES_A_COMMAND` expects `NEXUSCORE_NOTES_A_FOLDER_PATH` to
+configure that instance.
+
+**Why it works.** It is [KB-45](#kb-45)'s rule applied one layer down: *a
+module's configuration is configuration, never code.* The fallback means every
+deployment written before this keeps working unchanged — for a module running
+under its own name the two variable names are the same string.
+
+**Why it was not done sooner.** KB-45 fixed the half that failed loudly. A
+module that could not start at all is a bug report; two modules quietly watching
+one folder is a system that looks like it works.
+
+**Where the fix fails, and the mitigation.** The fallback means a *typo* in a
+per-instance variable silently uses the template's value rather than failing.
+*Mitigation:* the error message for an unset setting names the **per-instance**
+variable, not the historical one, so the name an operator is told to set is the
+one that takes precedence.
+
+**Refuse.** Dropping the fallback to "make it strict". It would break every
+existing deployment and both live-API procedures at once, to catch a typo.
+
+**Verified by** `defectcheck` (KB-50), `proto/modulekit`'s own tests, and
+`scenario-test.sh` step 11 — which is *behavioural*: a file created in folder A
+must be announced by A and by nobody else.
+
+---
+
+## KB-51
+### A lock naming a recycled pid refused every future boot
+
+**Status: FIXED.** [KB-46](KNOWN_BUGS.md#kb-46)'s guard, turned against itself.
+
+**Symptom.** After a crash or a power loss, Core refused to start — naming a pid
+that had nothing to do with NexusCore — and kept refusing. The only way out was
+deleting the lock file, which is the exact habit KB-46's design notes say must
+never be taught.
+
+**Reproduce.** Write a lock naming any live process and a start time older than
+that process:
+
+```console
+$ printf '{"pid":%d,"node_id":"crashed","started_at":"2020-01-01T00:00:00Z"}\n' $$ > core.lock
+$ NEXUSCORE_INSTANCE_LOCK=core.lock ./nexuscore
+another NexusCore is already running this configuration: node "crashed", pid 4242 …
+```
+
+**Why.** `processAlive` asked one question — *does a process with this pid
+exist* — and pids are not unique over time. Linux restarts numbering low after a
+reboot, so the pid a crashed Core held is very likely to belong to something
+ordinary by the time the machine comes back.
+
+**The fix.** Compare the holder's recorded time against the process's **own**
+start time: `/proc/<pid>/stat` on Linux, `GetProcessTimes` on Windows. A process
+that started *after* the lock was written cannot be the process that wrote it.
+
+**Why it works.** The `(pid, start time)` pair is unique where a pid alone is
+not, and this is not a new idea — it is what PostgreSQL's `postmaster.pid`
+records, for this reason.
+
+**Why it was not done sooner.** The guard was written and verified within one
+uptime, where pids do not repeat. Reboots are where this bites, and no test
+reboots.
+
+**Where the fix fails, and the mitigation.** The Linux half reconstructs the
+process start time from boot time plus clock ticks and assumes USER_HZ is 100 —
+true of every Linux this will meet, and fixed in the kernel's `/proc` ABI rather
+than by `CONFIG_HZ`. On a Unix without `/proc` (macOS, the BSDs) the start time
+is unknown. *Mitigation:* unknown means "believe the pid", which is exactly the
+old behaviour, so nothing regresses where the answer cannot be had. The
+tolerance is 30 seconds and asymmetric on purpose: being wrong towards "stale"
+runs two Cores, being wrong towards "held" refuses a boot.
+
+**Refuse.** An advisory lock (`flock`, `LockFileEx`) "because the OS releases
+it". KB-46 already answered that: it cannot say *who*, and the message naming
+the process to stop is the entire user experience of this feature.
+
+**Verified by** `defectcheck` (KB-51) and two tests in `core/internal/instance`
+— one that a recycled pid is reclaimed, one that a live holder is still refused.
+Both were verified by removing the comparison and watching them fail.
+
+---
+
+## KB-52
+### Running the test suite wrote into the developer's real credential store
+
+**Status: FIXED.**
+
+**Symptom.** `./autotest.sh` left entries in
+`<user config dir>/nexuscore/secrets.enc` — the same file a real Core on that
+machine uses. `scenario-test.sh` stores credentials for its throwaway
+instances, and they went into the developer's own store. Because each run
+invents a fresh `NEXUSCORE_SECRETS_KEY`, what it left behind could never be
+decrypted again.
+
+**Reproduce.** `rm ~/.config/nexuscore/secrets.enc && ./scenario-test.sh`, then
+look: the file is back, holding `bot-alpha.api_key` and `bot-beta.api_key`.
+
+**Why.** `secrets.Config.FilePath` existed and its own comment said *"Normally
+set this from the same config source as everything else — see
+core/internal/config"*. `core/internal/config` had no such variable, and
+`main.go` passed `secrets.Config{}`. The setting had been documented and never
+wired, for the life of the project.
+
+**The fix.** `NEXUSCORE_SECRETS_PATH` in config, passed to `secrets.New`, and
+set by every Core `scenario-test.sh` starts.
+
+**Why it works.** The default stays what it was, so nothing changes for a normal
+run; what changes is that a *second* Core — a harness, a second node on one
+machine, a CI job — can be told to keep its credentials to itself.
+
+**Why it was not done sooner.** The field, the comment and the default all
+looked finished. Nothing failed: a harness writing into a shared store is
+invisible until somebody looks in the file.
+
+**Where the fix fails, and the mitigation.** Redirecting the file was only half
+of it: on a desktop session `secrets.New` **prefers the OS keyring**, so the
+redirect covered a backend that was not selected and a developer running
+`scenario-test.sh` still seeded their own keyring with `bot-alpha.api_key`.
+`NEXUSCORE_SECRETS_FORCE_FILE` closes that — it was unwired for the same reason
+`FilePath` was, and `scenario-test.sh` now sets both on every Core it starts.
+What remains is that this is opt-*out* of the keyring rather than opt-in: a
+harness someone writes tomorrow gets the desktop default unless it says
+otherwise. *Mitigation:* `secrets.Config`'s own comment already tells a headless
+server and CI to set it, and `defectcheck` KB-52 now fails if either half stops
+reaching `secrets.New`.
+
+**Refuse.** Having the harness delete the secrets file afterwards. It would
+destroy a real store on the run where the redirect is what broke.
+
+**Verified by** `defectcheck` (KB-52), and by `scenario-test.sh` asserting its
+credentials landed in the run's own working directory. Verified by unwiring the
+path again and watching both the check fail and the developer's store reappear.

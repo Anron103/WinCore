@@ -26,11 +26,11 @@ for and how you know it is done.
 | [B1](#block-b1--content-on-the-bus--done) | Content transport between folder modules | Anyone | **done** |
 | [B2](#block-b2--the-scenario-engine--done) | The note becomes behaviour | Anyone | **done** |
 | [B3](#block-b3--scenarios-survive-a-restart--done) | A restarted Core still knows its notes | Anyone | **done** |
-| [B4](#block-b4--the-injection-surface-http--web) | Scenarios over HTTP, and a panel to see them | Anyone | **next** |
-| [B5](#block-b5--the-capture-written-back-into-the-note) | The `{ … }` the plan draws | Anyone | after B3 |
-| [B6](#block-b6--run-it-for-real) | Live bots, real folders, one machine | **You.** Needs 0 + 2 | after B3 |
+| [B4](#block-b4--the-injection-surface-http--web--api-done) | Scenarios over HTTP; the panel deferred, deliberately | Anyone | **API done**, panel deferred |
+| [B5](#block-b5--the-capture-written-back-into-the-note--done) | The `{ … }` the plan draws | Anyone | **done** |
+| [B6](#block-b6--run-it-for-real) | Live bots, real folders, one machine | **You.** Needs 0 + 2 | **next** |
 | [B7](#block-b7--the-second-node) | PC + server split | **You.** Needs B6 | last |
-| [A4](#track-a-phase-4--the-defect-register) | 28 open defects (KB-20 closed) | Anyone | parallel |
+| [A4](#track-a-phase-4--the-defect-register) | 30 live entries (KB-9 closed; KB-8 and KB-20 part-closed; KB-53 new) | Anyone | parallel |
 | [A5](#track-a-phase-5--roadmap-design-work) | 80 design items | After A4 | parallel |
 
 ---
@@ -222,7 +222,7 @@ message from a note saved *before* the restart, with nobody touching the file.
 Add it as `scenario-test.sh` step 11 — the harness already starts and stops
 Cores, so this is a restart and one assertion.
 
-## Block B4 — the injection surface: HTTP + web
+## Block B4 — the injection surface: HTTP + web — API DONE
 
 **What.** `GET/POST/DELETE /api/v1/scenarios`, and a panel in the dashboard that
 lists what is loaded, from where, and what each one does.
@@ -238,9 +238,21 @@ web panel joins five components that have no rules or workflows panel either; if
 you are building one, consider whether the same plan closes all three.
 
 **Done when** a scenario posted as JSON behaves identically to one saved as a
-note, and the panel shows both.
+note, and the panel shows both. **The API half is done** — `scenario-test.sh`
+step 13: a scenario posted as JSON compiles, says which door it came in by, is
+listed beside a note-compiled one, answers a message, and DELETE says how many
+it removed.
 
-## Block B5 — the capture written back into the note
+**The panel is deferred on purpose, not unreached.** `npm run build` cannot pass
+from a Linux sandbox against this tree (see the observations at the end of this
+file), and `npm test` is plain `node --test` with no DOM, so nothing here can
+render a panel or assert that it rendered. Writing UI that cannot be run is the
+confident-wrong-fix case. It is also the wrong unit of work: rules, workflows
+and scenarios each have a full API and no panel, and one plan covering all three
+is a smaller job than three panels. Whoever picks it up should do it on Windows,
+where step 19 goes green and the mock server in `web/mock/` can drive it.
+
+## Block B5 — the capture written back into the note — DONE
 
 **What.** After `require "tag"` / `store "quotes"` fires, the note gains a line:
 
@@ -250,21 +262,60 @@ store "quotes"
   { they tagged as pawns }
 ```
 
-**Why deferred.** The data is already in the database — this is the *display*.
-And it is the one part of the plan that writes into a folder the system is
-watching, which is KB-9's loop. Shipping it before that loop is understood is
-how you get a file that grows without bound.
+**Why it was deferred, and why it no longer is.** The data is already in the
+database — this is the *display*. And it is the one part of the plan that writes
+into a folder the system is watching, which is KB-9's loop: shipping it before
+that loop was understood is how you get a file that grows without bound. KB-9 is
+now fixed, so the loop is understood and one watcher per folder is enforced.
+**This is the next block.**
 
-**How.** The engine has the note's content (from `read_result`), so the append is
-a `write_request` back to the source module. The folder module's `writeGuard`
-already suppresses the `file_changed` for its own write, which is what breaks the
-loop — **verify that claim with a check before trusting it**, because the guard
-was written for a different caller and its 5-second TTL is an assumption, not a
-proof.
+**How it was done, and where the plan was wrong.** The plan said "the engine has
+the note's content (from `read_result`), so the append is a `write_request` back
+to the source module". Half right. The engine sees the content at
+`onReadResult` and does **not** keep it — and it should not: a copy held in Core
+goes stale the moment somebody types in the editor sitting open on that file, and
+replaying it would erase their edit. It would also put whole documents into
+`GET /api/v1/scenarios`.
+
+So `write_request` gained `"append": true`, and the module that owns the folder
+does the read-modify-write one instant before it writes. The engine sends only
+the line it wants added. `folderkit.ContentFor` is that read-modify-write, in one
+place because both folder modules need it and because its result is what feeds
+the self-write guard.
+
+**The `writeGuard` claim, checked rather than trusted.** It holds, and the
+worry in the original plan pointed at the wrong thing. The guard is not a
+5-second window — it is a *content fingerprint* plus a window, so a change whose
+bytes are not what we wrote is never suppressed however soon it arrives. The
+subtlety that does exist: the guard holds one entry per path, so a second append
+overwrites the first entry. It still works, because `IsOwnWrite` fingerprints
+the file *as it is when the event is handled*, which after two appends is what
+the second `Record` wrote. Both events are recognised. `folderkit` asserts this
+directly.
+
+What the plan feared — a file growing without bound — turns out not to be
+reachable from here at all, and it is worth knowing why: **a capture fires on an
+inbound message, never on a file change.** Even a guard that missed entirely
+would cause one extra recompile per capture, not a loop. The guard is what stops
+the recompile; nothing was ever going to stop after it because nothing was
+recursing. The appended line is prose to the parser — it starts with `{`, which
+no directive can — so a recompile changes nothing either.
+
+**The one thing that did need guarding is injection.** The captured text is a
+message a stranger typed into a chat channel. A newline in it would append a
+*second* line, and `output "…"` on that line would compile next time: a chat
+message adding directives to somebody else's scenario. `captureLine` collapses
+every run of whitespace to a single space, so the text always sits behind the
+leading `{` and there is nothing to escape.
 
 **Done when** a capture appears in the note *and* the file stops growing: save
 once, capture twice, assert exactly two `{ … }` lines and no further
-`file_changed`.
+`file_changed`. **It is** — `scenario-test.sh` step 15, five assertions, plus
+four unit checks in `core/internal/scenario` and two in `folderkit`. Verified by
+mutation: removing the append, keeping the newlines, dropping the write-back, and
+fingerprinting the guard on the request instead of on what is written. That last
+one is caught **only** by step 15 — every unit test passes with it present, which
+is the argument for the end-to-end check existing.
 
 ## Block B6 — run it for real
 
@@ -273,6 +324,22 @@ a real Discord bot and a real Telegram bot, and the note from SCENARIO_SPEC §3.
 
 **Why here.** Everything before this is verified against `memstore` and a
 simulated message. Every remaining unknown is in the half a script cannot reach.
+
+**Check before you run.** Three of the four traps below are silent when you meet
+them live — the module starts, the bot connects, nothing arrives. All three are
+answerable in advance, and the answers cost seconds:
+
+```bash
+. scripts/manual/credentials.sh
+./scripts/manual/b6_preflight.sh        # changes nothing; refuses with exit 2
+```
+
+It checks the migrations (KB-16), Discord's Message Content intent, Telegram's
+privacy mode, and the two folders being distinct and writable (KB-9), then
+prints the exact command below with your values in it.
+[MANUAL_TESTS.md §9](MANUAL_TESTS.md) has the detail, including the fact that
+the script is **unverified against real services** — its logic was exercised
+against stubbed responses only.
 
 **How.** Phase 2 for the credentials, then:
 
@@ -291,8 +358,19 @@ only synthetically so far); the Discord Gateway needing the message content
 intent; Telegram privacy mode swallowing group messages unless disabled; and the
 reply rate against each platform's limits.
 
+And expect the note to gain lines: B5 appends every capture back into it, so a
+note with `require`/`store` in it grows by one `{ … }` line per matched message.
+That is the feature. If the note is *deleted* while Core runs the scenario keeps
+matching (KB-53) and the appends are refused with a log line — the file is not
+recreated.
+
 **Done when** you type `foo` in a Discord channel and the bot says `bar`,
 because of a note you saved in Notepad++.
+
+**This block cannot be finished from a Claude session and has not been.**
+Everything it needs — a Windows host, two bot tokens, a database, the real
+editors — is phase 0, which is yours. What has been done for it is the
+preflight above and the runbook it prints.
 
 ## Block B7 — the second node
 
@@ -320,31 +398,50 @@ by `give` on the server. Not before.
 
 ## Track A phase 4 — the defect register
 
-The 29 open entries are [KNOWN_BUGS.md](KNOWN_BUGS.md). That register is
+The 30 live entries are [KNOWN_BUGS.md](KNOWN_BUGS.md). That register is
 **executable** — `defectcheck` provokes each one — so it cannot rot, and it wins
 over anything ROADMAP says.
 
 Dependency order, unchanged and still right for the platform:
 
-1. ~~**KB-20** — extract the shared module package.~~ **Done.**
+1. **KB-20** — extract the shared module package. **Two thirds done, and the
+   remaining third is what blocks item 2.**
    `proto/modulekit` holds the spawn env-var names, the "who am I" resolution
-   and `Serve`; all six modules use it and no copy remains. It also fixed a
-   defect nobody had registered: **KB-45 made a module's identity configuration
-   and left its settings compiled in**, so two instances of one template read
-   one variable and watched the same folder. Held by `scenario-test.sh` step 11.
-   *Still open, KB-20's second half:* the folder-watching helper the two folder
-   modules duplicate — now four copies deep, since `read_request`/`read_result`
-   and `walkExisting` were each written twice.
+   and `Serve`; all six modules import it. It also fixed a defect nobody had
+   registered: **KB-45 made a module's identity configuration and left its
+   settings compiled in**, so two instances of one template read one variable
+   and watched the same folder. Held by `scenario-test.sh` step 11.
+   `proto/modulekit/folderkit` holds the payload shapes, the op vocabulary, the
+   path rules, the atomic write, the read, the census and the self-write guard.
+   Measured before and after, in code lines carried *twice*: `guard.go` 56 → 1,
+   `payload.go` 92 → 21 (topic names only), `folder.go` 237 → 22 (the config
+   read only). The shared package is 376 lines carried **once**, and it has the
+   repo's densest test file — one bug in it now reaches every folder module at
+   once.
+   **What is left is the lifecycle.** `runState`, the teardown ordering and the
+   refuse-then-drain shutdown are still five copies, in `ai`, `discord`,
+   `notepadpp`, `obsidian` and `telegram`; `grep -c runState modules/*/*.go`
+   answers 11 or 12 in each. That is the half KB-10 and KB-11 need, so calling
+   this entry closed would have hidden their blocker rather than removing it.
+   The cost of the copies is not theoretical: `folderkit` copied
+   `core/internal/instance`'s liveness check from *before* KB-51, and a folder
+   claim naming a recycled pid refused the folder forever until it was fixed.
 2. **KB-10, KB-11** — resubscribe and the readiness signal. `proto/modulekit` is
-   now the place they go, which was the whole reason KB-20 came first.
+   where they go, and they need KB-20's lifecycle third first — which is the
+   whole reason KB-20 came first and the reason it is not finished.
 3. **KB-15** — supervised restart. Prerequisites (KB-3, KB-4) are done.
 4. **KB-28 → KB-33** in that order. A budget denominated in money is impossible
    while AI token usage is discarded.
 5. **KB-16** — `pgstore` running its own migrations. Needs phase 3 §1, so
    **write the manual check before the fix**.
 6. **KB-46** — the orphan handshake, then the deferred cross-machine half.
-7. **KB-9, KB-22** — folder ownership and rename correlation. **B5 needs KB-9**,
-   so if you are doing B5, this moves to the front.
+7. ~~**KB-9**~~ — **done.** A claim marker inside the folder, not a path
+   comparison: every spelling of a folder finds the same marker, and a synced
+   folder syncs it, so it reaches the two-Cores case the entry called
+   unreachable. A holder counts as gone when its pid is gone *or recycled* —
+   the same `(pid, start time)` pair KB-51 established one layer up, without
+   which a marker surviving a reboot refused the folder forever. **B5 is
+   unblocked.** **KB-22** (rename correlation) is still open.
 
 Do not "fix" **KB-34** by making `result_topic` required — that removes four of
 five modules from every workflow.
@@ -372,9 +469,14 @@ an entry `defectcheck` cannot provoke would weaken it.
   plus a clean re-run of the whole suite. The failing output was not captured. If
   it recurs, **keep the whole step-10 block**: `autotest.sh` prints the check's
   full output on failure, and that names the assertion.
-- **`npm run build` fails on Linux against a `web/node_modules` installed on
-  Windows** — rollup ships a per-platform native binary. Not a code defect; it is
-  the tree carrying an installed dependency directory.
+- **`npm run build` cannot pass from a Linux sandbox against this working tree.**
+  The first cause was a `web/node_modules` installed on Windows (rollup ships a
+  per-platform native binary); `npm install` fixes that and adds the Linux
+  binaries beside the Windows ones, which are left in place. The *second* cause
+  cannot be fixed from there: vite empties `dist/` before writing, and the
+  sandbox cannot delete files on the mounted folder. **It is expected to pass on
+  Windows.** Step 19 of `autotest.sh` is the only red line in an otherwise green
+  suite, and this is why.
 - **Repo hygiene, still open.** Five `*.go.<digits>` files (Go's failed-atomic-
   write leftovers — full stale copies of live sources that answer every grep),
   four `bin/*.exe`, two built binaries in `modules/discord/`, and
@@ -382,6 +484,21 @@ an entry `defectcheck` cannot provoke would weaken it.
   `/bin/`, `/tmp-watch/` to `.gitignore`.
 - **`core/internal/module` (the `Manager`) has no tests at all.** It is the
   process supervisor for every module in the scenario.
+- **A lock naming a recycled pid no longer refuses the boot forever.**
+  `processAlive` asked only "does a process with this pid exist". After a crash
+  the lock file survives; after a reboot pids restart low, so the pid a dead
+  Core held very likely belongs to something ordinary — and Core refused to
+  start, naming a pid that was not NexusCore, with deleting the lock file the
+  only way out. That is the exact habit the guard's design notes say must not be
+  taught. It now compares the holder's recorded time against the process's own
+  start time, which is what PostgreSQL's `postmaster.pid` records and for this
+  reason. **The same defect existed a second time**, in
+  `proto/modulekit/folderkit`'s folder claim: it copied the liveness check from
+  before that fix, so a claim marker surviving a reboot refused the folder
+  forever. Both copies now compare start times, and KB-20 carries the
+  duplication that let one fix miss the other. Held by two checks in
+  `core/internal/instance`, verified by removing
+  the comparison and watching them fail.
 - **A module wedged in an uninterruptible wait no longer hangs shutdown.** The
   reap after SIGKILL used to be unbounded, so a folder watcher stuck on an
   unresponsive network share would hold `p.mu` forever and Core would never
@@ -395,9 +512,10 @@ an entry `defectcheck` cannot provoke would weaken it.
 - **Phase 0 gates everything and cannot be automated.** Get the tokens and the
   database first.
 - **Phases 1–3 are shared.** After that, pick a track and finish the block.
-- **Track B is B3 next** — scenarios that survive a restart. B1 and B2 shipped;
-  everything after B3 is either a second door onto what already works (B4, B5) or
-  a deployment (B6, B7).
+- **Track B is B6 next, and B6 is yours.** B1, B2, B3, B4's API and B5 have all
+  shipped and are held by `scenario-test.sh`. B4's panel is deferred with a
+  reason. Everything left is deployment — real bots, real folders, a Windows box
+  — which needs phase 0 and cannot be done from a test harness.
 - **Track A phase 4 before phase 5**, and KB-20 first within it.
 - **Phase 3 is still the only place the remaining truth lives.** A green suite
   skips nine register entries, both live API halves, all of replication, and

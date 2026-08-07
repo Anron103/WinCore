@@ -16,6 +16,7 @@ import (
 	"nexuscore/core/internal/eventbus"
 	"nexuscore/core/internal/module"
 	"nexuscore/core/internal/rules"
+	"nexuscore/core/internal/scenario"
 	"nexuscore/core/internal/secrets"
 	"nexuscore/core/internal/store"
 	"nexuscore/core/internal/workflows"
@@ -54,7 +55,11 @@ type Config struct {
 	// Rules and RuleEngine wire up /api/v1/rules. Both nil (the default, and
 	// what you get without NEXUSCORE_RULES_ENABLED) makes those routes answer
 	// 503 with instructions rather than 404.
-	Rules      rules.Store
+	Rules rules.Store
+
+	// Scenario wires up /api/v1/scenarios. nil (the default) makes every
+	// scenario route answer 503 with how to switch the engine on.
+	Scenario   *scenario.Engine
 	RuleEngine *rules.Engine
 
 	// Workflows and WorkflowEngine wire up /api/v1/workflows, the same way and
@@ -71,8 +76,9 @@ type Server struct {
 	modules *module.Manager
 	secrets secrets.Store
 
-	ruleStore  rules.Store
-	ruleEngine *rules.Engine
+	ruleStore      rules.Store
+	scenarioEngine *scenario.Engine
+	ruleEngine     *rules.Engine
 
 	workflowStore  workflows.Store
 	workflowEngine *workflows.Engine
@@ -119,6 +125,7 @@ func New(bus *eventbus.Bus, st store.Store, modules *module.Manager, secretsStor
 		modules:        modules,
 		secrets:        secretsStore,
 		ruleStore:      cfg.Rules,
+		scenarioEngine: cfg.Scenario,
 		ruleEngine:     cfg.RuleEngine,
 		workflowStore:  cfg.Workflows,
 		workflowEngine: cfg.WorkflowEngine,
@@ -212,6 +219,13 @@ func (s *Server) Handler() http.Handler {
 	// The rule engine's admin surface (see rules.go). "budget" is registered
 	// before "{id}" only for readability — ServeMux prefers the more specific
 	// pattern regardless.
+	mux.HandleFunc("GET /api/v1/bus", s.handleBusStats)
+
+	mux.HandleFunc("GET /api/v1/scenarios", s.handleListScenarios)
+	mux.HandleFunc("POST /api/v1/scenarios", s.handleCreateScenario)
+	mux.HandleFunc("GET /api/v1/scenarios/stats", s.handleScenarioStats)
+	mux.HandleFunc("DELETE /api/v1/scenarios/{name}", s.handleDeleteScenario)
+
 	mux.HandleFunc("GET /api/v1/rules", s.handleListRules)
 	mux.HandleFunc("POST /api/v1/rules", s.handleCreateRule)
 	mux.HandleFunc("GET /api/v1/rules/budget", s.handleRulesBudget)

@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+
+	"nexuscore/proto/modulekit/folderkit"
 )
 
 const (
@@ -57,7 +59,7 @@ type pendingChange struct {
 // single watch goroutine, which is what lets the maps be plain maps.
 type vaultWatcher struct {
 	w *fsnotify.Watcher
-	v *vault
+	v *folderkit.Dir
 
 	// dirs is every directory currently watched, vault-relative ("" is the
 	// root). It is how a directory's removal is told from a note's: the OS
@@ -73,7 +75,7 @@ type vaultWatcher struct {
 // fsnotify watches one directory at a time on both platforms this module
 // targets, so the tree is walked once here and maintained from then on by
 // handle, which adds directories as they appear.
-func newVaultWatcher(v *vault) (*vaultWatcher, error) {
+func newVaultWatcher(v *folderkit.Dir) (*vaultWatcher, error) {
 	w, err := fsnotify.NewWatcher()
 	if err != nil {
 		return nil, err
@@ -84,7 +86,7 @@ func newVaultWatcher(v *vault) (*vaultWatcher, error) {
 		dirs:    map[string]bool{},
 		pending: map[string]*pendingChange{},
 	}
-	vw.addTree(v.root)
+	vw.addTree(v.Root())
 	if len(vw.dirs) == 0 {
 		// The root itself could not be watched: there is nothing to do, and
 		// reporting it as a Start failure is better than a module that comes up
@@ -109,9 +111,9 @@ func (vw *vaultWatcher) addTree(absDir string) {
 			return nil
 		}
 		rel := ""
-		if p != vw.v.root {
-			r, ok := vw.v.rel(p)
-			if !ok || isHidden(r) {
+		if p != vw.v.Root() {
+			r, ok := vw.v.Rel(p)
+			if !ok || folderkit.IsHidden(r) {
 				return fs.SkipDir
 			}
 			rel = r
@@ -133,8 +135,8 @@ func (vw *vaultWatcher) handle(evt fsnotify.Event, now time.Time) {
 	if op == "" {
 		return // Chmod alone: metadata changed, the note did not.
 	}
-	rel, ok := vw.v.rel(evt.Name)
-	if !ok || isHidden(rel) {
+	rel, ok := vw.v.Rel(evt.Name)
+	if !ok || folderkit.IsHidden(rel) {
 		// Outside the vault, or one of the hidden entries this module does not
 		// deal in — including its own temp files, which is why they are named
 		// with a leading dot.
@@ -142,7 +144,7 @@ func (vw *vaultWatcher) handle(evt fsnotify.Event, now time.Time) {
 	}
 
 	switch {
-	case op == opCreated && isDir(evt.Name):
+	case op == opCreated && folderkit.IsDir(evt.Name):
 		// fsnotify is not recursive: a folder that appears has to be watched
 		// explicitly, together with anything already inside it.
 		vw.addTree(evt.Name)

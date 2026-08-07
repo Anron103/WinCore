@@ -171,38 +171,46 @@ That file, saved in the Notepad++ folder as `bot rules.txt`, becomes an Obsidian
 note `bot rules.md` **and** a live scenario. Both halves of the request, one
 save.
 
-## 4. Wire format
+## 4. Wire format — BUILT
 
-The note is the human form. This is the form the engine holds and the API
-speaks — `POST /api/v1/scenarios`, `Content-Type: application/json`:
+The note is the human form. This is what the API speaks —
+`POST /api/v1/scenarios`, `Content-Type: application/json`:
+
+```json
+{ "name": "bot-rules", "text": "input \"foo\"\noutput \"bar\"" }
+```
+
+**The body carries the note's text, not a compiled document.** That is the one
+decision worth stating: if this route accepted replies and captures as JSON
+arrays there would be two ways to produce a scenario and only one of them would
+go through the parser. The two would drift, and the drift would show up as a bot
+behaving differently depending on how its rules got in. One parser, one meaning,
+and "identical to one saved as a note" is true by construction.
+
+The **response**, and what `GET /api/v1/scenarios` returns, is the compiled form:
 
 ```json
 {
   "name": "bot-rules",
-  "source": "notepadpp:bot rules.txt",
-  "enabled": true,
-  "targets": ["discord", "telegram"],
-  "replies": [
-    { "input": "foo",    "output": "bar" },
-    { "input": "status", "output": "last quote: ", "give": { "dataset": "quotes", "selector": "#1" } }
-  ],
-  "captures": [
-    { "require": "tag", "store": "quotes" }
-  ]
+  "source": "api:bot-rules",
+  "replies":  [ { "input": "foo", "output": "bar" } ],
+  "captures": [ { "require": "tag", "store": "quotes" } ]
 }
 ```
 
-- `targets` is which module ids the scenario listens to and replies on. Absent →
-  every module that publishes `*.message_received`. It is how one note drives
-  Discord and Telegram at once, and how a second note drives only one of them.
-- `source` records where it came from. A scenario compiled from a note is
-  replaced whole when that note is saved again; one note is one scenario.
-- The engine keeps both forms. `GET /api/v1/scenarios/{name}` returns the JSON;
-  the note stays the editable original.
+- `source` says which door it came in by: `api:<name>` for a posted one,
+  `<module id>:<path>` for a note. Both are listed together, and a posted
+  scenario does not silently replace a note-compiled one with the same name.
+- Posting text with **no directives** unloads it — the same as emptying a note.
+  That answers 200, not 201: nothing is loaded afterwards.
+- `DELETE /api/v1/scenarios/{name}` removes every scenario with that name and
+  says how many. Two can share one, because the engine keys on source. Deleting
+  a note-compiled scenario is not permanent: the note is still on disk and comes
+  back on the next save or the next boot census.
+- `GET /api/v1/scenarios/stats` reports replies, captures and refusals, so "why
+  did my bot stop replying" has an answer that is not "read the log".
 
-Posting JSON directly is the second injection path — the web panel writes this.
-Neither path is privileged over the other, and both go through the same
-`Validate`.
+Neither door is privileged over the other, and both go through `scenario.Parse`.
 
 ## 5. Topics
 
@@ -218,8 +226,25 @@ module.<id>.read_result    {"path": "…", "content": "…", "event_id": "…", 
 read failed; `content` is then empty. Same size cap as the hash path
 (`maxHashBytes`) — a file over it is refused, not truncated.
 
-Existing, unchanged: `file_changed`, `note_changed`, `write_request`,
-`message_received`, `send_request`.
+**Built 2026-08-07** on both folder modules, for the capture append (B5):
+
+```
+module.<id>.write_request  {"path": "bot rules.txt", "content": "…", "append": true}
+```
+
+`append` adds `content` to the end of the file instead of replacing it. Absent
+is false, so every existing producer keeps replacing — including the B1 transfer
+rule, which copies a whole file and must.
+
+It exists because the engine does not keep the note's text and must not: a copy
+held in Core goes stale the moment somebody types in the editor sitting open on
+that file, and replaying it would erase their edit. The module that owns the
+folder reads what is actually there one instant before it writes
+(`folderkit.ContentFor`), which is also what the self-write guard is
+fingerprinted on.
+
+Existing, unchanged: `file_changed`, `note_changed`, `message_received`,
+`send_request`.
 
 ## 6. What the engine must not do
 
@@ -228,11 +253,25 @@ Existing, unchanged: `file_changed`, `note_changed`, `write_request`,
   ever wanted, it is a new keyword with fixed semantics — never an escape into
   expressions. This is the boundary that keeps `rules` and `workflows` allowed to
   stay dumb.
-- **Not write into a folder it also watches without the ownership guard**
-  (KB-9). The capture append writes into the note that produced the scenario;
-  without the guard that is a save → compile → append → save loop, and the rule
-  engine's chain bound cannot see it because the chain leaves Core on every pass.
-  Ship the guard with the append, in the same change.
+- **Not write into a folder it also watches without the self-write guard.** The
+  capture append writes into the note that produced the scenario. **Built, and
+  the mechanism is not the one this section originally stated:** there is no
+  save → compile → append → save loop, because a capture fires on an inbound
+  *message* and never on a file change, so an unsuppressed append causes one
+  extra recompile per capture rather than a runaway. What the guard buys is that
+  the recompile does not happen at all — and on a Core with the B1 transfer
+  rules, that the note is not re-copied to the vault on every captured message.
+  Held by `scenario-test.sh` step 15, which counts `file_changed` across the
+  append and asserts it did not move.
+- **Not let a captured message become a directive.** The captured text is typed
+  by a stranger in a chat channel. A newline in it would append a second line to
+  the note, and `output "…"` on that line would compile next time — a chat
+  message editing somebody else's scenario. Every run of whitespace is collapsed
+  to one space, so the text always sits behind the leading `{`, which no
+  directive can start with.
+- **Not point two folder modules at one folder** (KB-9). Two watchers on the
+  note the engine appends to would each announce the other's writes, and only
+  one of them holds the write guard for a given write.
 - **Not run by default.** `NEXUSCORE_SCENARIO_ENABLED`, default false, matching
   `RULES` / `SCHEDULER` / `WORKFLOWS` / `SYNC`.
 - **Not exceed its own budget.** One action counter, the shape

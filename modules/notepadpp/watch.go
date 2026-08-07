@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+
+	"nexuscore/proto/modulekit/folderkit"
 )
 
 const (
@@ -59,7 +61,7 @@ type pendingChange struct {
 // single watch goroutine, which is what lets the maps be plain maps.
 type folderWatcher struct {
 	w *fsnotify.Watcher
-	f *folder
+	f *folderkit.Dir
 
 	// dirs is every directory currently watched, folder-relative ("" is the
 	// root). It is how a directory's removal is told from a file's: the OS
@@ -75,7 +77,7 @@ type folderWatcher struct {
 // fsnotify watches one directory at a time — ReadDirectoryChangesW is called
 // without bWatchSubtree — so the tree is walked once here and maintained from
 // then on by handle, which adds directories as they appear.
-func newFolderWatcher(f *folder) (*folderWatcher, error) {
+func newFolderWatcher(f *folderkit.Dir) (*folderWatcher, error) {
 	w, err := fsnotify.NewWatcher()
 	if err != nil {
 		return nil, err
@@ -86,7 +88,7 @@ func newFolderWatcher(f *folder) (*folderWatcher, error) {
 		dirs:    map[string]bool{},
 		pending: map[string]*pendingChange{},
 	}
-	fw.addTree(f.root)
+	fw.addTree(f.Root())
 	if len(fw.dirs) == 0 {
 		// The root itself could not be watched: there is nothing to do, and
 		// reporting it as a Start failure is better than a module that comes up
@@ -111,9 +113,9 @@ func (fw *folderWatcher) addTree(absDir string) {
 			return nil
 		}
 		rel := ""
-		if p != fw.f.root {
-			r, ok := fw.f.rel(p)
-			if !ok || isHidden(r) {
+		if p != fw.f.Root() {
+			r, ok := fw.f.Rel(p)
+			if !ok || folderkit.IsHidden(r) {
 				return fs.SkipDir
 			}
 			rel = r
@@ -135,8 +137,8 @@ func (fw *folderWatcher) handle(evt fsnotify.Event, now time.Time) {
 	if op == "" {
 		return // Chmod alone: metadata changed, the file did not.
 	}
-	rel, ok := fw.f.rel(evt.Name)
-	if !ok || isHidden(rel) {
+	rel, ok := fw.f.Rel(evt.Name)
+	if !ok || folderkit.IsHidden(rel) {
 		// Outside the watched folder, or one of the hidden entries this module
 		// does not deal in — including its own temp files, which is why they
 		// are named with a leading dot.
@@ -144,7 +146,7 @@ func (fw *folderWatcher) handle(evt fsnotify.Event, now time.Time) {
 	}
 
 	switch {
-	case op == opCreated && isDir(evt.Name):
+	case op == opCreated && folderkit.IsDir(evt.Name):
 		// fsnotify is not recursive: a folder that appears has to be watched
 		// explicitly, together with anything already inside it.
 		fw.addTree(evt.Name)

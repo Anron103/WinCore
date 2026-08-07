@@ -370,6 +370,25 @@ func parseGive(body string) (Give, error) {
 	return g, nil
 }
 
+// APISource is the Source for a scenario posted over HTTP rather than compiled
+// from a note.
+//
+// It is prefixed so that a listing says where each scenario came from, and so
+// that a posted scenario and a note-compiled one with the same name are
+// separate entries rather than one silently replacing the other. A note is
+// "<module id>:<path>"; this is "api:<name>".
+//
+// The prefix is a constant because splitFolderSource compares against it to
+// decide whether a scenario has a file to write a capture back into. Two
+// spellings of "api" would mean the engine trying to write into a module of
+// that name.
+func APISource(name string) string { return apiSourcePrefix + ":" + name }
+
+// apiSourcePrefix is the module-id slot of a Source that came from HTTP. No
+// module may be called this: module.ValidName permits it, so the collision is
+// prevented by it being reserved here and checked in splitFolderSource.
+const apiSourcePrefix = "api"
+
 // SlugName turns a file name into a scenario name: the stem, lowercased, with
 // every run of unusable characters becoming a single hyphen.
 //
