@@ -64,6 +64,14 @@ command -v openssl >/dev/null 2>&1 || {
   exit 2; }
 
 ADDR=127.0.0.1:8251
+
+# Nothing on loopback should ever traverse a proxy. A configured http_proxy makes
+# curl reach the *proxy* for 127.0.0.1 and return its error page, so a request
+# that should have failed with "connection refused" comes back looking like a
+# successful HTTP exchange. That is one of the two ways this suite's port check
+# reported seven ports busy on a machine with nothing listening on any of them.
+# Loopback only, so a real proxy still serves the external calls that need it.
+export no_proxy='127.0.0.1,localhost' NO_PROXY='127.0.0.1,localhost'
 TOKEN=restart-test-token
 SECRET=restarttest-secret
 AUTH="Authorization: Bearer $TOKEN"
@@ -84,7 +92,34 @@ start_core() {
   done
   return 1
 }
-stop_core() { kill "$(cat "$BIN/pid")" 2>/dev/null; wait "$(cat "$BIN/pid")" 2>/dev/null; sleep 1; }
+# stop_core stops it and **confirms it stopped**, because this whole script is
+# about what survives a restart and a restart that did not happen proves nothing.
+#
+# `echo $!` above records bash's job pid. On Windows under Git Bash/MSYS that is
+# not the Win32 pid Go reports, so `kill` can return success and leave Core
+# running — docs/KNOWN_BUGS.md KB-48, the same trap scenario-test.sh step 6 and
+# step 12 both had. If it survives, every check below runs against a Core that
+# never reloaded anything, and they pass for the wrong reason: nothing was ever
+# read from the database because nothing was ever restarted.
+#
+# So the port is the oracle, not the exit status of kill. Falls back to the pid
+# the instance lock records, which is Core's own os.Getpid() and correct on
+# every platform.
+stop_core() {
+  kill "$(cat "$BIN/pid")" 2>/dev/null; wait "$(cat "$BIN/pid")" 2>/dev/null
+  for _ in $(seq 1 20); do
+    [ "$(curl -s -o /dev/null --noproxy '*' -m 2 -w '%{http_code}' "http://$ADDR/healthz" 2>/dev/null)" = "200" ] || { sleep 1; return 0; }
+    sleep 0.5
+  done
+  lock_pid="$(sed -n 's/.*"pid"[: ]*\([0-9]*\).*/\1/p' "$BIN"/*.lock 2>/dev/null | head -1)"
+  [ -n "$lock_pid" ] && { kill -9 "$lock_pid" 2>/dev/null; sleep 1; }
+  if [ "$(curl -s -o /dev/null --noproxy '*' -m 2 -w '%{http_code}' "http://$ADDR/healthz" 2>/dev/null)" = "200" ]; then
+    echo "restart_test: the Core on $ADDR would not stop (job pid $(cat "$BIN/pid"), lock pid ${lock_pid:-<none>})." >&2
+    echo "  Everything below would test a Core that never restarted. Kill it and re-run." >&2
+    exit 2
+  fi
+  sleep 1
+}
 api() { curl -s -H "$AUTH" -H 'Content-Type: application/json' "$@"; }
 
 # resp METHOD PATH [BODY] — sets RESP_CODE and RESP_BODY.

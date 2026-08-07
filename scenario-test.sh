@@ -51,6 +51,24 @@ for c in go curl openssl; do
   command -v "$c" >/dev/null 2>&1 || { echo "scenario-test: $c is not on PATH" >&2; exit 2; }
 done
 
+# Hermetic: every Core this script starts is configured on its own command line,
+# and must not inherit anything. The header above says "no database … everything
+# here runs offline against memstore" — this is what makes that true. A
+# developer with NEXUSCORE_DATABASE_URL exported for MANUAL_TESTS §8 or §9 would
+# otherwise hand it to all six Cores below; an unreachable or malformed URL
+# makes Core log "nexuscore: fatal" and exit before binding its port, and every
+# check then fails on a connection that never happened. smoke-test.sh carries
+# the same guard for the same reason.
+for v in $(env | sed -n 's/^\(NEXUSCORE_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+
+# Nothing on loopback should ever traverse a proxy. A configured http_proxy makes
+# curl reach the *proxy* for 127.0.0.1 and return its error page, so a request
+# that should have failed with "connection refused" comes back looking like a
+# successful HTTP exchange. That is one of the two ways this suite's port check
+# reported seven ports busy on a machine with nothing listening on any of them.
+# Loopback only, so a real proxy still serves the external calls that need it.
+export no_proxy='127.0.0.1,localhost' NO_PROXY='127.0.0.1,localhost'
+
 WORK="$(mktemp -d)"
 BIN="$WORK/bin"; mkdir -p "$BIN"
 CORE_PID=""
@@ -82,17 +100,32 @@ BASE="http://127.0.0.1:$PORT"
 # naming the cause. Observed once as 33 passed / 5 failed on a tree that gives
 # 42 / 0, which is the worst kind of result: not reproducible, and not the code.
 #
-# curl exits 7 for "could not connect". Anything else means something answered,
-# and something answering here is never this run.
+# **Only a 200 from /healthz counts as busy**, which is the same question the
+# rest of this file asks and the only one that matters here.
+#
+# The first version of this check asked a different question — "did curl exit 7
+# (could not connect)?" — and treated anything else as occupied. That oracle is
+# wrong. curl's exit code for an unused port is not 7 everywhere: a firewall
+# that drops rather than refuses gives 28 (timeout), and an http_proxy in the
+# environment makes curl reach the *proxy* successfully and return its error
+# page, so it exits 0. Both report every port busy at once. That is exactly what
+# happened: all seven "in use" on a Windows box where Get-NetTCPConnection showed
+# nothing listening on any of them, and a green suite was blocked by its own
+# guard. A check that fails when the tree is fine is worse than no check.
+#
+# --noproxy is belt and braces: nothing on 127.0.0.1 should ever go through a
+# proxy, and if one is configured every curl in this file would otherwise take
+# that detour.
 busy=""
 for off in 0 1 2 3 4 5 6; do
   p=$((PORT+off))
-  curl -s -o /dev/null -m 2 "http://127.0.0.1:$p/" 2>/dev/null
-  [ $? -ne 7 ] && busy="$busy $p"
+  code="$(curl -s -o /dev/null --noproxy '*' -m 2 -w '%{http_code}' \
+          "http://127.0.0.1:$p/healthz" 2>/dev/null)"
+  [ "$code" = "200" ] && busy="$busy $p($code)"
 done
 if [ -n "$busy" ]; then
-  echo "scenario-test: these ports are already in use:$busy" >&2
-  echo "  This run needs $PORT-$((PORT+6)) to itself. Something is listening — almost" >&2
+  echo "scenario-test: a Core is already answering /healthz on:$busy" >&2
+  echo "  This run needs $PORT-$((PORT+6)) to itself. Something answered 200 — almost" >&2
   echo "  always a Core left behind by an interrupted run of this script." >&2
   echo "  Unix:    pkill -f nexuscore" >&2
   echo "  Windows: Stop-Process -Name nexuscore,notepadpp,obsidian,ping -ErrorAction SilentlyContinue" >&2
@@ -873,7 +906,20 @@ else
     bad "the reason is not in the log" \
         "the log names the module that failed and not why: $(grep -i 'failed to start' "$WORK/overlap.log" | tail -1)"
   fi
-  kill "$OVERLAP_CORE_PID" 2>/dev/null; wait "$OVERLAP_CORE_PID" 2>/dev/null; OVERLAP_CORE_PID=""
+  # Confirmed dead, not merely signalled — step 12 had this exact defect and it
+  # cascaded. `$!` is bash's job pid, which on Windows is not the Win32 pid Go
+  # reports (KB-48), so this Core can survive its own kill. It holds $OPORT and
+  # a folder claim on $WORK/shared, and step 15 runs next.
+  kill "$OVERLAP_CORE_PID" 2>/dev/null; wait "$OVERLAP_CORE_PID" 2>/dev/null
+  olock="$(sed -n 's/.*"pid"[: ]*\([0-9]*\).*/\1/p' "$WORK/overlap.lock" 2>/dev/null | head -1)"
+  [ -n "$olock" ] && kill "$olock" 2>/dev/null
+  odown=no
+  for _ in $(seq 1 20); do
+    [ "$(curl -s -o /dev/null --noproxy '*' -m 2 -w '%{http_code}' "$OBASE/healthz" 2>/dev/null)" = "200" ] || { odown=yes; break; }
+    sleep 0.5
+  done
+  [ "$odown" != yes ] && [ -n "$olock" ] && { kill -9 "$olock" 2>/dev/null; sleep 1; }
+  OVERLAP_CORE_PID=""
 fi
 
 # ---------------------------------------------------------------------------

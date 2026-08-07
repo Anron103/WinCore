@@ -39,6 +39,14 @@
 set -uo pipefail
 
 pass=0; fail=0
+
+# Nothing on loopback should ever traverse a proxy. A configured http_proxy makes
+# curl reach the *proxy* for 127.0.0.1 and return its error page, so a request
+# that should have failed with "connection refused" comes back looking like a
+# successful HTTP exchange. That is one of the two ways this suite's port check
+# reported seven ports busy on a machine with nothing listening on any of them.
+# Loopback only, so a real proxy still serves the external calls that need it.
+export no_proxy='127.0.0.1,localhost' NO_PROXY='127.0.0.1,localhost'
 ok()  { echo "PASS  $1"; pass=$((pass+1)); }
 bad() { echo "FAIL  $1"; [ $# -gt 1 ] && echo "        $2"; fail=$((fail+1)); }
 

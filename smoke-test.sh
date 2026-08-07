@@ -27,6 +27,27 @@ echo "== build =="
 ( cd "$ROOT" && go build -o "$BIN" ./core/cmd/nexuscore ) || { echo "build failed"; exit 1; }
 
 echo "== start =="
+# Hermetic: this harness defines every variable its Core needs, and must not
+# inherit any. A developer with NEXUSCORE_DATABASE_URL exported for MANUAL_TESTS
+# §8 or §9 hands it to the Core started below; if that URL is unreachable or
+# malformed, Core logs "nexuscore: fatal" and exits *before binding the port* —
+# and every check here then reports `got 000, want 200`, twenty-four failures
+# that name curl's inability to connect and never mention the database.
+# Observed exactly that way: one stray `?sslmode=...` produced a full red suite.
+#
+# scenario-test.sh carries the same guard for the same reason; both scripts
+# state "no database, memstore" in their headers, and this is what makes that
+# true rather than merely intended.
+for v in $(env | sed -n 's/^\(NEXUSCORE_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+
+# Nothing on loopback should ever traverse a proxy. A configured http_proxy makes
+# curl reach the *proxy* for 127.0.0.1 and return its error page, so a request
+# that should have failed with "connection refused" comes back looking like a
+# successful HTTP exchange. That is one of the two ways this suite's port check
+# reported seven ports busy on a machine with nothing listening on any of them.
+# Loopback only, so a real proxy still serves the external calls that need it.
+export no_proxy='127.0.0.1,localhost' NO_PROXY='127.0.0.1,localhost'
+
 export NEXUSCORE_WEBHOOK_SECRET=dev-secret
 export NEXUSCORE_ADMIN_TOKEN="$TOKEN"
 export NEXUSCORE_LISTEN_ADDR=":8099"

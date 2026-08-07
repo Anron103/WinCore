@@ -1,5 +1,41 @@
 # MANUAL_TESTS — everything that must be done by hand
 
+## Run this first, every time
+
+Two failure modes account for most of the confusing results in this file, and
+both are cleared by one paste. **A leftover Core from an interrupted run** still
+answers on its port, so the next run tests it instead of your tree; and **an
+exported `NEXUSCORE_*` variable** is inherited by every Core these scripts start
+— one stray `?sslmode=...` in `NEXUSCORE_DATABASE_URL` stopped Core booting and
+turned `smoke-test.sh` into 24 failures that all read `got 000` and never
+mentioned the database.
+
+**bash** (Git Bash on Windows, or Linux):
+
+```bash
+pkill -f 'nexuscore|notepadpp|obsidian|discord|telegram|ping' 2>/dev/null
+for v in $(env | sed -n 's/^\(NEXUSCORE_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+rm -f .git/index.lock                       # only if a git command was interrupted
+env | grep -c '^NEXUSCORE_'                 # want: 0
+```
+
+**PowerShell:**
+
+```powershell
+Stop-Process -Name nexuscore,notepadpp,obsidian,discord,telegram,ping -ErrorAction SilentlyContinue
+Get-ChildItem env:NEXUSCORE_* | ForEach-Object { Remove-Item "env:$($_.Name)" }
+Remove-Item .git\index.lock -ErrorAction SilentlyContinue
+(Get-ChildItem env:NEXUSCORE_* -ErrorAction SilentlyContinue).Count   # want: 0
+```
+
+**Then set only what the section you are about to run asks for.** §4 wants the
+credentials; §1, §7, §8 and §9 want `NEXUSCORE_DATABASE_URL`; `./autotest.sh`
+and the two harnesses want **none of it** — `smoke-test.sh` and
+`scenario-test.sh` now clear the namespace themselves, but `go test` in step 4
+does not, and a broken `NEXUSCORE_DATABASE_URL` fails seven `pgstore` tests
+there with a message about `sslmode` rather than about your shell.
+
+
 `./autotest.sh` is 20 steps and passes all 20. That is worth less than it looks
 like, and this file is the exact size of the difference.
 
@@ -83,8 +119,13 @@ one that matches the shell you are in, or `cd` will fail with
 ### 0.2 The three rules that prevent most failures
 
 **1. Variables do not cross windows.** `$env:X` set in PS-A is invisible to a
-Git Bash window you opened from the Start menu. If a live check reports `SKIP`,
-this is the first thing to suspect, before the credential itself. To carry
+Git Bash window you opened from the Start menu, and `credentials.sh` exports
+into the bash window that sourced it and nowhere else. If a live check reports
+`SKIP`, or an API call returns **401**, this is the first thing to suspect,
+before the credential itself — an empty token produces `Authorization: Bot `
+and a 401 that is indistinguishable from a revoked one. Check with
+`echo "${NEXUSCORE_DISCORD_BOT_TOKEN:+set}${NEXUSCORE_DISCORD_BOT_TOKEN:-EMPTY}"`,
+which never prints the token. To carry
 PowerShell's environment into bash, launch bash *from that PowerShell window*:
 
 ```powershell
@@ -98,7 +139,19 @@ hand-started Core), `:5173` (Vite), `:8099` (`smoke-test.sh`), `:8231`
 (`restart_test.sh`), `:5432` (Docker PostgreSQL). A section that will not start
 is usually a process the previous section left behind — see §0.4.
 
-**3. A `SKIP` is not a `PASS`.** Several harnesses report `SKIP` and exit 0 when
+**3. A stray `NEXUSCORE_*` breaks the offline suite.** `./autotest.sh` step 4
+runs the `pgstore` tests, which use `NEXUSCORE_DATABASE_URL` if it is set — so a
+URL left over from §8 or §9 that is unreachable *or malformed* turns seven
+passing tests red with `pq: wrong value for "sslmode"`. `smoke-test.sh` and
+`scenario-test.sh` now clear the whole namespace before starting any Core, so
+steps 18 and 20 are immune; **step 4 is not**, because those tests are supposed
+to use a real database when you have one. Before running the offline suite:
+
+```bash
+env | grep ^NEXUSCORE_          # expect nothing
+```
+
+**4. A `SKIP` is not a `PASS`.** Several harnesses report `SKIP` and exit 0 when
 a credential is absent. Exit status alone will tell you the run succeeded. Read
 the lines.
 
@@ -191,6 +244,36 @@ Remove-Item env:NEXUSCORE_ADMIN_TOKEN -ErrorAction SilentlyContinue
 | 7 | nothing; the script stops its own Core | — |
 | 8 | **a Core you started by hand, on 8080** | §5, §9 |
 | 9 | **Core + four modules, deliberately** | end of session |
+
+---
+
+### 0.6 Reading a failed `./autotest.sh`
+
+The suite is 20 steps. Three of its failure modes have nothing to do with the
+code and every one of them was misread at least once:
+
+| Step fails | Reads like | Actually |
+| --- | --- | --- |
+| **4 `go test`** — seven `pgstore` tests fail with `wrong value for "sslmode"` | the store is broken | `NEXUSCORE_DATABASE_URL` is exported in your shell and is unusable. `go test` has no way to isolate itself from it; the `pgstore` tests take the URL from the environment on purpose. Clear it (§0's block) or fix it. Unset entirely, those tests **skip** |
+| **18 `smoke-test.sh`** — every check `got 000, want 200`, including auth-exempt `/healthz` | the HTTP surface is broken | `000` is curl reporting it never connected. Core exited before binding the port, almost always because it inherited a bad `NEXUSCORE_DATABASE_URL`. **Fixed at the root:** `smoke-test.sh` and `scenario-test.sh` now clear the whole `NEXUSCORE_*` namespace before configuring their own Core, which is what makes their "no database, memstore" headers true |
+| **20 `scenario-test.sh`** — `these ports are already in use` | the harness is broken | It is refusing on purpose. A Core from an interrupted run still answers on 8340-8346; running anyway would test that Core, not your tree. §0's block clears it |
+
+**Three oracles this suite got wrong, and what replaced them.** All three are
+the same mistake — asking a question whose answer is platform-dependent, instead
+of the question the check is actually about:
+
+| Asked | Broke because | Asks now |
+| --- | --- | --- |
+| "did `curl` exit 7 (could not connect)?" to decide a port was free | Not 7 everywhere: a firewall that drops gives 28, an `http_proxy` makes curl reach the *proxy* and exit 0. Both report **every** port busy at once — seen as all seven "in use" with `Get-NetTCPConnection` showing nothing listening | "does `/healthz` answer **200**?" — the hazard is a leftover *Core*, and only a Core answers that |
+| `kill $!` to stop a Core | `$!` is bash's job number; under Git Bash it is not the Win32 pid Go reports (KB-48). `kill` succeeds and Core lives on | kill, then **poll the port**, then escalate to the pid in the instance lock — Core's own `os.Getpid()`, right on every platform |
+| `grep '"content":"bar"'` on a serialized payload | Whitespace and key order are the serializer's business, not the assertion's | match with whitespace stripped, and print what was actually seen |
+
+If you add a check here, ask what it is *for* and assert that. A check that
+fails on a healthy tree costs more than the check was worth.
+
+**`got 000` is never an assertion failing.** It is curl saying there was nothing
+to talk to, so read it as "Core did not start" and look at the Core's log, not
+at the check that printed it.
 
 ---
 
@@ -435,6 +518,30 @@ other users on the machine can read.
 Retyping a bot token into a terminal several times a week is how one ends up
 pasted into the wrong window or left in a shared shell history.
 
+> **These environment variables are for the harnesses, and only for them. That
+> is not a contradiction of §9, and you are not doing it twice by mistake.**
+>
+> `discordcheck`, `telegramcheck` and `aicheck` are standalone programs. They
+> stand up their own miniature Core, so they read the credential from the
+> environment — `NEXUSCORE_DISCORD_BOT_TOKEN` and friends, which is what
+> `credentials.sh` exports.
+>
+> A **module running under a real Core** never reads the environment. It asks
+> Core for `discord.bot_token`, and Core reads it from the encrypted secrets
+> store. That is the scope check `bogus-token:` exercises. So for §9/B6 the same
+> token has to be put there once, against a running Core:
+>
+> ```bash
+> curl -s -X PUT -H "Authorization: Bearer $ADMIN_TOKEN" \
+>      -H 'Content-Type: application/json' \
+>      -d "{\"value\":\"$NEXUSCORE_DISCORD_BOT_TOKEN\"}" \
+>      http://localhost:8080/api/v1/secrets/discord.bot_token
+> ```
+>
+> Same value, two homes, because they are read by two different kinds of
+> process. [SETUP.md](SETUP.md) §4 is the full story; §9.2 is where you will
+> need it.
+
 **PowerShell has no equivalent yet.** Quote every value. A Telegram token
 contains `:`, which the parser reads as a scope separator when unquoted, and
 quote characters pasted from a rendered document are typographic (`'`), not
@@ -552,11 +659,38 @@ nothing inbound. `discordcheck`'s live half still passes: it opens the Gateway
 and sends a message, neither of which reads content. Use this if the toggle is
 unavailable. **This is not enough for §9** — the scenario needs inbound content.
 
-**Diagnosing a `Start` failure.** Check the token against the REST API first,
-which needs no intents and no gateway:
+**Diagnosing a `Start` failure. Do it in BASH-A, the window that sourced
+`credentials.sh`.** Check the token against the REST API first, which needs no
+intents and no gateway:
+
+```bash
+# BASH-A
+curl -s -H "Authorization: Bot $NEXUSCORE_DISCORD_BOT_TOKEN" \
+     https://discord.com/api/v10/users/@me
+curl -s -H "Authorization: Bot $NEXUSCORE_DISCORD_BOT_TOKEN" \
+     https://discord.com/api/v10/gateway/bot
+```
+
+> **A `401` here is far more often an empty variable than a dead token.**
+> `credentials.sh` exports into the bash window that sourced it and nowhere
+> else. Run the same request from PowerShell and `$env:NEXUSCORE_DISCORD_BOT_TOKEN`
+> is empty, so the header goes out as `Authorization: Bot ` and Discord answers
+> `{"message": "401: Unauthorized", "code": 0}` — which reads exactly like a
+> revoked token and is not one. **Check the variable before you reset anything:**
+>
+> ```bash
+> echo "${NEXUSCORE_DISCORD_BOT_TOKEN:+set}${NEXUSCORE_DISCORD_BOT_TOKEN:-EMPTY}"
+> ```
+>
+> That prints `set` or `EMPTY` and never the token. If it says `EMPTY`, you are
+> in the wrong window — `. scripts/manual/credentials.sh` and try again.
+> Resetting a working token in the portal because of this costs you the token
+> *and* leaves the harnesses failing for the same reason.
+
+The PowerShell equivalent, if you set the tokens with `$env:` in **that** window:
 
 ```powershell
-# PS-A
+# PS-A — only works if this window holds the tokens; see the note above
 $h = @{ Authorization = "Bot $env:NEXUSCORE_DISCORD_BOT_TOKEN" }
 Invoke-RestMethod -Uri 'https://discord.com/api/v10/users/@me' -Headers $h
 Invoke-RestMethod -Uri 'https://discord.com/api/v10/gateway/bot' -Headers $h
@@ -582,6 +716,14 @@ Message the bot first — `/start` in the private chat with it. `getUpdates`
 returns only what arrived after the bot existed, and Telegram refuses
 `sendMessage` to a user who has never written to the bot (`403: bot can't
 initiate conversation with a user`).
+
+```bash
+# BASH-A — the window that sourced credentials.sh
+curl -s "https://api.telegram.org/bot$NEXUSCORE_TELEGRAM_BOT_TOKEN/getUpdates"
+```
+
+Look for `"chat":{"id":…,"type":…}`. The PowerShell form, if that window holds
+the token, is:
 
 ```powershell
 # PS-A
@@ -1561,9 +1703,10 @@ never need to delete one by hand.
 | § | Run | Host | Outcome |
 | --- | --- | --- | --- |
 | 4 | 2026-08-03 | Windows, `autotest.sh` under Git Bash | **PASS, live.** All three live halves contacted the real service. Discord: Gateway open with the Message Content intent enabled in the portal, message delivered to the channel. Telegram: polling healthy, message delivered to the chat. AI: local Ollama `llama3.2:latest` at `http://localhost:11434/v1` answered. Both messages were confirmed by eye in the client, which is the half `live send:` cannot report. |
+| 4 | 2026-08-07 | Windows, Git Bash, one harness at a time (§4.2) | **PASS, live, all three.** Discord: `live: Gateway open, HealthCheck healthy`, `live send:` to channel 1533744649825550349. Telegram: `live: polling`, `live send:` to chat 653256234. AI: local Ollama `llama3.2:latest` answered `"NexusCore aicheck OK"`, and the injected-500 path returned a failed result with the key redacted. **Both bots delivered their messages to the channel and the chat, confirmed by eye** — the half no exit code covers, and what puts this section on record. The `no-token` and `bogus-token` halves passed too, so secret scope and clean failure are now exercised against real credentials. The run also found a defect in **this file**: 4.3's diagnostic was written in PowerShell, which cannot see tokens `credentials.sh` exports into bash, so it returned two `401`s against a token that was working in the same session. 4.3 is now bash-first with that trap named. |
 | 5 | 2026-08-03 | Windows, Chrome, `web/mock/server.js` | **PASS, 9 of 9.** Including the two that matter most: killing the mock produced "unreachable" rather than a silent freeze, and restarting it re-established the stream. Empty states pass under `NEXUSCORE_MOCK_EMPTY=1` — the panels explain themselves rather than showing empty boxes. Check 2 was recorded as a failure and was not one; the checklist was wrong, see [KB-42](KNOWN_BUGS.md#kb-42). No component defect was found. |
 
-**Five of the nine are on record.** §1, §2 and §3 were run on 2026-07-31 and
+**Six of the nine are on record.** §1, §2 and §3 were run on 2026-07-31 and
 2026-08-02 (see the *Verified by* column in [KNOWN_BUGS.md](KNOWN_BUGS.md) for
 KB-16, KB-32 and KB-7). §6 and §7 remain, and both need PostgreSQL — §2's
 compose file is the cheapest way to get it. §8 and §9 have never been run.
@@ -1598,8 +1741,8 @@ Run this once, from the repository root, in **BASH-A**. Every line below was
 verified before it went in; the reasoning is under the block.
 
 ```bash
-# 1. The stale git lock, first — git refuses every write until it is gone.
-rm -f .git/index.lock
+# 1. (The stale git lock, if a git command was interrupted, is cleared by the
+#     block at the top of this file.)
 
 # 2. Untrack seven files that are committed, gitignored, and dead.
 #    .gitignore does not untrack; git rm --cached does. Files stay on disk.
@@ -1665,7 +1808,6 @@ Ordered by what blocks the most.
 
 | # | What | Why it could not be done | Who unblocks it | Section |
 | --- | --- | --- | --- | --- |
-| 0 | **Run the cleanup command above**, starting with `rm -f .git/index.lock` — git refuses every write, including `git commit`, until that lock is gone | Deletes are blocked on the mounted folder | you, one block | [Cleanup](#cleanup--what-is-obsolete-checked-rather-than-assumed) |
 | 2 | **`git checkout -- web/package-lock.json`** | An `npm install` chasing the web build rewrote it; the sandbox cannot delete on the mounted folder | you, one command | — |
 | 3 | **§9 — B6 itself.** No live run of the scenario has ever happened | Needs a Windows host, two bot tokens, PostgreSQL and the real editors — all phase 0 | you | [§9](#9--the-scenario-for-real-b6) |
 | 4 | **`scripts/manual/b6_preflight.sh` against real services.** Its refusals, version and migration checks, folder checks and both API parsers were exercised against stubs reproducing the documented response shapes — including Discord `flags` with bit 18, bit 19 and neither | No PostgreSQL, no Discord, no Telegram | you | [§9.1](#91-preflight) |
