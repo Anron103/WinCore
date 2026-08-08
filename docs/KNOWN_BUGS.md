@@ -10,7 +10,7 @@ still has a regression check in `core/cmd/defectcheck`, and each still carries
 the reasoning a future change needs in order not to undo it. They moved so that
 this file answers one question only: *what is broken right now.*
 
-**The index below stays complete.** All 53 entries are listed, fixed and live
+**The index below stays complete.** All 57 entries are listed, fixed and live
 alike, and the last column says which file holds the body. Source comments
 across the tree cite `docs/KNOWN_BUGS.md KB-N`; every one of those still lands
 here and is forwarded from this table, so nothing was orphaned by the split.
@@ -45,7 +45,7 @@ non-fix next to it:
 
 Ordered by how much they block the system doing what it was built for.
 
-## Index — all 53, fixed and live
+## Index — all 57, fixed and live
 
 | Ref | What | Status | Verified by | Body |
 | --- | --- | --- | --- | --- |
@@ -102,6 +102,10 @@ Ordered by how much they block the system doing what it was built for.
 | [KB-42](#kb-42) | §5's checklist failed the dashboard for keeping the admin token out of browser storage | **FIXED** | manual: §5 run — Windows, 2026-08-03 | here |
 | [KB-43](#kb-43) | The web mock published module lifecycle events that a real Core never emitted | **FIXED** | `admin_lifecycle_test.go` ×4, manual: §5 Part B — Windows, 2026-08-04 | here |
 | [KB-44](#kb-44) | §6's setup built two databases that could not replicate to each other | **FIXED** (docs) | manual: §6 run — Windows 11, Docker Desktop, postgres:16, 2026-08-04 | here |
+| [KB-54](#kb-54) | The SSE stream sent no byte until the first event, so the dashboard read `connecting…` against a connected Core | **FIXED** | `defectcheck`, manual: §5 Part B — Windows, 2026-08-07 | here |
+| [KB-55](#kb-55) | KB-44's fix to §6 was lost in a rewrite, and the `psql` form it warned about still ran §8 and §9 | **FIXED** (docs) | manual: §6, §8.2, §8.3 — Windows, Git Bash, psql 16.14, 2026-08-07 | here |
+| [KB-56](#kb-56) | §8.4's documented workflow body was one the API refuses, and nothing checked any documented body | **FIXED** | `defectcheck`, manual: §8.4 — Windows, 2026-08-07 | here |
+| [KB-57](#kb-57) | §9's preflight failed a working Discord bot, and told you to paste a folder path with someone else's username in it | **FIXED** | manual: §9.1 — Windows, live bot, 2026-08-07 | here |
 
 ## The live worklist
 
@@ -1529,6 +1533,296 @@ the failure arrives before any check runs and looks like a defect in the thing
 being tested. §6 had been run zero times when it was written; the ports warning
 in its prose was reasoned out rather than observed, which is why it caught the
 collision and missed the address.
+
+---
+
+## KB-54
+### The event stream sent nothing until the first event, so a connected dashboard read `connecting…`
+
+**Status: FIXED.** Found on the second run of [MANUAL_TESTS.md
+§5](MANUAL_TESTS.md) Part B, which is the run that exists to find exactly this.
+Second drift of the class KB-43 named and predicted: *"the mock remains a second
+hand-maintained implementation with nothing checking that the two agree. This
+was the first drift anyone looked for and it was found within minutes. There is
+no reason to think it was the only one."*
+
+**Symptom.** Against `web/mock/server.js` the badge reads **live**. Against a
+real Core, on a stream that is open and working, it reads **connecting…** and
+stays there — until something happens to publish an event, which on an idle Core
+is never. Nothing is logged, because `withLogging` records a request when the
+handler *returns* and an SSE handler does not.
+
+**Reproduce** — no browser needed; the proxy is the whole mechanism:
+
+```console
+$ # a Core that has published nothing, behind Vite's dev proxy
+$ curl -sN http://localhost:5173/api/v1/events/stream    # hangs, no headers
+$ curl -sN http://localhost:8080/api/v1/events/stream    # headers immediately
+```
+
+**Why.** `handleEventStream` set its headers, called `flusher.Flush()`, and then
+blocked on the bus. Flushing the header puts nothing in the response *body*, and
+a proxy that pipes the upstream response — Vite's dev proxy in
+`web/vite.config.js`, nginx, all of them — does not forward the header block to
+the browser until a body byte arrives. `streamEvents` in
+`web/src/api/client.js` calls `onOpen()` when `fetch()` resolves, `fetch()`
+resolves on headers, and the headers were sitting in the proxy.
+
+Direct to Core it works, which is why every unit test passed: the defect lives
+in the pair, not in either side. `web/mock/server.js` had written
+`res.write(': ok\n\n')` since it was created — Node forces the issue, because
+`writeHead()` alone never reaches the socket — and that accidental correctness
+is what hid the difference for two months.
+
+**The fix.** One line in `core/internal/api/sse.go`: write the SSE comment frame
+`": ok\n\n"` after the header and flush it, before subscribing to the bus.
+
+**Why it works.** A comment is the protocol's own way of saying "connected,
+nothing yet": the SSE spec requires clients to ignore it, and
+`createSSEParser` already drops frames with no `data` lines, so no client
+changes. It fixes every consumer behind every proxy, not just this dashboard —
+which is why it belongs in the handler and not in `EventStream.jsx`.
+
+**Where the fix fails, and the mitigation.** It opens the stream; it does not
+keep it open. A proxy with an idle read timeout will still cut an idle stream
+after its timeout, and the dashboard will show `reconnecting…` on a 3s loop —
+correct behaviour reporting a real disconnection, but noisy. *Mitigation when
+that appears:* a ticker writing the same comment frame every 30s. Not built,
+because nothing in this deployment has such a timeout, and a keep-alive added
+before it is needed is a heartbeat nobody is reading.
+
+**Refuse.** Treating `connecting…` as cosmetic and having `EventStream.jsx`
+show `live` once the fetch is *issued*. That makes the badge a statement about
+the dashboard rather than about the Core, and the sixth check in §5.4 — *"a
+dashboard that silently stops updating is worse than one that reports being
+down"* — exists precisely to stop that.
+
+**Verified by** `defectcheck` KB-54, over a real listener rather than a
+recorder, because bytes reaching the client is the whole claim. Confirmed to
+fail with the fix reverted, five runs out of five.
+
+---
+
+## KB-55
+### §6 was rewritten back to the version KB-44 had fixed, and `psql` ate three sections
+
+**Status: FIXED** (in the documents — the code was never involved).
+
+**Symptom.** Three unrelated-looking failures in one session, on a tree whose
+`autotest.sh` was green:
+
+```console
+$ /tmp/synccheck -core /tmp/nexuscore
+FAIL: two-node: database A: pgstore: module_records has no sync_scope column
+
+$ ./bin/nexuscore          # §8.2, after "inserting" a schedule
+msg="scheduler: started" schedules=0 ...
+
+$ psql "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0004_schedules.sql
+psql: warning: extra command-line argument "deploy/migrations/0004_schedules.sql" ignored
+nexuscore=#
+```
+
+**Why, part one — the `psql` form.** On Windows, `psql` uses PostgreSQL's
+bundled `getopt`, which **stops reading options at the first non-option
+argument**. In `psql "$URL" -f file.sql` the connection string is that argument,
+so `-f` is taken as the *username*, the filename becomes an extra positional and
+is reported as ignored, and — with no `-f` and no `-c` — psql **opens an
+interactive session**. It then reads the rest of your pasted block as SQL, which
+is why the transcript above ends at a `nexuscore=#` prompt with the next four
+commands typed into it. The URI's own user wins over the bogus one, so the
+connection succeeds and nothing looks wrong until the step that needed the
+migration fails somewhere else entirely.
+
+`pg_test.sh` and `docker_test.sh` always wrote `psql -d "$URL" …`, which is why
+§1 and §2 pass on the same machine — the two forms sat side by side in one repo
+and only the scripts had the working one.
+
+**Why, part two — and this is the worse half.** KB-44 already found this. Its
+*Fixed by* paragraph says §6 was rewritten to apply migrations through
+`docker exec`, on ports 5443/5444, with `host.docker.internal` in both `export`
+lines. That rewrite landed in `36c4f6d` and was **lost in `56e468d`**, a later
+commit that rebuilt `MANUAL_TESTS.md` (+240/−380) and brought §6 back in its
+pre-KB-44 form. The register went on saying **FIXED**; the document being cited
+no longer contained the fix. Every §6 run after that commit was running the
+procedure KB-44 exists to prevent.
+
+**The fix.**
+
+- §6's setup block restored from `36c4f6d`, with the confirmation step extended
+  to compare the two table counts — the cheapest question that catches a
+  migration loop that did not finish, thirty seconds before `synccheck` does.
+- §0.2 gains rule 5: options before the connection string, with the exact
+  warning text to recognise and what it means.
+- Every remaining host `psql` in `MANUAL_TESTS.md` (§1, §8.2, §8.3) and in
+  `scripts/manual/b6_preflight.sh` converted to `psql -d …`, and the migration
+  invocations given `-v ON_ERROR_STOP=1`.
+- §8.2 and §8.3 gained a `SELECT` that proves the write happened, so the next
+  step cannot be run against a database that silently took nothing.
+
+**Why it works.** `-d` makes the connection string an option's argument rather
+than a positional, so nothing that follows can be swallowed. It is correct on
+every platform, so there is one form to remember rather than two.
+`b6_preflight.sh` mattered most: its `psql "$URL" -tAc 'SHOW server_version'`
+would have opened an interactive session and **hung §9's preflight on the
+terminal** rather than failing it. §9 has never been run; it would have met this
+on the first line that touches the database.
+
+**Where the fix fails, and the mitigation.** Nothing enforces the form. A new
+`psql "$URL" -c …` will be written again eventually, and it will pass on Linux.
+*Mitigation:* rule 5 names the warning text, so the next person recognises it in
+one line instead of a session — and `grep -rn 'psql "' docs/ scripts/` is a
+five-second check that finds every instance.
+
+**Refuse.** "Just run it in WSL." That trades a documented one-character fix for
+a second environment nobody else has, and it does not touch the half of this
+entry that matters: a fix recorded in the register that had silently left the
+file it was recorded against.
+
+**Sixth instance of the class**, after KB-29, KB-35, KB-40, KB-42 and KB-44 —
+the apparatus was wrong, not the system. It is also the first instance of a
+sharper one: **a fix that was made, written down, and then reverted by a
+rewrite of the file it lived in.** A register entry is evidence about the past.
+Only the document is evidence about the present, and nothing was comparing them.
+
+---
+
+## KB-56
+### The worked example in §8.4 was a request the API refuses
+
+**Status: FIXED**, and the *checked* half is the point of the entry.
+
+**Symptom.** §8.4's `curl` is copied verbatim and answers:
+
+```console
+$ curl -s -H "$AUTH" -X POST … -d '{"name":"note then announce", …
+    "steps":[{"name":"write the note","topic":"module.notepadpp.write_request"}, …]}' \
+    "$B/api/v1/workflows"
+{"error":"invalid JSON body: expected {\"trigger\":\"...\",\"steps\":[{\"module_id\":\"...\",\"action\":\"...\"}]}"}
+
+$ curl -s -H "$AUTH" "$B/api/v1/workflows"
+[]
+```
+
+**Why.** A step names a **module and a verb**, not a topic:
+`workflows.RequestTopic` composes `module.<module_id>.<action>_request` from
+them. The topic is derived rather than stored on purpose — a step that could
+name any topic is the rule engine with extra steps — so `Step` has no `topic`
+field at all. `decodeWorkflow` sets `DisallowUnknownFields`, so one wrong key
+fails the whole body and creates nothing, which is why `GET /workflows` answered
+`[]` immediately after a POST.
+
+Two smaller claims in the same section were also wrong, and both survive being
+merely read: `runs/{id}` was captioned *"the steps, in order"* and returns
+`step`/`step_count` with no step list (`workflows.Run` says why); and `<id>` was
+written as a literal in a copyable block, so it was pasted as one and answered
+`404 no run with that id`.
+
+**The fix.** The body corrected to `{"module_id":"notepadpp","action":"write"}`,
+the two captions corrected, and §8.4 gained the distinction between
+`workflows/stats` (engine counters, this process) and `workflows/runs` (rows,
+all history) — the pair that reads as a contradiction after a restart, when
+stats say `failed:0` and runs lists a run the restart abandoned.
+
+**Why it works, and why the fix is not the interesting part.** A JSON body in a
+markdown file is source code that no compiler reads. `defectcheck` KB-56 now
+extracts every `-d '{…}'` in `MANUAL_TESTS.md`, `SETUP.md` and `OPERATIONS.md`
+that is posted to `/api/v1/rules` or `/api/v1/workflows`, posts each one to a
+real `api.Server`, and requires `201`. It posts to the actual route rather than
+re-implementing the decoding rules, because a second implementation of the thing
+under test is precisely how KB-43 and KB-54 happened.
+
+**Where the fix fails, and the mitigation.** It covers the two routes whose
+bodies have a schema worth breaking. A `PUT /api/v1/secrets/{key}` body is
+`{"value":…}` and carries deliberate `<placeholder>` text, so it is skipped;
+webhook bodies are skipped too, since they need a signature rather than a shape.
+*Mitigation:* the check refuses to pass if it finds fewer than four bodies, so
+an extraction that silently stops matching fails loudly instead of reporting
+green on nothing.
+
+**Refuse.** Making the decoder lenient — dropping `DisallowUnknownFields` so the
+documented body "works". It would have accepted a workflow with two steps that
+name no module, stored it, and produced a workflow that triggers and publishes
+nothing. The strict decoder was right; the document was wrong.
+
+---
+
+## KB-57
+### §9's preflight failed a working bot, and told you to paste someone else's home directory
+
+**Status: FIXED.** Two defects in one run of `b6_preflight.sh`, opposite in
+kind: one check was false, the others were true and had been made unavoidable.
+
+**Symptom.**
+
+```console
+$ ./scripts/manual/b6_preflight.sh
+FAIL  Discord: Message Content intent is OFF (flags=128)
+FAIL  notepadpp: /c/Users/you/NexusNotes is not a folder
+FAIL  obsidian: /c/Users/you/ObsidianVault is not a folder
+```
+
+The intent was on — the same bot had passed §4 live the same week, gateway open
+and healthy.
+
+**Why the Discord check was wrong, twice over.** It read
+`GET /applications/@me` and required bit 1<<18 or 1<<19 in `flags`. But `flags`
+is documented as the app's *legacy public* flags, and for an unverified bot
+under 100 servers the portal toggle need not appear there at all: a working bot
+reports `flags=128`, which is not a documented public flag and says nothing
+about intents in either direction. The check could therefore only produce a
+false failure, never a true one.
+
+**And the trap it was guarding is not silent here.** `modules/discord` asks for
+`IntentsMessageContent` at identify (`module.go`, `inboundIntents`), and Discord
+answers a privileged intent that is not enabled by closing the gateway with
+**4014** — Start fails, loudly, naming it. "Every message arrives empty and
+nothing is logged" is the symptom for a bot that never *requested* the intent.
+This one always does, so it either gets the intent or it does not start. The
+gateway is the authority, and it already reports.
+
+**Why the folder failures were correct, and still a defect.** §9.1 said to paste
+
+```bash
+export NEXUSCORE_NOTEPADPP_FOLDER_PATH='/c/Users/you/NexusNotes'
+```
+
+`you` is a placeholder inside a copyable `export`, so it was pasted as one — the
+same defect as `<id>` in [KB-56](#kb-56), in a block whose whole purpose is to be
+pasted. The preflight then correctly reported two folders that did not exist,
+and the operator was left reading three failures of which one was a lie, which
+is the worst possible mix: it teaches you to distrust the two that were true.
+
+**The fix.**
+
+- The Discord check reports the token (a `401` is real and worth finding early)
+  and stops failing on flags. When the bits happen to be set it says so; when
+  they are not it prints a `NOTE` saying why that is expected and where the
+  authority actually is. `SETUP.md`'s `$HOME` form was already right, so §9
+  now uses it: `"$HOME/NexusNotes"`, with an explicit `mkdir -p` beside it.
+- §9.1's trap table gained a *Silent?* column. Two of the four are; the other
+  two announce themselves, and saying so is the difference between a preflight
+  that saves an hour and one that manufactures alarm.
+
+**Why the modules still do not create the folder.** Asked directly, and the
+answer is no. `folderkit` refuses a path that is not a directory, and that
+refusal is exactly what caught this typo. Creating it would have made
+`/c/Users/you/ObsidianVault` a real, empty folder on the operator's disk;
+Obsidian would have watched a folder nothing writes into, and B6 would have run
+green while testing nothing. The `mkdir -p` belongs in the operator's visible
+line, not inside a module that cannot tell a new vault from a misspelt one.
+
+**Where the fix fails, and the mitigation.** Nothing now checks the Message
+Content intent before Start. That is a real reduction in coverage and it is the
+correct trade: the replacement check is Start itself, which is unambiguous and
+already runs one step later. *Mitigation:* §9.1's table names 4014 as the
+symptom, so the close code is recognizable when it appears rather than being one
+more unexplained failure to start.
+
+**Refuse.** Keeping the check and "just" downgrading it to a warning while
+leaving it pointed at `flags`. A warning that fires on every correctly
+configured small bot is noise that trains the reader to skip the output, and the
+next real failure scrolls past inside it.
 
 ---
 

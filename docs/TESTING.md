@@ -73,6 +73,12 @@ export NEXUSCORE_SYNC_TEST_DB_B='postgres://nexuscore@127.0.0.1:5433/nexuscore?s
 ./autotest.sh
 ```
 
+`127.0.0.1` is correct **only** because both clusters are native to the host. In
+containers it is not: `CREATE SUBSCRIPTION` is resolved by the *other* server,
+from inside its own container, where `127.0.0.1` is that container. Use
+[MANUAL_TESTS.md §6](MANUAL_TESTS.md) verbatim for the Docker setup —
+[KB-44](KNOWN_BUGS.md#kb-44) cost a run to that exact line.
+
 What the Go tests cover: `memstore` events + `module_records`; `grpcmodule`
 scope enforcement (topic namespace, `module_id`, secret prefix) and the full
 Proxy→module→CoreService loop in-process; the config-driven module list and how

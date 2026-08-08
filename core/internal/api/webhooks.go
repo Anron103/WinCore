@@ -24,7 +24,15 @@ const maxWebhookBodyBytes = 1 << 20 // 1 MiB
 //
 //	SIG=$(printf '{}' | openssl dgst -sha256 -hmac dev-secret | cut -d' ' -f2)
 //	curl -X POST localhost:8080/api/v1/webhooks/github \
+//	  -H "Authorization: Bearer $NEXUSCORE_ADMIN_TOKEN" \
 //	  -H "X-NexusCore-Signature: $SIG" -d '{}'
+//
+// The admin token is there because main.go wraps every route in
+// auth.Middleware and exempts only GET /healthz and CORS preflight, so this
+// route needs the token *and* the signature. That is KB-12, open by decision
+// rather than by oversight, and defectcheck asserts it stays that way — but a
+// quickstart that omitted the token sent readers hunting their HMAC over a
+// {"error":"unauthorized"} that never came from this function.
 //
 // i.e. a hex-encoded HMAC-SHA256 digest of the raw request body, keyed
 // with NEXUSCORE_WEBHOOK_SECRET. {source} is a path wildcard (Go 1.22

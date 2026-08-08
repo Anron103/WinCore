@@ -29,6 +29,27 @@ func (s *Server) handleEventStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
+
+	// Open the stream with a comment frame, before waiting on the bus.
+	//
+	// Flushing the header alone puts nothing in the response *body*, and a
+	// proxy that pipes the upstream response — Vite's dev proxy in
+	// web/vite.config.js, and nginx, and every other one — does not forward the
+	// header block until a body byte arrives. The dashboard's fetch() then
+	// never resolves, so the badge reads "connecting…" against a Core that is
+	// connected, until the first real event happens to arrive. On an idle Core
+	// that is never. web/mock/server.js has always written this line; the Core
+	// did not, which is why §5 Part A passed and Part B did not. KB-54.
+	//
+	// A comment frame is the SSE-defined way to say "nothing yet": the spec
+	// requires clients to ignore it, and createSSEParser in web/src/api/client.js
+	// drops it as a frame with no data lines.
+	//
+	// ponytail: opening frame only, no periodic keep-alive. Add a ticker if a
+	// proxy with an idle read timeout is ever put in front of this.
+	if _, err := fmt.Fprint(w, ": ok\n\n"); err != nil {
+		return // client went away between the header and the first byte
+	}
 	flusher.Flush()
 
 	sub := s.bus.Subscribe("*")

@@ -7,13 +7,19 @@
 #   and a real Telegram bot. Everything before it is verified against memstore
 #   and a simulated message.
 #
-#   B6 names four traps, and three of them are silent — the module starts, the
-#   bot connects, and nothing arrives:
+#   B6 names four traps. Two of them are silent — the module starts, the bot
+#   connects, and nothing arrives — and those two are why this script exists:
 #
 #     - migrations not applied, because pgstore.Open does not run them (KB-16);
-#     - Discord's Message Content intent off, so every message arrives empty;
-#     - Telegram privacy mode on, so group messages never arrive at all;
-#     - two folder modules pointed at one folder (KB-9).
+#     - Telegram privacy mode on, so group messages never arrive at all.
+#
+#   The other two announce themselves and are checked here only because finding
+#   out now is cheaper than reading a start failure:
+#
+#     - two folder modules pointed at one folder (KB-9), refused at Start;
+#     - Discord's Message Content intent off, which closes the gateway with
+#       4014 and fails Start. See check 3 — this one used to be checked with
+#       the wrong oracle and failed a bot that was working.
 #
 #   Each one costs an hour to diagnose from the symptom and a second to check in
 #   advance. That is all this script is: the checks, before the live run, so a
@@ -102,7 +108,11 @@ echo
 
 # --- 1. PostgreSQL is there, and new enough ---------------------------------
 
-srv="$(psql "$NEXUSCORE_DATABASE_URL" -tAc 'SHOW server_version' 2>&1)"
+# Options before the connection string. Windows psql stops reading options at
+# the first non-option argument, so `psql "$URL" -tAc ...` takes -tAc as the
+# username, ignores the query, and opens an *interactive* session — which hangs
+# this script on a terminal instead of failing it. KB-55.
+srv="$(psql -d "$NEXUSCORE_DATABASE_URL" -tAc 'SHOW server_version' 2>&1)"
 if [ $? -ne 0 ]; then
   bad "the database is not reachable" "$srv"
   srv=""
@@ -125,7 +135,7 @@ if [ -n "$srv" ]; then
   want="events module_records rules schedules tasks workflows workflow_runs"
   missing=""
   for t in $want; do
-    got="$(psql "$NEXUSCORE_DATABASE_URL" -tAc \
+    got="$(psql -d "$NEXUSCORE_DATABASE_URL" -tAc \
           "SELECT to_regclass('public.$t') IS NOT NULL" 2>/dev/null | tr -d '[:space:]')"
     [ "$got" = "t" ] || missing="$missing $t"
   done
@@ -134,15 +144,32 @@ if [ -n "$srv" ]; then
   else
     bad "these tables are missing:$missing" \
         "pgstore.Open does not run migrations (KB-16). Apply them, in order:
-          for f in deploy/migrations/*.sql; do psql \"\$NEXUSCORE_DATABASE_URL\" -f \"\$f\"; done"
+          for f in deploy/migrations/*.sql; do psql -d \"\$NEXUSCORE_DATABASE_URL\" -v ON_ERROR_STOP=1 -f \"\$f\"; done"
   fi
 fi
 
-# --- 3. Discord: the token works, and Message Content is on -----------------
+# --- 3. Discord: the token works -------------------------------------------
 #
-# Without the intent every message_received arrives with an empty content field.
-# The bot connects, the module reports running, and no scenario ever matches —
-# there is nothing in any log that names the cause.
+# This used to FAIL when the application's flags did not carry a Message
+# Content bit, and it was wrong twice over.
+#
+# First, the oracle. `flags` is documented as the app's *legacy public* flags,
+# and for an unverified bot under 100 servers the portal toggle need not appear
+# in it at all: a working bot with the intent enabled reports flags=128, which
+# is not a documented public flag and says nothing about intents either way. The
+# check called a live, correctly-configured bot broken.
+#
+# Second, and the reason no replacement oracle is needed: **this trap is not
+# silent in this system.** modules/discord asks for IntentsMessageContent at
+# identify (module.go, inboundIntents), and Discord answers a privileged intent
+# that is not enabled by closing the connection with 4014 — so Start fails,
+# loudly, naming the gateway. "Every message arrives empty and nothing is
+# logged" is the symptom for a bot that never requested the intent, which is not
+# this one. The gateway is the authority and it already reports.
+#
+# So: the token is checked (a 401 here is real and cheap to find early), the
+# flags are reported when they happen to say something, and neither is allowed
+# to fail a run.
 : "${NEXUSCORE_DISCORD_BOT_TOKEN:=}"
 if [ -z "$NEXUSCORE_DISCORD_BOT_TOKEN" ]; then
   skip "Discord: NEXUSCORE_DISCORD_BOT_TOKEN is not set" \
@@ -151,22 +178,24 @@ else
   app="$(curl -sS -m 20 -H "Authorization: Bot $NEXUSCORE_DISCORD_BOT_TOKEN" \
         https://discord.com/api/v10/applications/@me 2>&1)"
   case "$app" in
-    *'"flags"'*)
-      flags="$(printf '%s' "$app" | sed -n 's/.*"flags":[[:space:]]*\([0-9]*\).*/\1/p')"
-      # GATEWAY_MESSAGE_CONTENT = 1<<18, and its _LIMITED sibling = 1<<19.
-      # Either one means content arrives.
-      if [ $(( ${flags:-0} & 262144 )) -ne 0 ] || [ $(( ${flags:-0} & 524288 )) -ne 0 ]; then
-        ok "Discord: the token works and the Message Content intent is enabled"
-      else
-        bad "Discord: Message Content intent is OFF (flags=$flags)" \
-            "every message would arrive with empty content and no scenario would ever match.
-        Developer Portal -> your app -> Bot -> Privileged Gateway Intents -> Message Content Intent"
-      fi
-      ;;
     *401*|*'"message": "401'*|*Unauthorized*)
       bad "Discord: the token was rejected (401)" "reset it in the Developer Portal and re-enter it" ;;
+    *'"flags"'*)
+      flags="$(printf '%s' "$app" | sed -n 's/.*"flags":[[:space:]]*\([0-9]*\).*/\1/p')"
+      # GATEWAY_MESSAGE_CONTENT = 1<<18, GATEWAY_MESSAGE_CONTENT_LIMITED = 1<<19.
+      if [ $(( ${flags:-0} & 262144 )) -ne 0 ] || [ $(( ${flags:-0} & 524288 )) -ne 0 ]; then
+        ok "Discord: the token works, and the app's flags confirm Message Content"
+      else
+        ok "Discord: the token works"
+        echo "NOTE  the app's flags ($flags) carry no Message Content bit. That is expected for an
+        unverified bot under 100 servers and does NOT mean the intent is off — the flags
+        field is the legacy public set. The gateway is the authority: the module asks for
+        the intent at identify, so if it were off, Start would fail with close code 4014.
+        A Discord module that starts has proved it."
+      fi
+      ;;
     *)
-      bad "Discord: could not ask the API whether the intent is on" \
+      bad "Discord: the API did not answer" \
           "$(printf '%s' "$app" | head -c 200)" ;;
   esac
 fi

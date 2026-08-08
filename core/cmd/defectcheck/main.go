@@ -35,6 +35,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -87,6 +88,8 @@ func main() {
 		{"KB-8", "OPEN", "the bus still drops past the buffer rather than blocking", checkBusStillDrops},
 		{"KB-8", "FIXED", "the drop counters are readable over HTTP", checkBusStatsOverHTTP},
 		{"KB-6", "FIXED", "an open SSE stream can be ended for shutdown", checkStreamsCloseable},
+		{"KB-54", "FIXED", "the SSE stream opens its body before any event exists", checkStreamOpensBeforeAnyEvent},
+		{"KB-56", "FIXED", "every rule and workflow body in the docs is one the API accepts", checkDocumentedBodiesAccepted},
 		{"KB-13", "FIXED", "the start route uses a process-lifetime context", checkStartRouteContext},
 		{"KB-3", "FIXED", "an unhealthy module is reported as unhealthy", checkHealthPolling},
 		{"KB-1", "FIXED", "a rule can be created over HTTP and fires immediately", checkRulesAPI},
@@ -682,6 +685,121 @@ func checkStreamsCloseable() error {
 	case <-returned:
 	case <-time.After(2 * time.Second):
 		return errors.New("the SSE handler did not return after CloseStreams; shutdown would still wait for it")
+	}
+	return nil
+}
+
+// ------------------------------------------------------------------ KB-54
+
+// checkStreamOpensBeforeAnyEvent: the SSE stream must put bytes on the wire as
+// soon as it is established, not only when the first event happens. Flushing
+// the header is not enough — a proxy that pipes the response (Vite's dev proxy,
+// nginx) holds the header block until a body byte arrives, so the dashboard's
+// fetch() never resolves and the badge reads "connecting…" against a connected
+// Core. This runs over a real listener rather than a recorder, because bytes
+// reaching the client is the whole claim.
+func checkStreamOpensBeforeAnyEvent() error {
+	srv, _ := testServer(nil, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	defer srv.CloseStreams() // so ts.Close() is not waiting on an open stream
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/events/stream", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("opening the stream: %w", err)
+	}
+	defer resp.Body.Close()
+
+	// Nothing is ever published on this bus. A read that blocks here is the
+	// defect: a real client would sit at "connecting…" for as long as the Core
+	// stayed idle.
+	got := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 64)
+		n, err := resp.Body.Read(buf)
+		switch {
+		case err != nil:
+			got <- fmt.Errorf("reading the opening frame: %w", err)
+		case n == 0:
+			got <- errors.New("the stream sent no bytes before the first event")
+		default:
+			got <- nil
+		}
+	}()
+
+	select {
+	case err := <-got:
+		return err
+	case <-time.After(2 * time.Second):
+		return errors.New("the stream sent nothing for 2s on an idle Core: the header was flushed but " +
+			"the body was not opened, so a proxy holds the response and the dashboard reads \"connecting…\"")
+	}
+}
+
+// ------------------------------------------------------------------ KB-56
+
+// docBodyRE finds every JSON body a documented curl posts: -d '{...}'.
+var docBodyRE = regexp.MustCompile(`(?s)-d\s+'(\{.*?\})'`)
+
+// docRouteRE finds the route a body is posted to, in the text that follows it.
+var docRouteRE = regexp.MustCompile(`/api/v1/(rules|workflows)\b`)
+
+// checkDocumentedBodiesAccepted: every rule and workflow body written in the
+// documents must be one the API actually accepts.
+//
+// §8.4 shipped a workflow whose steps named a `topic`; steps name a module and
+// an action, the decoder rejects unknown fields, and so the documented command
+// created nothing and answered with a shape error. Nobody could have noticed
+// without running it, because a JSON body in a markdown file is checked by
+// nothing — it is source code that no compiler reads.
+//
+// This posts each one to a real Server and requires 201. It is deliberately not
+// a copy of the decoding rules: a second implementation of the thing under test
+// is how the web mock came to disagree with the Core (KB-43, KB-54).
+func checkDocumentedBodiesAccepted() error {
+	bus := eventbus.New(64)
+	st := memstore.New()
+	srv := api.New(bus, st, newManager(), secrets.Unavailable(errors.New("none")), api.Config{
+		CORSOrigins: "*", Rules: st, Workflows: st,
+	}, quiet())
+	h := srv.Handler()
+
+	posted := 0
+	for _, doc := range []string{"docs/MANUAL_TESTS.md", "docs/SETUP.md", "docs/OPERATIONS.md"} {
+		src, err := os.ReadFile(repoFile(doc))
+		if err != nil {
+			return fmt.Errorf("read %s: %w", doc, err)
+		}
+		text := string(src)
+		for _, m := range docBodyRE.FindAllStringSubmatchIndex(text, -1) {
+			body := text[m[2]:m[3]]
+			// The route is named after the body in every documented curl.
+			after := text[m[1]:min(m[1]+300, len(text))]
+			route := docRouteRE.FindString(after)
+			if route == "" {
+				continue // a secrets PUT, a webhook, or prose — not this check's business
+			}
+			line := 1 + strings.Count(text[:m[0]], "\n")
+			resp, code := doJSON(h, http.MethodPost, route, body)
+			if code != http.StatusCreated {
+				return fmt.Errorf("%s:%d posts a body to %s that the API refuses with %d: %s",
+					doc, line, route, code, strings.TrimSpace(resp))
+			}
+			posted++
+		}
+	}
+	// A check that silently matches nothing is not a check. The documents have
+	// carried worked examples since §8 was written; zero means the extraction
+	// broke, not that the docs got smaller.
+	if posted < 4 {
+		return fmt.Errorf("only %d documented rule/workflow bodies were found; the extraction "+
+			"has stopped matching and this check is no longer checking anything", posted)
 	}
 	return nil
 }

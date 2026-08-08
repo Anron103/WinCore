@@ -116,7 +116,7 @@ bash windows do the same thing, and §3 does not apply at all.
 one that matches the shell you are in, or `cd` will fail with
 `No such file or directory` on a path that plainly exists.
 
-### 0.2 The three rules that prevent most failures
+### 0.2 The rules that prevent most failures
 
 **1. Variables do not cross windows.** `$env:X` set in PS-A is invisible to a
 Git Bash window you opened from the Start menu, and `credentials.sh` exports
@@ -136,8 +136,9 @@ PowerShell's environment into bash, launch bash *from that PowerShell window*:
 **2. One listener per port.** These sections use `:8080` (mock, and a
 hand-started Core), `:5173` (Vite), `:8099` (`smoke-test.sh`), `:8231`
 (`pg_test.sh`), `:8241`/`:8242` (`windows_test.ps1`), `:8251`
-(`restart_test.sh`), `:5432` (Docker PostgreSQL). A section that will not start
-is usually a process the previous section left behind — see §0.4.
+(`restart_test.sh`), `:5432` (Docker PostgreSQL), `:5443`/`:5444` (§6's `pg-a`
+and `pg-b`). A section that will not start is usually a process the previous
+section left behind — see §0.4.
 
 **3. A stray `NEXUSCORE_*` breaks the offline suite.** `./autotest.sh` step 4
 runs the `pgstore` tests, which use `NEXUSCORE_DATABASE_URL` if it is set — so a
@@ -154,6 +155,30 @@ env | grep ^NEXUSCORE_          # expect nothing
 **4. A `SKIP` is not a `PASS`.** Several harnesses report `SKIP` and exit 0 when
 a credential is absent. Exit status alone will tell you the run succeeded. Read
 the lines.
+
+**5. `psql` options come before the connection string, always.** On Windows
+`psql` stops reading options at the first non-option argument, so
+
+```bash
+psql "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0004_schedules.sql   # WRONG
+```
+
+does not run the file. `-f` is taken as the *username*, the filename becomes an
+extra argument, and psql prints one warning and then **opens an interactive
+session** — which reads the rest of your pasted block as SQL. That is what
+`psql: warning: extra command-line argument "…" ignored` followed by a
+`nexuscore=#` prompt means, and it is a silent no-op: nothing was applied, and
+the next step fails somewhere else entirely. Write it with the option first:
+
+```bash
+psql -d "$NEXUSCORE_DATABASE_URL" -v ON_ERROR_STOP=1 -f deploy/migrations/0004_schedules.sql
+```
+
+The same applies to `-c` and `-tAc`. `pg_test.sh` and `docker_test.sh` always
+did this, which is why §1 and §2 passed on the machine where §6, §8.2 and §8.3
+all failed for what looked like three unrelated reasons —
+[KB-55](KNOWN_BUGS.md#kb-55). Every block in this file now uses the right form;
+the rule is here for the next one anybody writes.
 
 ### 0.3 Run order, and why
 
@@ -212,7 +237,7 @@ still there, KB-7 has regressed and §3 is the section that says so.
 
 **Docker.** `docker ps` should be empty of `nexuscore-*`, `pg-a` and `pg-b`
 between sections unless the next one needs them. §6's two containers are the
-ones most often left running; they hold 5433/5434 and about 400 MB.
+ones most often left running; they hold 5443/5444 and about 400 MB.
 
 ```bash
 # BASH-A
@@ -240,7 +265,7 @@ Remove-Item env:NEXUSCORE_ADMIN_TOKEN -ErrorAction SilentlyContinue
 | 3 | nothing if it passed; **modules if check 4 failed** | anything |
 | 4 | nothing | — |
 | 5 | mock on 8080, Vite on 5173, both in their own windows | §9, which wants 8080 |
-| 6 | `pg-a` and `pg-b` on 5433/5434 | anything needing those ports |
+| 6 | `pg-a` and `pg-b` on 5443/5444 | anything needing those ports |
 | 7 | nothing; the script stops its own Core | — |
 | 8 | **a Core you started by hand, on 8080** | §5, §9 |
 | 9 | **Core + four modules, deliberately** | end of session |
@@ -306,7 +331,7 @@ been applied at all (KB-16).
 # BASH-A, at /c/Projects/Claude/WinCore
 cd deploy && docker compose -f docker-compose.dev.yml up -d && cd ..
 export NEXUSCORE_DATABASE_URL='postgres://nexuscore:nexuscore-dev@127.0.0.1:5432/nexuscore?sslmode=disable'
-psql "$NEXUSCORE_DATABASE_URL" -c 'SELECT 1'      # prove it before blaming the script
+psql -d "$NEXUSCORE_DATABASE_URL" -c 'SELECT 1'   # prove it before blaming the script
 ./scripts/manual/pg_test.sh
 ```
 
@@ -317,7 +342,7 @@ Exit status is the failure count.
 
 | Failure | Known cause | Fix |
 | --- | --- | --- |
-| `table X is MISSING` | KB-32 — a migration was added after the volume was created, and the image only runs init scripts on an empty data directory | `for f in deploy/migrations/*.sql; do psql "$NEXUSCORE_DATABASE_URL" -f "$f"; done` — every file is idempotent |
+| `table X is MISSING` | KB-32 — a migration was added after the volume was created, and the image only runs init scripts on an empty data directory | `for f in deploy/migrations/*.sql; do psql -d "$NEXUSCORE_DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"; done` — every file is idempotent |
 | `wal_level=replica` | The server default. `NEXUSCORE_SYNC_ENABLED` will be refused at boot and §6 cannot run | Needs a **PostgreSQL** restart, not a Core restart |
 | `re-applying NNNN.sql` failed | A migration is not idempotent | Bigger than the test: the documented KB-32 recovery is then unsafe. Fix the migration |
 | `connection refused` | Container not up, or a native PostgreSQL holds 5432 instead | `docker ps`; see §2's port note |
@@ -1099,6 +1124,13 @@ Two differences to expect rather than report:
 - **A real secret.** `PUT /api/v1/secrets/{key}` seeds one — the value must
   still never render, and now the encryption is real too.
 
+**And one difference that is not one.** The badge must read **live** within a
+second of logging in, on a Core that has published nothing at all. If it sits at
+`connecting…` until you start `echo`, that is [KB-54](KNOWN_BUGS.md#kb-54)
+returning: the stream is open and the Vite proxy is holding its headers because
+the Core has not written a body byte. "No heartbeat" explains an empty event
+list; it does not explain a badge that never goes green.
+
 **Teardown.** Ctrl+C the Core in PS-A and Vite in PS-C. Then clear the two
 variables, or §9 inherits `NEXUSCORE_ADMIN_TOKEN=manual-test-token` and the
 tokens will not match what you type there:
@@ -1117,7 +1149,7 @@ none of them is reachable from a terminal.
 
 ## 6 — Two-node replication
 
-**Terminal:** BASH-A. **Leaves `pg-a` and `pg-b` running on 5433/5434.**
+**Terminal:** BASH-A. **Leaves `pg-a` and `pg-b` running on 5443/5444.**
 
 **Why the suite cannot.** Needs two PostgreSQL databases with
 `wal_level = logical`. `synccheck` runs its offline half — it asserts that every
@@ -1133,24 +1165,64 @@ replication itself was checked."*
 
 **Two databases, quickly**
 
-Pick ports nothing else holds. 5433 is what the PostgreSQL installer falls back
-to when 5432 is taken, so on a machine that satisfied §1 with a native install,
-`pg-a` below will collide with it and the harness will read the wrong server —
-use 5443/5444 there instead, and change the two `export` lines to match.
+Two things decide every address below, and only one of them is obvious.
+
+**Pick ports nothing else holds.** 5433 is what the PostgreSQL installer falls
+back to when 5432 is taken, so on a machine that satisfied §1 with a native
+install, a container published on 5433 will collide with it and the harness will
+read the wrong server. 5443/5444 are used below for that reason.
+
+**Do not put `127.0.0.1` in the two `export` lines.** `CREATE SUBSCRIPTION` is
+executed by node B's *PostgreSQL server*, which resolves the publisher's address
+inside its own container — where `127.0.0.1` is that container and the host's
+published ports do not exist. The address has to work from the host, because
+Core and `synccheck` connect from there, *and* from inside the other container.
+Under Docker Desktop `host.docker.internal` is the one name that does both; on
+Linux add `--add-host=host.docker.internal:host-gateway` to each `docker run`.
+This cost a run — [KB-44](KNOWN_BUGS.md#kb-44).
 
 ```bash
 # BASH-A
-docker run -d --name pg-a -e POSTGRES_PASSWORD=x -p 5433:5432 postgres:16 -c wal_level=logical
-docker run -d --name pg-b -e POSTGRES_PASSWORD=x -p 5434:5432 postgres:16 -c wal_level=logical
+docker rm -f pg-a pg-b 2>/dev/null
+docker run -d --name pg-a -e POSTGRES_PASSWORD=x -p 5443:5432 postgres:16 -c wal_level=logical
+docker run -d --name pg-b -e POSTGRES_PASSWORD=x -p 5444:5432 postgres:16 -c wal_level=logical
 sleep 5
-for p in 5433 5434; do
+for c in pg-a pg-b; do
   for f in deploy/migrations/*.sql; do
-    psql "postgres://postgres:x@127.0.0.1:$p/postgres?sslmode=disable" -f "$f"
+    docker exec -i "$c" psql -U postgres -d postgres -v ON_ERROR_STOP=1 < "$f" || break
   done
 done
-export NEXUSCORE_SYNC_TEST_DB_A='postgres://postgres:x@127.0.0.1:5433/postgres?sslmode=disable'
-export NEXUSCORE_SYNC_TEST_DB_B='postgres://postgres:x@127.0.0.1:5434/postgres?sslmode=disable'
+export NEXUSCORE_SYNC_TEST_DB_A='postgres://postgres:x@host.docker.internal:5443/postgres?sslmode=disable'
+export NEXUSCORE_SYNC_TEST_DB_B='postgres://postgres:x@host.docker.internal:5444/postgres?sslmode=disable'
 ```
+
+`docker rm -f` first: the containers survive a failed run, and `docker run`
+against a name already taken fails while leaving the *old* container up, so a
+second attempt silently tests whatever the first one built. Migrations go in
+through `docker exec` rather than a host `psql` because that reaches the
+container even when something else holds the port, because it connects over the
+container's socket where the image's `pg_hba.conf` trusts local connections —
+no password — and because it takes the file on **stdin**, so §0.2 rule 5 cannot
+bite here.
+
+**Confirm before running.** Both databases must answer `logical` and report the
+same table count, and node B's container must be able to reach node A:
+
+```bash
+for c in pg-a pg-b; do
+  docker exec "$c" psql -U postgres -tAc "SHOW wal_level"
+  docker exec "$c" psql -U postgres -tAc \
+    "SELECT count(*) FROM information_schema.tables WHERE table_schema='public'"
+done
+docker exec pg-b psql -d "$NEXUSCORE_SYNC_TEST_DB_A" -tAc "select 1"
+```
+
+The last line is the one worth keeping. It asks node B's container exactly the
+question `CREATE SUBSCRIPTION` will ask it, and a `1` means the address is right
+from the only place whose opinion counts. A table count of `0`, or a count that
+differs between the two, means the migration loop above did not finish — which
+is the same thing `FAIL: … has no sync_scope column` reports thirty seconds
+later, but here, before you have started anything.
 
 **Run**
 
@@ -1171,11 +1243,12 @@ sync that copies everything is easy and wrong.
 
 | Symptom | Known cause |
 | --- | --- |
+| `has no sync_scope column — run 0006` | The migrations did not go in. You are running an older §6 — a host `psql "$URL" -f …` whose `-f` was dropped (§0.2 rule 5), so every file was skipped in silence. The `docker exec` loop above is immune, and the table count in the confirmation step says so before you start anything. [KB-55](KNOWN_BUGS.md#kb-55) |
 | Still `SKIP` | One of the two variables is unset, or set in a different window |
 | Refuses at boot naming `wal_level` | The containers were started without `-c wal_level=logical`. Recreate them; a running server cannot be changed without a restart |
-| `replicates` fails, everything else passes | **[KB-44](KNOWN_BUGS.md#kb-44).** Node B's address is not resolvable from inside node A's container. `127.0.0.1` inside a container is the container |
+| `replicates` fails, everything else passes | **[KB-44](KNOWN_BUGS.md#kb-44).** Node B's address is not resolvable from inside node A's container. `127.0.0.1` inside a container is the container — use `host.docker.internal` in both `export` lines |
 | Everything passes but no rows crossed | The publication exists and streams nothing — see below |
-| `psql: could not connect` on 5433 | A native PostgreSQL fell back to 5433 at install time. Use 5443/5444 |
+| `psql: could not connect` on 5443 | A native PostgreSQL took that port at install time. Move both containers up a pair and change the two `export` lines with them |
 
 **The silent failure to watch for:** `CREATE PUBLICATION` succeeds on
 `wal_level = replica`. The catalog row appears, nothing errors, and the
@@ -1335,15 +1408,24 @@ curl -s -H "$AUTH" "$B/api/v1/rules"          # it is there, and live
 ```
 
 Then send a signed webhook whose payload matches. The signature is HMAC-SHA256
-of the raw body with `NEXUSCORE_WEBHOOK_SECRET`:
+of the raw body with `NEXUSCORE_WEBHOOK_SECRET` — **and the admin token as
+well**, because [KB-12](KNOWN_BUGS.md#kb-12) is open by decision: the webhook
+route sits inside `auth.Middleware` like every other route, so a correct
+signature on its own is refused. Omit `-H "$AUTH"` here and you get
+`{"error":"unauthorized"}`, which looks exactly like a bad signature and is not:
 
 ```bash
 # BASH-B
 body='{"action":"opened","path":"from-webhook.txt","content":"hello\n"}'
 sig="$(printf '%s' "$body" | openssl dgst -sha256 -hmac 'manual-8-secret' -hex | sed 's/^.*= //')"
-curl -s -X POST -H "X-NexusCore-Signature: $sig" -H 'Content-Type: application/json' \
+curl -s -X POST -H "$AUTH" -H "X-NexusCore-Signature: $sig" -H 'Content-Type: application/json' \
      -d "$body" "$B/api/v1/webhooks/github"
 ```
+
+The route answers `{"id":"…","topic":"webhook.github"}`. Both ways of being
+refused are `401` and they are told apart only by the body — worth provoking
+each once: `{"error":"unauthorized"}` is the token, `{"error":"invalid or
+missing signature"}` is the HMAC.
 
 **Expected:** the matching webhook produces **two** events in
 `GET /api/v1/events` — the `webhook.github` one, and a
@@ -1359,7 +1441,9 @@ curl -s -H "$AUTH" "$B/api/v1/rules/budget"    # why a rule stopped firing
 | Symptom | Known cause |
 | --- | --- |
 | `503` from `/api/v1/rules` | `NEXUSCORE_RULES_ENABLED` is not set on the Core in BASH-C |
-| Rule created, nothing fires | The webhook signature is wrong — a `401` on the webhook route, which is a different response from the rule not matching |
+| `{"error":"unauthorized"}` on the webhook | No `-H "$AUTH"`. KB-12: the route needs the admin token *as well as* the signature |
+| `{"error":"invalid or missing signature"}` | The HMAC. `printf '%s'` (not `echo`) and the same secret the Core in BASH-C was started with |
+| Rule created, nothing fires | The webhook was refused — a `401` on the webhook route, which is a different response from the rule not matching. Check the webhook's own reply first |
 | Rule fires once, then never | The process-lifetime ceiling. `GET /api/v1/rules/budget` says so |
 | SQL-inserted rule does nothing | No reload. Restart Core, or set `NEXUSCORE_RULES_RELOAD_INTERVAL=30s` before starting it |
 
@@ -1377,12 +1461,20 @@ running Core and fires on the clock.
 be restarted to pick it up. That is the point of doing this by hand once.
 
 ```bash
-# BASH-B — Core in PS-A must be stopped for step 2 to take effect
-psql "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0004_schedules.sql
-psql "$NEXUSCORE_DATABASE_URL" -c "
+# BASH-B. Both run against a Core that is up; it is the *restart* below that
+# loads the schedule, so nothing needs stopping first.
+psql -d "$NEXUSCORE_DATABASE_URL" -v ON_ERROR_STOP=1 -f deploy/migrations/0004_schedules.sql
+psql -d "$NEXUSCORE_DATABASE_URL" -c "
 INSERT INTO schedules (name, cron_expr, enabled)
 VALUES ('heartbeat', '@every 1m', true);"
+
+psql -d "$NEXUSCORE_DATABASE_URL" -c 'SELECT name, cron_expr, enabled FROM schedules;'
 ```
+
+**That last line is the point.** One row back means both statements ran. No
+`schedules` table, or an empty result, means they did not — §0.2 rule 5 — and
+the Core will start with `schedules=0` and fire nothing, which reads as a broken
+scheduler and is not one.
 
 Restart the Core in BASH-C. It logs the schedule count, the zone it resolved, and
 one line per schedule started:
@@ -1427,6 +1519,7 @@ the variable named, not silently ignored.
 | Symptom | Known cause |
 | --- | --- |
 | Core refuses to boot | `0004_schedules.sql` not applied. Unlike tasks, the scheduler fails the whole boot on a missing table |
+| Boots, but logs `schedules=0` | The table is there and the `INSERT` is not. Almost always §0.2 rule 5; the `SELECT` above says which |
 | Nothing fires | The name must be lowercase letters, digits and hyphens — it becomes the topic |
 | Schedule edited, old behaviour | No reload. Restart, or `NEXUSCORE_SCHEDULER_RELOAD_INTERVAL=30s` |
 | Fires at the wrong hour | `location=` in the startup log is not the zone you assumed |
@@ -1452,17 +1545,22 @@ can verify today is the schema and the read path.
 
 ```bash
 # BASH-B
-psql "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0005_tasks.sql
+psql -d "$NEXUSCORE_DATABASE_URL" -v ON_ERROR_STOP=1 -f deploy/migrations/0005_tasks.sql
 
-psql "$NEXUSCORE_DATABASE_URL" -c "
+psql -d "$NEXUSCORE_DATABASE_URL" -c "
 SELECT id, module_id, kind, status, error, updated_at
   FROM tasks ORDER BY updated_at DESC LIMIT 20;"
 
 # What is still running, per module — the question the feature exists for.
-psql "$NEXUSCORE_DATABASE_URL" -c "
+psql -d "$NEXUSCORE_DATABASE_URL" -c "
 SELECT module_id, status, count(*)
   FROM tasks GROUP BY module_id, status ORDER BY module_id;"
 ```
+
+Zero rows is the expected result today, and is not a failure: nothing writes a
+task yet. `(0 rows)` under a printed header means the table is there and the
+read path works. `psql: warning: extra command-line argument …` means neither
+was tested — §0.2 rule 5.
 
 **To confirm the missing-table behaviour is what it claims**, start a Core
 against a database *without* `0005_tasks.sql` applied. It should boot, serve and
@@ -1497,29 +1595,64 @@ curl -s -H "$AUTH" -X POST -H 'Content-Type: application/json' -d '{
   "trigger_field":"action",
   "trigger_equals":"released",
   "steps":[
-    {"name":"write the note","topic":"module.notepadpp.write_request"},
-    {"name":"say so","topic":"module.telegram.send_request"}
+    {"name":"write the note","module_id":"notepadpp","action":"write"},
+    {"name":"say so","module_id":"telegram","action":"send"}
   ]}' "$B/api/v1/workflows"
 
 curl -s -H "$AUTH" "$B/api/v1/workflows"        # it is there
 ```
 
+**A step names a module and a verb; it does not name a topic.** The engine
+composes `module.<module_id>.<action>_request` itself
+(`workflows.RequestTopic`), so `"module_id":"notepadpp","action":"write"`
+publishes on `module.notepadpp.write_request`. Writing `"topic":…` instead is
+refused with the shape it wanted, because the decoder rejects unknown fields —
+and `"action":"write_request"` is refused too, by name, since it would compose
+`…write_request_request`. The topic is derived rather than stored so that a step
+cannot address anything that is not a module request; a step that could publish
+anywhere is the rule engine with extra steps.
+
 Trigger it with a signed webhook, exactly as in 8.1 but on `webhook.deploy` with
-`"action":"released"`. Then read the run:
+`"action":"released"`. Then read the run — **substituting a real id**, which the
+first command prints:
 
 ```bash
-curl -s -H "$AUTH" "$B/api/v1/workflows/runs"       # newest first
-curl -s -H "$AUTH" "$B/api/v1/workflows/runs/<id>"  # the steps, in order
+curl -s -H "$AUTH" "$B/api/v1/workflows/runs"          # newest first
+curl -s -H "$AUTH" "$B/api/v1/workflows/runs/run-1"    # one run; use the id above
 curl -s -H "$AUTH" "$B/api/v1/workflows/stats"
 ```
 
-**Expected:** one run, `status: done`, with both steps recorded in the order
-written and each carrying the triggering payload through unchanged. The workflow
-engine sequences; it does not transform.
+**Expected:** one run, `status: "done"`, `"step":2,"step_count":2`, and both
+request topics in `GET /api/v1/events` carrying the triggering payload
+unchanged. The workflow engine sequences; it does not transform.
+
+**A run record counts steps; it does not list them.** `runs/{id}` answers with
+`step` and `step_count` — "stopped on step 3 of 5" — and no per-step detail, by
+decision (`workflows.Run`). What each step did is in the events it published,
+which are already in the event store; that is where to look, not in the run.
+
+**And `stats` counts this process, not the table.** `started`, `completed`,
+`failed` are the engine's counters since boot, so a Core that has just restarted
+reports zeros while `runs` lists last week's failures — including any run the
+restart abandoned, which is marked `failed` by the *store* at boot and never
+passes through the engine. Two different questions:
+
+```console
+$ curl -s -H "$AUTH" "$B/api/v1/workflows/stats"
+{"started":0,"completed":0,"failed":0,"refused":0,"in_flight":0,"max_concurrent_runs":16}
+
+$ curl -s -H "$AUTH" "$B/api/v1/workflows/runs?status=failed"
+[{"id":"011bc913…","status":"failed","error":"core restarted while this run was in flight…"}]
+```
+
+Neither is wrong. `refused` is the one worth watching live — it is the answer to
+"why did my workflow not run".
 
 | Symptom | Known cause |
 | --- | --- |
 | `503` from `/api/v1/workflows` | `NEXUSCORE_WORKFLOWS_ENABLED` not set on the Core in BASH-C |
+| `invalid JSON body: expected {"trigger":…,"steps":[{"module_id":…,"action":…}]}` | A step named a `topic`. Steps name a module and a verb; see above. The decoder rejects unknown fields, so one wrong key fails the whole body and nothing is created — `GET /workflows` returning `[]` right after a POST is this |
+| `{"error":"no run with that id"}` | `<id>` was pasted literally. Take the id from `GET /workflows/runs` |
 | A step reports success against a stopped module | **[KB-34](KNOWN_BUGS.md#kb-34), open by decision.** A step with no `result_topic` is fire-and-forget and cannot mean more than "the request was sent". Do not "fix" it by making `result_topic` required — that removes four of five modules from every workflow |
 | A step spends money without a cap | **[KB-33](KNOWN_BUGS.md#kb-33), open.** The workflow engine publishes without going through `rules.Engine`'s budget |
 | Run stuck at `running` after a restart | §7 check 4 failed. That is the defect |
@@ -1552,30 +1685,42 @@ Notepad++ and Obsidian installed. Nothing from §5 or §8 still listening on 808
 
 ### 9.1 Preflight
 
-Everything *before* the human step is checkable in advance, and three of B6's
-four traps are silent when you meet them live — the module starts, the bot
-connects, and nothing arrives.
+Everything *before* the human step is checkable in advance. Two of B6's four
+traps are silent when you meet them live — the module starts, the bot connects,
+and nothing arrives — and those two are the reason the preflight exists.
 
 ```bash
 # BASH-A
 . scripts/manual/credentials.sh
 export NEXUSCORE_DATABASE_URL='postgres://nexuscore:nexuscore-dev@127.0.0.1:5432/nexuscore?sslmode=disable'
-export NEXUSCORE_NOTEPADPP_FOLDER_PATH='/c/Users/you/NexusNotes'
-export NEXUSCORE_OBSIDIAN_VAULT_PATH='/c/Users/you/ObsidianVault'
+export NEXUSCORE_NOTEPADPP_FOLDER_PATH="$HOME/NexusNotes"
+export NEXUSCORE_OBSIDIAN_VAULT_PATH="$HOME/ObsidianVault"
+mkdir -p "$NEXUSCORE_NOTEPADPP_FOLDER_PATH" "$NEXUSCORE_OBSIDIAN_VAULT_PATH"
 
 ./scripts/manual/b6_preflight.sh
 ```
+
+**`$HOME`, and `mkdir -p`, both on purpose.** In Git Bash `$HOME` is
+`/c/Users/<your name>`, so the block above is correct when pasted verbatim —
+which the version that said `/c/Users/you/…` was not, and it produced two `is
+not a folder` failures that read like a defect. **Neither module creates its
+folder**, and that is deliberate: a vault path with a typo in it would be
+silently created empty, Obsidian would watch a folder nothing writes to, and B6
+would appear to run while testing nothing. The refusal is what catches the typo,
+so the `mkdir` is the operator's own visible line. Use your real vault instead
+if you have one — the only requirement is that the two paths are different
+folders.
 
 It sends nothing and inserts nothing. The one thing it writes is a dot-prefixed
 probe file in each folder, removed immediately, because "is this folder
 writable" cannot be answered on Windows by looking.
 
-| Trap | Symptom if you meet it live instead |
-| --- | --- |
-| Migrations not applied ([KB-16](KNOWN_BUGS.md#kb-16)) | Core starts cleanly, then the first write fails and blames whichever module wrote first |
-| Discord Message Content intent off | Every message arrives with empty content; no scenario ever matches; nothing is logged |
-| Telegram privacy mode on | Group messages never arrive at all |
-| Both folder modules on one folder ([KB-9](KNOWN_BUGS.md#kb-9)) | The second module refuses to start, and says which one holds it |
+| Trap | Symptom if you meet it live instead | Silent? |
+| --- | --- | --- |
+| Migrations not applied ([KB-16](KNOWN_BUGS.md#kb-16)) | Core starts cleanly, then the first write fails and blames whichever module wrote first | **yes** |
+| Telegram privacy mode on | Group messages never arrive at all | **yes** |
+| Discord Message Content intent off | The gateway closes with **4014** and the module fails to start, naming it. The module asks for the intent at identify, so it cannot run degraded — see [KB-57](KNOWN_BUGS.md#kb-57) for why the preflight used to claim otherwise, and fail a working bot | no |
+| Both folder modules on one folder ([KB-9](KNOWN_BUGS.md#kb-9)) | The second module refuses to start, and says which one holds it | no |
 
 **Expect** — a `PASS` line per check, then
 `== b6_preflight: N passed, 0 failed — ready for B6 ==` and the exact command to
@@ -1621,8 +1766,8 @@ export NEXUSCORE_MODULE_NOTEPADPP_COMMAND="./bin/notepadpp$EXE"
 export NEXUSCORE_MODULE_OBSIDIAN_COMMAND="./bin/obsidian$EXE"
 export NEXUSCORE_MODULE_DISCORD_COMMAND="./bin/discord$EXE"
 export NEXUSCORE_MODULE_TELEGRAM_COMMAND="./bin/telegram$EXE"
-export NEXUSCORE_NOTEPADPP_FOLDER_PATH='/c/Users/you/NexusNotes'
-export NEXUSCORE_OBSIDIAN_VAULT_PATH='/c/Users/you/ObsidianVault'
+export NEXUSCORE_NOTEPADPP_FOLDER_PATH="$HOME/NexusNotes"
+export NEXUSCORE_OBSIDIAN_VAULT_PATH="$HOME/ObsidianVault"
 "./bin/nexuscore$EXE"
 ```
 
@@ -1705,11 +1850,22 @@ never need to delete one by hand.
 | 4 | 2026-08-03 | Windows, `autotest.sh` under Git Bash | **PASS, live.** All three live halves contacted the real service. Discord: Gateway open with the Message Content intent enabled in the portal, message delivered to the channel. Telegram: polling healthy, message delivered to the chat. AI: local Ollama `llama3.2:latest` at `http://localhost:11434/v1` answered. Both messages were confirmed by eye in the client, which is the half `live send:` cannot report. |
 | 4 | 2026-08-07 | Windows, Git Bash, one harness at a time (§4.2) | **PASS, live, all three.** Discord: `live: Gateway open, HealthCheck healthy`, `live send:` to channel 1533744649825550349. Telegram: `live: polling`, `live send:` to chat 653256234. AI: local Ollama `llama3.2:latest` answered `"NexusCore aicheck OK"`, and the injected-500 path returned a failed result with the key redacted. **Both bots delivered their messages to the channel and the chat, confirmed by eye** — the half no exit code covers, and what puts this section on record. The `no-token` and `bogus-token` halves passed too, so secret scope and clean failure are now exercised against real credentials. The run also found a defect in **this file**: 4.3's diagnostic was written in PowerShell, which cannot see tokens `credentials.sh` exports into bash, so it returned two `401`s against a token that was working in the same session. 4.3 is now bash-first with that trap named. |
 | 5 | 2026-08-03 | Windows, Chrome, `web/mock/server.js` | **PASS, 9 of 9.** Including the two that matter most: killing the mock produced "unreachable" rather than a silent freeze, and restarting it re-established the stream. Empty states pass under `NEXUSCORE_MOCK_EMPTY=1` — the panels explain themselves rather than showing empty boxes. Check 2 was recorded as a failure and was not one; the checklist was wrong, see [KB-42](KNOWN_BUGS.md#kb-42). No component defect was found. |
+| 5 | 2026-08-07 | Windows, browser, mock **and** a real Core | **PASS, 14 of 14 against the mock, and Part B against a real Core.** One defect, and it was Part B's whole purpose: the event-stream badge sat at `connecting…` against a Core that was connected and streaming correctly. That is [KB-54](KNOWN_BUGS.md#kb-54) — the Core wrote no body byte until the first event, so Vite's proxy held the response headers. Second drift between the mock and the Core after KB-43, found the second time anyone pointed the dashboard at a real Core. Fixed in `sse.go`; `defectcheck` now asserts it. |
+| 6 | 2026-08-07 | Windows, Git Bash, Docker Desktop, postgres:16 | **BLOCKED at setup, no replication observed.** The offline half passed — all four refusals (`decision`, `refuses-role`, `refuses-store`, `refuses-peer`). The live half failed with `database A: module_records has no sync_scope column`, because §6 had been rewritten back to a pre-[KB-44](KNOWN_BUGS.md#kb-44) form whose host `psql … -f` applied no migrations at all. [KB-55](KNOWN_BUGS.md#kb-55). The section has been restored; **replication itself is still unobserved** and §6 needs a rerun. |
+| 8 | 2026-08-07 | Windows, Git Bash, PostgreSQL | **PARTIAL — four document defects, no Core defect.** 8.1: the rule was created over the API and listed back; the webhook was refused `{"error":"unauthorized"}` because the section's `curl` omitted the admin token that [KB-12](KNOWN_BUGS.md#kb-12) requires, so *the rule was never seen to fire*. 8.2: the Core booted with `schedules=0` — the `INSERT` had gone into an interactive `psql` ([KB-55](KNOWN_BUGS.md#kb-55)), so nothing was scheduled. 8.3: same cause. 8.4: the documented workflow body names a `topic` per step where the API wants `module_id`+`action`, so it was refused and nothing was created — [KB-56](KNOWN_BUGS.md#kb-56). All four are fixed, and 8.1 and 8.4 have since been **replayed against a real Core**: the rule fires on a signed webhook (`budget` reads `actions:1`) and the workflow runs to `done` with both request topics published. **8.2 and 8.3 still need PostgreSQL and a rerun**; nothing has yet observed a schedule firing or a task row. |
 
-**Six of the nine are on record.** §1, §2 and §3 were run on 2026-07-31 and
+**Five of the nine have passed.** §1, §2 and §3 were run on 2026-07-31 and
 2026-08-02 (see the *Verified by* column in [KNOWN_BUGS.md](KNOWN_BUGS.md) for
-KB-16, KB-32 and KB-7). §6 and §7 remain, and both need PostgreSQL — §2's
-compose file is the cheapest way to get it. §8 and §9 have never been run.
+KB-16, KB-32 and KB-7), and §4 and §5 are green above. **§6 and §8 have been
+attempted and not completed** — both were stopped by defects in this file rather
+than in Core, both are fixed, and neither has observed the thing it exists to
+observe: no row has been seen to replicate, and no stored rule or schedule has
+been seen to fire against a running Core. §7 and §9 have never been run.
+
+**Three sections' worth of failure came from two document defects.** That is the
+argument for rerunning §6 and §8 before trusting either — a section that fails
+in its setup has tested nothing, and reads exactly like a section that tested
+something and found it broken.
 
 **What §4 still does not cover, after that run.**
 
@@ -1826,11 +1982,42 @@ claims otherwise, that document is wrong and this table is right.
 
 ## When you have run these
 
-Record what you ran and on which host, in *Results on record* above. "Windows
-11, 2026-08-05" ages honestly; "verified" does not.
+**In order. The first two are the ones that decay if you leave them.**
 
-Then update the *Verified by* column in [KNOWN_BUGS.md](KNOWN_BUGS.md) for
-anything a run closed — `manual: scripts/manual/<file>` naming the file, never
-`defectcheck` for something `defectcheck` cannot reach. An entry claiming a
-check that does not exist is worse than one honestly marked unverified;
+**1. Write down what you ran, while you still remember it.** A row in *Results
+on record* above: section, date, host, and what actually happened. "Windows 11,
+2026-08-05" ages honestly; "verified" does not. Record a section that failed in
+its *setup* as blocked, not as a failure — §6 and §8 above are the worked
+example, and the difference matters, because a section that never started has
+tested nothing and reads exactly like one that tested something and found it
+broken.
+
+**2. Update *Verified by* in [KNOWN_BUGS.md](KNOWN_BUGS.md)** for anything a run
+closed — `manual: scripts/manual/<file>` naming the file, never `defectcheck`
+for something `defectcheck` cannot reach. An entry claiming a check that does
+not exist is worse than one honestly marked unverified;
 [FIXING.md](FIXING.md) §4 is the rule.
+
+**3. Anything a run found, fix as a defect with a check, not as a note.** Three
+of the last six entries in the register were found here and were defects in
+*this file* rather than in Core. That is the normal outcome, not a strange one:
+these sections are the only part of the system nothing else executes. If the
+finding is in a document, ask what could have caught it — KB-56's answer was
+forty lines in `defectcheck` that post the documents' own JSON bodies to a real
+server, and it would have caught the defect the day it was written.
+
+**4. Re-run `./autotest.sh`.** Twenty steps, and step 17 is `defectcheck`, which
+is where any check added in step 3 now lives. A manual run that ends without the
+automated suite passing has moved the problem rather than closed it.
+
+**5. Then, and only then, [ORDER_OF_WORK.md](ORDER_OF_WORK.md).** That file is
+what happens next; this one is what has to be true first. B6 (§9) is its last
+item, and §9 is the last section here for the same reason — it is the only one
+whose final step is a person looking at a screen.
+
+**What "done with the manual tests" actually means.** Not that every section
+passed once. It means every section has a row above with a date and a host, and
+every row's outcome is either a pass or an entry in the register saying why not.
+Six of the nine have been run at least once. **§7 and §9 have never been run at
+all**, and §6 and §8 have never completed — those four are the whole remaining
+gap, and no automated run can close any of them.
