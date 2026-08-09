@@ -1869,79 +1869,6 @@ curl -s -H "$AUTH" -X POST -H 'Content-Type: application/json' -d '{
   "action":{"kind":"publish","topic":"module.obsidian.write_request"}}' "$B/api/v1/rules"
 ```
 
-### 9.3a A file that was already in the folder
-
-**By default a folder module announces nothing about files that were already
-there when it started.** Not as `created`, not at all. Save a note, restart
-Core, and that note is invisible to every rule until you touch it again — which
-is why deleting the file and saving it afresh appears to "fix" the module, and
-why the first rule above never fires for it.
-
-That is deliberate, and `folderkit.WalkExisting` says why: *"A census is not a
-creation, and calling it one would make every rule written for 'a new file
-appeared' fire for the entire folder on every restart"* — which, wired to the
-second rule, means rewriting every note into the vault on every boot.
-
-**The quick answer is to make the save a creation:**
-
-```bash
-# BASH-B
-rm -f "${NEXUSCORE_NOTEPADPP_FOLDER_PATH:?}/bot rules.txt"    # then save it again
-```
-
-**The real answer needs two things, and one alone does nothing.** First the
-module has to be asked for a census, which is off by default:
-
-```bash
-# BASH-C, added to §9.2's block, before starting Core
-export NEXUSCORE_NOTEPADPP_ANNOUNCE_EXISTING=1
-```
-
-It publishes one `file_changed` per file already present, with `op: existing`,
-at every Start — `notepadpp: announcing N file(s) already present as op=existing`
-in the log. For a renamed instance the variable is
-`NEXUSCORE_<ID>_ANNOUNCE_EXISTING`.
-
-Then a rule that matches that op, because the first rule does not:
-
-```bash
-# BASH-B — scenario-test.sh step 12 is this same rule
-curl -s -H "$AUTH" -X POST -H 'Content-Type: application/json' -d '{
-  "name":"a note already present is read at boot","topic":"module.notepadpp.file_changed",
-  "field":"op","equals":"existing",
-  "action":{"kind":"publish","topic":"module.notepadpp.read_request"}}' "$B/api/v1/rules"
-```
-
-**Order matters and is easy to get wrong.** The census is published inside the
-module's Start. §9 runs on PostgreSQL, where Core loads its rules *before* it
-starts modules — so create the rule, then **restart Core**, and the census
-arrives to a rule that is already waiting. Create the rule against a Core that
-is already running and nothing happens: the census fired minutes ago. If you do
-not want to restart everything, restart just the module:
-
-```bash
-# BASH-B
-curl -s -o /dev/null -X POST -H "$AUTH" "$B/api/v1/modules/notepadpp/stop"
-sleep 2
-curl -s -X POST -H "$AUTH" "$B/api/v1/modules/notepadpp/start"
-sleep 3
-curl -s -H "$AUTH" "$B/api/v1/events?limit=20" | grep -o 'module.notepadpp.read_result' | wc -l
-```
-
-**Verified end to end**: with the variable unset, a file already in the folder
-produced no event and never reached the vault; with it set and the rule in place
-before the restart, the census fired, the read followed, and the file arrived in
-the vault with its bytes.
-
-**Turn it off again when §9 is done.** Every restart re-reads every file in the
-folder and rewrites all of them into the vault — fine for B6's two notes, a
-thousand writes a boot for a real folder:
-
-```bash
-psql -d "$NEXUSCORE_DATABASE_URL" -c \
-  "DELETE FROM rules WHERE name = 'a note already present is read at boot';"
-```
-
 ### 9.3a Watching it, without the dashboard
 
 §9 has no browser in it, and every check below otherwise asks you to look at
@@ -1978,15 +1905,7 @@ failure — and none of it is visible in the folders.
 
 ### 9.4 The note, and the human step
 
-Save this in the Notepad++ folder as `bot rules.txt`. **Save it fresh.** If a
-file of that name is already there from an earlier attempt, delete it first —
-a file that was already in the folder when the module started is announced by
-nothing at all, and §9.3a is the whole story:
-
-```bash
-# BASH-B — make the save a creation, whatever happened before
-rm -f "${NEXUSCORE_NOTEPADPP_FOLDER_PATH:?}/bot rules.txt"
-```
+Save this in the Notepad++ folder as `bot rules.txt`:
 
 ```
 # bot rules
@@ -2030,7 +1949,7 @@ line per matched message. That is the feature, not a leak.
 
 | Symptom | Known cause |
 | --- | --- |
-| The note never appears in `/api/v1/scenarios` | The first transfer rule is missing, or the save produced an `op` it does not match. Watch `/api/v1/events` for what actually arrived: `modified` is Notepad++'s delete-and-rewrite save setting. **No event at all means the file was already in the folder when the module started** — §9.3a, and the quickest answer is to delete it and save again |
+| The note never appears in `/api/v1/scenarios` | The first transfer rule is missing, or the save produced `op: modified` rather than `created` — Notepad++'s delete-and-rewrite save setting. Watch `/api/v1/events` for what `op` actually arrived |
 | Scenario loaded, bot silent | Message Content intent (§4.3), or the bot is not in that channel. `/api/v1/scenarios/stats` shows whether a reply was refused by the engine's own limit |
 | Bot answers in Discord but not Telegram | Privacy mode (§4.4) |
 | Capture stored but the note gains no line | The note was deleted or renamed. The append is refused with `cannot append to …` in the log — **[KB-53](KNOWN_BUGS.md#kb-53)**: nothing unloads a scenario when its note goes away, so it keeps matching |
@@ -2069,30 +1988,8 @@ forwards a payload *unchanged*. So a webhook whose body is already a module's
 request payload, plus a one-line rule, is a way to drive any outbound door by
 hand. Set that up once:
 
-**First, give BASH-B everything it needs — it inherits nothing.** §9.2's paths
-were exported in BASH-C and §4's ids in BASH-A; neither reaches this window
-(§0.2 rule 1), and an empty path variable is not an error you will see, it is a
-write to the filesystem root. Set them here, and let the shell refuse if one is
-still blank:
-
 ```bash
-# BASH-B
-export B='http://localhost:8080' AUTH='Authorization: Bearer b6-token'
-export NEXUSCORE_NOTEPADPP_FOLDER_PATH="$HOME/NexusNotes"
-export NEXUSCORE_OBSIDIAN_VAULT_PATH="$HOME/ObsidianVault"
-. scripts/manual/credentials.sh          # brings the two chat ids with it
-
-: "${NEXUSCORE_NOTEPADPP_FOLDER_PATH:?set it to the folder Core is watching}"
-: "${NEXUSCORE_OBSIDIAN_VAULT_PATH:?set it to the vault Core is watching}"
-ls -d "$NEXUSCORE_NOTEPADPP_FOLDER_PATH" "$NEXUSCORE_OBSIDIAN_VAULT_PATH"
-```
-
-**Both paths must be the same ones BASH-C started Core with.** A second folder
-with the same name somewhere else will pass the `ls` and fail every door after
-it, silently, because nothing is watching it.
-
-```bash
-# BASH-B. One rule per outbound door under test.
+# BASH-B. $B and $AUTH from §9.3. One rule per outbound door under test.
 sign() { printf '%s' "$1" | openssl dgst -sha256 -hmac 'b6-secret' -hex | sed 's/^.*= //'; }
 post() { curl -s -X POST -H "$AUTH" -H "X-NexusCore-Signature: $(sign "$2")" \
               -H 'Content-Type: application/json' -d "$2" "$B/api/v1/webhooks/$1"; echo; }
@@ -2125,7 +2022,7 @@ halves of the module rather than just its ears:
 # BASH-B
 post npp-write '{"path":"door-1.txt","content":"written by a webhook\n"}'
 sleep 1
-cat "${NEXUSCORE_NOTEPADPP_FOLDER_PATH:?}/door-1.txt"  # the file, on disk
+cat "$NEXUSCORE_NOTEPADPP_FOLDER_PATH/door-1.txt"      # the file, on disk
 post npp-read  '{"path":"door-1.txt"}'
 sleep 1
 curl -s -H "$AUTH" "$B/api/v1/events?limit=20" | grep -o 'module.notepadpp.read_result' | wc -l
@@ -2141,11 +2038,11 @@ the editor or from the shell, and watch it arrive in the vault:
 
 ```bash
 # BASH-B
-rm -f "${NEXUSCORE_NOTEPADPP_FOLDER_PATH:?}/door-2.txt"   # so the save is a *creation*
-printf 'from the folder to the vault\n' > "${NEXUSCORE_NOTEPADPP_FOLDER_PATH:?}/door-2.txt"
+printf 'from the folder to the vault\n' > "$NEXUSCORE_NOTEPADPP_FOLDER_PATH/door-2.txt"
 sleep 2
-ls "${NEXUSCORE_OBSIDIAN_VAULT_PATH:?}"                 # door-2.txt should be here
+ls "$NEXUSCORE_OBSIDIAN_VAULT_PATH"                     # door-2.txt should be here
 curl -s -H "$AUTH" "$B/api/v1/events?limit=20" | grep -o 'module\.[a-z]*\.[a-z_]*' | sort -u
+
 ```
 
 **Worked** when `door-2.txt` is in the vault, its contents are the line you
