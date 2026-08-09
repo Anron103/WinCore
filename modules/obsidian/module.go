@@ -234,12 +234,32 @@ func (s *server) Start(_ context.Context, _ *modulev1.StartRequest) (_ *modulev1
 	//     watch loop starts publishing, so a consumer sees what is already there
 	//     ahead of anything that changes afterwards, and on its own goroutine so
 	//     a large vault does not hold Start open. docs/ORDER_OF_WORK.md B3.
+	//
+	//     **It waits for the read subscription above to be live first.** A
+	//     census is the one publish here that provokes an immediate reply — a
+	//     consumer that reacts by asking this module to read a file back does so
+	//     on the same microsecond, and the subscription taken out at 4b does not
+	//     exist yet, because SubscribeEvents returns as soon as the RPC is
+	//     *sent*. The request then reaches nobody and the census looks like it
+	//     never fired. KB-11's readiness header is what makes the wait exact.
+	//
+	//     The same fix is in modules/notepadpp for the same reason, where the
+	//     scenario engine is the consumer that provoked it. Here it is the
+	//     symmetry being kept rather than a bug being chased: the two folder
+	//     templates differ only in their topic names, and a startup order that
+	//     is right in one and racy in the other is the kind of drift that gets
+	//     found by whoever wires a consumer to this one next.
 	if s.announceExisting() {
 		if !s.run.enter() {
 			return nil, errors.New("obsidian: stopping")
 		}
 		go func() {
 			defer s.run.leave()
+			if _, err := readStream.Header(); err != nil {
+				log.Printf("obsidian: not announcing the vault's existing notes: waiting for the %s subscription failed: %v",
+					topicReadRequest, err)
+				return
+			}
 			s.announceExistingFiles(runCtx, core, v)
 		}()
 	}

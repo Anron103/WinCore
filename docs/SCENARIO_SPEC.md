@@ -235,6 +235,26 @@ module.<id>.read_result    {"path": "…", "content": "…", "event_id": "…", 
 read failed; `content` is then empty. Same size cap as the hash path
 (`maxHashBytes`) — a file over it is refused, not truncated.
 
+**The engine publishes the `read_request` itself**, on every `file_changed`
+whose `op` is not `deleted`. §1's diagram always said so — the arrow out of Core
+is Core's — but for a while the ask was left to an operator-written rule, and
+that gap is where B6 lived: a rule matching `op == created` misses a Notepad++
+save that reports `modified`, misses the boot census entirely, and cannot be
+created early enough to catch one anyway, because rules load from PostgreSQL
+before modules start. None of those three failures produces an error. The engine
+is the thing that wants the bytes, is in-process, and is subscribed before any
+module starts, so it asks.
+
+It reads `file_changed` and **not** `note_changed`: the vault is the far end of
+the B1 transfer, and compiling the copy that lands there would run the same note
+twice under two sources — one message captured twice, appended to two files.
+
+A module asked to announce a census (`NEXUSCORE_<ID>_ANNOUNCE_EXISTING`) waits
+for its own `read_request` subscription to be live before publishing it, using
+KB-11's readiness header. Without that wait the engine's reply is published into
+the window before Core has registered the subscription, and every read of a note
+already on disk reaches nobody — which looks exactly like the census not firing.
+
 **Built 2026-08-07** on both folder modules, for the capture append (B5):
 
 ```
@@ -310,13 +330,24 @@ Existing, unchanged: `file_changed`, `note_changed`, `message_received`,
 
 Before the read topics existed it failed with the vault empty — the rule
 published `module.notepadpp.read_request` and nothing consumed it. It is
-deliberately wired with two **pass-through** rules and no payload building, so
-it also fails if `read_result` or `write_request` is ever renamed:
+deliberately wired with **pass-through** rules and no payload building, so it
+also fails if `read_result` or `write_request` is ever renamed:
 
 ```
-module.notepadpp.file_changed  (op == created)  →  module.notepadpp.read_request
-module.notepadpp.read_result                    →  module.obsidian.write_request
+module.notepadpp.read_result  →  module.obsidian.write_request
 ```
+
+The first half of that pair used to be a rule too
+(`file_changed` where `op == created` → `read_request`). The engine issues it
+now, so the rule is gone from the harness and from MANUAL_TESTS §9.3 — and the
+transfer gained the ops it used to miss: a file you edit is copied, not only one
+you create.
+
+**Step 12 creates nothing at all, and that is the check.** It used to create the
+`op == existing` rule and then stop and start the module, so that the rule
+existed before the census it had to catch. A harness that arranges the one
+ordering that works proves the feature under conditions nobody has in front of
+them; the ordering is gone from the product, so it is gone from the harness.
 
 Two unit checks hold the same contract from inside each module, and both were
 verified by reintroducing the bug: a forwarded `file_changed` is refused as a

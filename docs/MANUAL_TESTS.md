@@ -242,7 +242,7 @@ ones most often left running; they hold 5443/5444 and about 400 MB.
 ```bash
 # BASH-A
 docker rm -f pg-a pg-b 2>/dev/null
-unset NEXUSCORE_SYNC_TEST_DB_A NEXUSCORE_SYNC_TEST_DB_B   # or step 15 fails, not skips
+unset NEXUSCORE_SYNC_TEST_DB_A NEXUSCORE_SYNC_TEST_DB_B   # step 15 says so itself if you forget
 docker ps
 ```
 
@@ -1266,20 +1266,26 @@ docker rm -f pg-a pg-b
 unset NEXUSCORE_SYNC_TEST_DB_A NEXUSCORE_SYNC_TEST_DB_B
 ```
 
-**Both lines, or the next `./autotest.sh` in this window fails step 15.**
-`synccheck` skips the two-node half when the variables are unset and *runs* it
-when they are set — so a shell that still names two databases you have just
-deleted asks for the check and cannot have it:
+**Both lines.** The second is no longer the difference between a red suite and a
+green one — it is the difference between step 15 checking replication and step
+15 telling you it could not. A shell that still names two databases you have
+just deleted now gets:
 
 ```
-FAIL: two-node: opening NEXUSCORE_SYNC_TEST_DB_A: pgstore: ping:
-      dial tcp 192.168.0.5:5443: No connection could be made…
+SKIP         the two-node half: NEXUSCORE_SYNC_TEST_DB_A names 192.168.0.5:5443,
+             and nothing is listening there.
+             That is a stale pointer, not a replication failure …
 ```
 
-That is `synccheck` being right. `host.docker.internal` resolved to the host's
-LAN address exactly as §6 intends; nothing was listening on it, because you
-removed the container. The `unset` is what turns the next run's step 15 back
-into the honest `SKIP` it should be.
+`host.docker.internal` resolving to the host's LAN address is §6 working exactly
+as intended; nothing was listening on it, because you removed the container.
+That used to be reported as a **`FAIL` about replication**, which cost an hour
+the first time and was diagnosed as [KB-60](KNOWN_BUGS.md#kb-60) — and the fix
+then was to add this `unset` line, which only works on the run where somebody
+remembers it. `synccheck` now separates "the database is not there" from "the
+database is there and wrong": the first skips and says how to clear it, the
+second still fails. Both lines are still the right teardown; forgetting one is
+no longer a defect report.
 
 ---
 
@@ -1855,19 +1861,68 @@ failed, which is what that route is for. **A `4004` after storing the token mean
 the token is wrong**, not missing — Discord distinguishes the two and §4's
 harness would have passed with a different one, since it reads the environment.
 
-### 9.3 The two transfer rules
+### 9.3 The transfer rule
+
+**One rule, and it is the transfer's own.** Everything the *scenario* needs is
+wired inside Core now: a folder module announces a change, and the scenario
+engine asks that module for the bytes itself.
 
 ```bash
 # BASH-B
 export B='http://localhost:8080' AUTH='Authorization: Bearer b6-token'
 curl -s -H "$AUTH" -X POST -H 'Content-Type: application/json' -d '{
-  "name":"a saved file is read","topic":"module.notepadpp.file_changed",
-  "field":"op","equals":"created",
-  "action":{"kind":"publish","topic":"module.notepadpp.read_request"}}' "$B/api/v1/rules"
-curl -s -H "$AUTH" -X POST -H 'Content-Type: application/json' -d '{
   "name":"what was read is written to the vault","topic":"module.notepadpp.read_result",
   "action":{"kind":"publish","topic":"module.obsidian.write_request"}}' "$B/api/v1/rules"
 ```
+
+**What went away, and why it was never yours to get right.** This section used
+to open with a second rule above that one:
+
+```
+module.notepadpp.file_changed  (op == created)  →  module.notepadpp.read_request
+```
+
+It existed because `file_changed` carries a hash and never the bytes, so
+something has to ask for the file before a note can be compiled. Four ways to
+get that wrong, all silent:
+
+- forget the rule, and no note is ever a scenario;
+- match `op == created`, and a Notepad++ save that rewrites the file reports
+  **`modified`** — the note you just saved does nothing;
+- a note **already in the folder** at boot is announced as `existing`, matching
+  neither, so it needed a *second* rule of its own;
+- and because Core loads rules from PostgreSQL *before* it starts modules, that
+  second rule had to exist before the census fired. Create it against a running
+  Core and nothing happens: you missed the census by minutes.
+
+None of the four produces an error anywhere. The engine is the thing that wants
+the bytes, so the engine now asks — in-process, subscribed before any module
+starts, on every op but a delete. There is no rule to forget and no ordering to
+arrange. If you still have either old rule in the database it is harmless: the
+read is asked for twice and answered twice, and compiling the same note twice
+is compiling it once.
+
+**Nothing about the transfer changed**, except that it now also copies a file
+you *edited* and not only one you created — the read it hangs off is no longer
+gated on `op`. That is B1 doing what its name says.
+
+**A note already in the folder now loads at boot**, which is the §9.4 step that
+used to have to be deleted and re-saved by hand every single run. It needs the
+census switched on, once, in §9.2's block — it is off by default because a
+folder of a thousand files is a thousand reads at every boot:
+
+```bash
+# BASH-C, added to §9.2's block, before starting Core
+export NEXUSCORE_NOTEPADPP_ANNOUNCE_EXISTING=1
+```
+
+`notepadpp: announcing N file(s) already present as op=existing` in the log says
+it ran. For a renamed instance the variable is
+`NEXUSCORE_<ID>_ANNOUNCE_EXISTING`.
+
+**With the census on, every boot also re-copies the folder into the vault** —
+the rule above forwards each of those reads. Fine for B6's two notes; turn it
+off for a real folder, or delete the transfer rule when you are done with §9.
 
 ### 9.3a Watching it, without the dashboard
 
@@ -1896,16 +1951,26 @@ curl -sN -H "$AUTH" "$B/api/v1/events/stream" \
 and the stream looks dead for minutes at a time.
 
 **The chain B6 is testing, in the order it should appear.** Saving the note
-produces `module.notepadpp.file_changed`; rule 1 turns that into
-`module.notepadpp.read_request`; the module answers `module.notepadpp.read_result`;
-rule 2 turns *that* into `module.obsidian.write_request`, and the scenario engine
-reads the same `read_result` to load the scenario. Five topics, one save. Seeing
-which one is missing is the difference between "B6 does not work" and a named
-failure — and none of it is visible in the folders.
+produces `module.notepadpp.file_changed`; the **scenario engine** turns that
+into `module.notepadpp.read_request`; the module answers
+`module.notepadpp.read_result`; the engine compiles it, and §9.3's one rule
+turns the same `read_result` into `module.obsidian.write_request`. Four topics,
+one save. Seeing which one is missing is the difference between "B6 does not
+work" and a named failure — and none of it is visible in the folders:
+
+| Missing | Means |
+| --- | --- |
+| `file_changed` | The module is not watching that folder, or the file was already there and the census is off (§9.3) |
+| `read_request` | The engine did not ask — `NEXUSCORE_SCENARIO_ENABLED` is not set, so nothing is listening |
+| `read_result` | The module was asked and did not answer: the file is over the read cap, or gone between the announce and the read |
+| `obsidian.write_request` | §9.3's rule is missing. The scenario still works; only the vault copy does not |
 
 ### 9.4 The note, and the human step
 
-Save this in the Notepad++ folder as `bot rules.txt`:
+Save this in the Notepad++ folder as `bot rules.txt`. **It may already be there
+from a previous run** — that is now fine, and it is the thing §9.3 changed. A
+file already in the folder is picked up at boot with the census on, and saving
+over one is read the same as creating it, so there is nothing to delete first.
 
 ```
 # bot rules
@@ -1949,7 +2014,7 @@ line per matched message. That is the feature, not a leak.
 
 | Symptom | Known cause |
 | --- | --- |
-| The note never appears in `/api/v1/scenarios` | The first transfer rule is missing, or the save produced `op: modified` rather than `created` — Notepad++'s delete-and-rewrite save setting. Watch `/api/v1/events` for what `op` actually arrived |
+| The note never appears in `/api/v1/scenarios` | Read the table at the end of §9.3a against `/api/v1/events` — it names the link. **The `op` no longer matters**: `created`, `modified` and `existing` are all read. A note that was already in the folder needs the census (§9.3); one you just saved needs nothing |
 | Scenario loaded, bot silent | Message Content intent (§4.3), or the bot is not in that channel. `/api/v1/scenarios/stats` shows whether a reply was refused by the engine's own limit |
 | Bot answers in Discord but not Telegram | Privacy mode (§4.4) |
 | Capture stored but the note gains no line | The note was deleted or renamed. The append is refused with `cannot append to …` in the log — **[KB-53](KNOWN_BUGS.md#kb-53)**: nothing unloads a scenario when its note goes away, so it keeps matching |
@@ -2022,7 +2087,7 @@ halves of the module rather than just its ears:
 # BASH-B
 post npp-write '{"path":"door-1.txt","content":"written by a webhook\n"}'
 sleep 1
-cat "$NEXUSCORE_NOTEPADPP_FOLDER_PATH/door-1.txt"      # the file, on disk
+cat "${NEXUSCORE_NOTEPADPP_FOLDER_PATH:?set it to the folder Core is watching}/door-1.txt"
 post npp-read  '{"path":"door-1.txt"}'
 sleep 1
 curl -s -H "$AUTH" "$B/api/v1/events?limit=20" | grep -o 'module.notepadpp.read_result' | wc -l
@@ -2030,20 +2095,26 @@ curl -s -H "$AUTH" "$B/api/v1/events?limit=20" | grep -o 'module.notepadpp.read_
 
 **Worked** when the `cat` prints `written by a webhook` and the count is `1`.
 The `read_result` carries the file's *content*; `file_changed` carries only a
-hash, which is the distinction §9.3's two rules exist to bridge and the single
-most common reason a chain "runs" and writes empty files.
+hash, which is the distinction §9.3's rule and the engine's own read exist to
+bridge and the single most common reason a chain "runs" and writes empty files.
 
 **Door 2 — the folder transfer, which is B1 itself.** Save a file by hand, in
 the editor or from the shell, and watch it arrive in the vault:
 
 ```bash
 # BASH-B
-printf 'from the folder to the vault\n' > "$NEXUSCORE_NOTEPADPP_FOLDER_PATH/door-2.txt"
+printf 'from the folder to the vault\n' > "${NEXUSCORE_NOTEPADPP_FOLDER_PATH:?set it to the folder Core is watching}/door-2.txt"
 sleep 2
-ls "$NEXUSCORE_OBSIDIAN_VAULT_PATH"                     # door-2.txt should be here
+ls "${NEXUSCORE_OBSIDIAN_VAULT_PATH:?set it to the vault Core is watching}"   # door-2.txt should be here
 curl -s -H "$AUTH" "$B/api/v1/events?limit=20" | grep -o 'module\.[a-z]*\.[a-z_]*' | sort -u
-
 ```
+
+**`${…:?}` and not `$…`, on every line here that names a path.** This block runs
+in BASH-B, which inherits neither §9.2's exports nor §4's (§0.2 rule 1). An
+unset `NEXUSCORE_NOTEPADPP_FOLDER_PATH` is not an error you see: `> "/door-2.txt"`
+is a write to the filesystem root, and `ls ""` lists the working directory and
+looks like an empty vault. The `:?` turns both into one line naming the variable
+before anything is written.
 
 **Worked** when `door-2.txt` is in the vault, its contents are the line you
 wrote, and the topic list contains all four of
@@ -2056,11 +2127,17 @@ module.obsidian.write_request
 ```
 
 in that order of causation. A missing one names the broken link exactly: no
-`read_request` means §9.3's first rule did not match — check the `op`, because a
-Notepad++ save that rewrites the file reports `modified`, not `created` — and no
-`module.obsidian.write_request` means the second rule did not. Note it is
-*obsidian's* write topic that proves the transfer; `module.notepadpp.write_request`
-in the list is door 1's own doing, not this.
+`read_request` means the scenario engine is not running, so nothing asked for
+the bytes — `NEXUSCORE_SCENARIO_ENABLED` — and no `module.obsidian.write_request`
+means §9.3's rule is missing. Note it is *obsidian's* write topic that proves
+the transfer; `module.notepadpp.write_request` in the list is door 1's own
+doing, not this.
+
+**The `op` is no longer one of the answers here.** This check used to need
+`rm -f door-2.txt` first, so that the save was a `created` and not a `modified`,
+because the rule that asked for the read matched only the first. The engine
+reads every op but a delete, so the file may already exist and the line above
+may be a re-run.
 
 **Door 3 — Discord and Telegram, outbound.** This is the half a script can
 reach; it needs no human and proves the bot, the token and the channel id

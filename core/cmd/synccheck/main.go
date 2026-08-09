@@ -83,7 +83,11 @@ func main() {
 		fmt.Fprintln(os.Stderr, "FAIL:", err)
 		os.Exit(1)
 	}
-	fmt.Println("PASS: sync refuses every configuration it cannot honour, and where two databases were given, the right rows crossed and the rest did not")
+	// This line claims only the half that always runs. The two-node half reports
+	// itself line by line above, and says SKIP when it did not run — so a
+	// summary that also spoke for it would be the one sentence in this output
+	// that is untrue exactly when somebody is reading it to find out why.
+	fmt.Println("PASS: sync refuses every configuration it cannot honour")
 }
 
 func run(coreBin string) error {
@@ -105,7 +109,90 @@ func run(coreBin string) error {
 		fmt.Println("             wal_level = logical. Nothing about replication itself was checked.")
 		return nil
 	}
-	return checkTwoNodes(coreBin, dsnA, dsnB)
+
+	err := checkTwoNodes(coreBin, dsnA, dsnB)
+	var un *unreachableError
+	if errors.As(err, &un) {
+		// A pointer to a database that is not there is not a replication
+		// defect, and reporting it as one costs an hour every time.
+		//
+		// The variables are how an operator asks for this half, so "set" was
+		// taken as "wanted" and anything after it as a finding. That oracle is
+		// wrong at one point: MANUAL_TESTS §6 removes its two containers at
+		// teardown and the shell goes on naming them, so the *next* run of
+		// ./autotest.sh in that window fails a step about replication because
+		// of a container that was deliberately deleted. It was diagnosed once
+		// as KB-60 and fixed by adding an `unset` to two teardowns, which is a
+		// fix that only works on the run where somebody remembers.
+		//
+		// Nothing stops being checked here. A database that never answered was
+		// never checked, whichever word this prints; what changes is that the
+		// word is true, and that it names the way out. A database that *does*
+		// answer and then misbehaves still fails, which is the case this
+		// harness exists for.
+		fmt.Printf("SKIP         the two-node half: %s names %s, and nothing is listening there.\n", un.variable, un.address)
+		fmt.Println("             That is a stale pointer, not a replication failure — MANUAL_TESTS §6's")
+		fmt.Println("             teardown removes the containers and the shell keeps the variables. Clear")
+		fmt.Println("             them, or start the databases again, and run this step once more:")
+		fmt.Println("               unset NEXUSCORE_SYNC_TEST_DB_A NEXUSCORE_SYNC_TEST_DB_B")
+		fmt.Println("             Nothing about replication itself was checked.")
+		return nil
+	}
+	return err
+}
+
+// unreachableError says a test database could not be dialled at all, which is a
+// different thing from a test database that answered and then disagreed.
+//
+// It carries the variable and the address rather than only wrapping, because
+// the operator's next action depends on which of the two it was and the address
+// is what tells them: "host.docker.internal" resolved to a LAN address is §6
+// working as designed, and a stale one is the whole diagnosis.
+type unreachableError struct {
+	variable string
+	address  string
+	err      error
+}
+
+func (e *unreachableError) Error() string {
+	return fmt.Sprintf("two-node: %s (%s) could not be reached: %v", e.variable, e.address, e.err)
+}
+
+func (e *unreachableError) Unwrap() error { return e.err }
+
+// openTestDB opens one of the two test databases, separating "not there" from
+// "there and wrong".
+//
+// The test is a *net.OpError anywhere in the chain, not a substring of the
+// message: connection-refused reads differently on every platform — Windows
+// says "connectex: No connection could be made because the target machine
+// actively refused it", Linux says "connect: connection refused" — and a check
+// that greps for one of them is a check that behaves differently depending on
+// who runs it. A dial that never completed is a type, so ask the type.
+func openTestDB(ctx context.Context, variable, dsn string) (*pgstore.Store, error) {
+	st, err := pgstore.Open(ctx, dsn)
+	if err == nil {
+		return st, nil
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		// Addr is nil when the name never resolved — the same answer to the same
+		// question, and it must not be a nil dereference inside the diagnosis of
+		// an unreachable host. DNSError carries the host that failed to resolve,
+		// which is the useful half and, unlike the DSN, carries no password:
+		// this harness plants one specifically to prove credentials stay out of
+		// output, so it may not leak one in its own error path.
+		address := "an address that does not resolve"
+		var dnsErr *net.DNSError
+		switch {
+		case opErr.Addr != nil:
+			address = opErr.Addr.String()
+		case errors.As(err, &dnsErr) && dnsErr.Name != "":
+			address = dnsErr.Name
+		}
+		return nil, &unreachableError{variable: variable, address: address, err: err}
+	}
+	return nil, fmt.Errorf("two-node: opening %s: %w", variable, err)
 }
 
 // ---------------------------------------------------------- the offline half
@@ -232,14 +319,14 @@ func checkRefusesHostPortPeer(coreBin string) error {
 func checkTwoNodes(coreBin, dsnA, dsnB string) error {
 	ctx := context.Background()
 
-	stA, err := pgstore.Open(ctx, dsnA)
+	stA, err := openTestDB(ctx, "NEXUSCORE_SYNC_TEST_DB_A", dsnA)
 	if err != nil {
-		return fmt.Errorf("two-node: opening NEXUSCORE_SYNC_TEST_DB_A: %w", err)
+		return err
 	}
 	defer stA.Close()
-	stB, err := pgstore.Open(ctx, dsnB)
+	stB, err := openTestDB(ctx, "NEXUSCORE_SYNC_TEST_DB_B", dsnB)
 	if err != nil {
-		return fmt.Errorf("two-node: opening NEXUSCORE_SYNC_TEST_DB_B: %w", err)
+		return err
 	}
 	defer stB.Close()
 

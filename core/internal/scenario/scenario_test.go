@@ -523,6 +523,102 @@ func TestGiveOutputIsCapped(t *testing.T) {
 
 // quiet keeps the engine's own warnings out of the test output; every test
 // here asserts on behaviour, and two of them provoke a log line on purpose.
+// A changed file has to be asked for, because file_changed carries a hash and
+// never the bytes. The engine issues that read itself; before it did, the ask
+// was an operator-written rule and every way of getting it wrong was silent —
+// no rule, a rule matching only `created` against a save that reports
+// `modified`, or a rule created after the boot census had already fired.
+//
+// The op here is `existing`, which is the boot census: the case the rule engine
+// served worst, because the rule had to exist before the module started.
+func TestAChangedFileIsReadWithoutAnOperatorWritingARule(t *testing.T) {
+	_, bus, _ := newTestEngine(t)
+
+	sub := bus.Subscribe("module.notepadpp.read_request")
+	defer bus.Unsubscribe(sub)
+
+	bus.Publish(context.Background(), eventbus.Event{
+		ID: "1", Topic: "module.notepadpp.file_changed", Source: "notepadpp",
+		Payload: []byte(`{"path":"bot rules.txt","op":"existing","size":42,"hash":"abc"}`),
+	})
+
+	evt, ok := waitFor(t, sub, "module.notepadpp.read_request")
+	if !ok {
+		t.Fatal("no read_request was published; a note already on disk can never compile")
+	}
+	var got map[string]string
+	if err := json.Unmarshal(evt.Payload, &got); err != nil {
+		t.Fatalf("read_request payload: %v", err)
+	}
+	if got["path"] != "bot rules.txt" {
+		t.Errorf("path = %q, want %q — the module would read the wrong file", got["path"], "bot rules.txt")
+	}
+	if evt.Source != SourceName {
+		t.Errorf("source = %q, want %q", evt.Source, SourceName)
+	}
+}
+
+// A saved file reports `modified`, not `created`, whenever the editor rewrites
+// it — which Notepad++ does. That single fact is what made the old rule
+// (`op == created`) fail against a real editor while passing every test, so it
+// gets its own assertion rather than being folded into the case above.
+func TestASavedFileIsReadWhateverOpItReports(t *testing.T) {
+	_, bus, _ := newTestEngine(t)
+
+	sub := bus.Subscribe("module.notepadpp.read_request")
+	defer bus.Unsubscribe(sub)
+
+	for _, op := range []string{"created", "modified", "existing"} {
+		bus.Publish(context.Background(), eventbus.Event{
+			ID: "1", Topic: "module.notepadpp.file_changed", Source: "notepadpp",
+			Payload: []byte(`{"path":"note.txt","op":"` + op + `"}`),
+		})
+		if _, ok := waitFor(t, sub, "module.notepadpp.read_request"); !ok {
+			t.Errorf("op %q produced no read_request", op)
+		}
+	}
+}
+
+// A deleted file must not be read: the read fails, the module answers with an
+// error, and the round trip bought nothing. Asserting the negative is what
+// stops a "read everything" fix from becoming a wasted request per delete.
+func TestADeletedFileIsNotRead(t *testing.T) {
+	_, bus, _ := newTestEngine(t)
+
+	sub := bus.Subscribe("module.notepadpp.read_request")
+	defer bus.Unsubscribe(sub)
+
+	bus.Publish(context.Background(), eventbus.Event{
+		ID: "1", Topic: "module.notepadpp.file_changed", Source: "notepadpp",
+		Payload: []byte(`{"path":"gone.txt","op":"deleted"}`),
+	})
+
+	if _, ok := waitForBriefly(sub, "module.notepadpp.read_request"); ok {
+		t.Error("a deleted file was read back")
+	}
+}
+
+// The vault is the far end of the B1 transfer, so the note arrives there as a
+// copy. Reading it too would compile a second scenario with the same name from
+// a different source, and one typed message would then be captured twice and
+// appended to two files. This is the assertion that keeps that from being
+// re-introduced by someone generalising file_changed to "any folder module".
+func TestTheVaultCopyIsNotCompiledAsASecondScenario(t *testing.T) {
+	_, bus, _ := newTestEngine(t)
+
+	sub := bus.Subscribe("module.obsidian.read_request")
+	defer bus.Unsubscribe(sub)
+
+	bus.Publish(context.Background(), eventbus.Event{
+		ID: "1", Topic: "module.obsidian.note_changed", Source: "obsidian",
+		Payload: []byte(`{"path":"bot rules.txt","op":"created"}`),
+	})
+
+	if _, ok := waitForBriefly(sub, "module.obsidian.read_request"); ok {
+		t.Error("the vault copy was read back, which compiles the same note twice")
+	}
+}
+
 func quiet() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }

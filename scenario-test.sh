@@ -695,38 +695,24 @@ NEXUSCORE_SECRETS_FORCE_FILE=1 \
   if [ "$rup" != yes ]; then
     bad "the restarted Core never came up" "$(tail -5 "$WORK/restart.log")"
   else
-    # The census announces the note; one rule turns that into a read; the
-    # scenario engine compiles what comes back. Nobody has touched the file.
-    curl -s -m 10 -H "$AUTH" -X POST -H 'Content-Type: application/json' -d '{
-      "name":"scenario: a note already present is read at boot",
-      "topic":"module.notepadpp.file_changed","field":"op","equals":"existing",
-      "action":{"kind":"publish","topic":"module.notepadpp.read_request"}}' \
-      "$RBASE/api/v1/rules" >/dev/null
-
-    # Restart the module now that the rule exists.
+    # **Nothing is created here, and that is the check.**
     #
-    # The census is published inside the module's Start, which on a real
-    # deployment is *after* Core has loaded its rules from PostgreSQL — so the
-    # rule is already there and catches it. This harness runs on memstore, where
-    # nothing persists and a rule can only be created after Core is up, so the
-    # census always beats it. Without this the check was a race, and it passed
-    # twice before failing, which is the worst kind.
+    # The census announces the note; the scenario engine asks for the bytes
+    # itself and compiles what comes back. Nobody has touched the file, and
+    # nobody has written a rule.
     #
-    # Stop and start are polled rather than assumed: Stop tears down a watcher,
-    # a subscription and a spawned process, and a Start issued into the middle
-    # of that is refused with "already started" — a failure that would surface
-    # here as the scenario simply not loading.
-    curl -s -m 10 -H "$AUTH" -o /dev/null -X POST "$RBASE/api/v1/modules/notepadpp/stop"
-    for _ in $(seq 1 20); do
-      curl -s -m 2 -H "$AUTH" "$RBASE/api/v1/modules" | grep -q '"name":"notepadpp","status":"running"' || break
-      sleep 0.5
-    done
-    startbody="$(curl -s -m 10 -H "$AUTH" -X POST "$RBASE/api/v1/modules/notepadpp/start")"
-    restarted=no
-    for _ in $(seq 1 20); do
-      curl -s -m 2 -H "$AUTH" "$RBASE/api/v1/modules" | grep -q '"name":"notepadpp","status":"running"' && { restarted=yes; break; }
-      sleep 0.5
-    done
+    # This block used to create a rule (file_changed where op == existing ->
+    # read_request) and then stop and start the module, because the census is
+    # published inside the module's Start and a rule created against a running
+    # Core arrives minutes after the census it was meant to catch. That ordering
+    # was the check's own workaround for a trap the operator also had to
+    # step around by hand, twice, in MANUAL_TESTS §9.3a — and a harness that
+    # arranges the one ordering that works proves the feature under conditions
+    # nobody has in front of them.
+    #
+    # The engine is in-process and subscribed before any module starts, so
+    # there is no ordering left to arrange. If the rule and the restart ever
+    # come back here, this step has stopped testing the thing it is named for.
 
     reloaded=no
     for _ in $(seq 1 40); do
@@ -736,9 +722,10 @@ NEXUSCORE_SECRETS_FORCE_FILE=1 \
     if [ "$reloaded" != yes ]; then
       # Say which link of the chain broke, rather than only that the end of it
       # did. Each of these is a different bug in a different place.
-      why="the chain is: census -> rule -> read_request -> read_result -> compile"
+      why="the chain is: census -> the engine's own read_request -> read_result -> compile"
       [ "$down" != yes ] && why="the previous Core never stopped, so two notepadpp instances are watching one folder (kill \$! is unreliable on Windows — see step 6)"
-      [ "$restarted" != yes ] && why="the module did not come back after stop/start: $(echo "$startbody" | head -c 200)"
+      grep -q 'module.notepadpp.read_request' <(curl -s -m 5 -H "$AUTH" "$RBASE/api/v1/events?limit=100") \
+        || why="the census was announced but the engine never asked for the bytes — scenario.onFileChanged is the link that is gone"
       grep -q 'announcing .* op=existing' "$WORK/restart.log" || why="the module published no census — is NEXUSCORE_<ID>_ANNOUNCE_EXISTING set, and did the folder still have the note in it?"
       grep -q 'scenario: note did not compile' "$WORK/restart.log" && why="the note was read but did not compile: $(grep 'did not compile' "$WORK/restart.log" | tail -1)"
       bad "the restarted Core did not pick the note back up" \

@@ -234,12 +234,33 @@ func (s *server) Start(_ context.Context, _ *modulev1.StartRequest) (_ *modulev1
 	//     watch loop starts publishing, so a consumer sees what is already there
 	//     ahead of anything that changes afterwards, and on its own goroutine so
 	//     a large folder does not hold Start open. docs/ORDER_OF_WORK.md B3.
+	//
+	//     **It waits for the read subscription above to be live first**, and
+	//     that is not caution. A census is the one publish here that provokes an
+	//     immediate reply: Core's scenario engine answers each announced file by
+	//     asking this module to read it back, and it answers on the same
+	//     microsecond. The subscription taken out at 4b does not exist yet at
+	//     that point — SubscribeEvents returns as soon as the RPC is *sent* —
+	//     so those read requests reached nobody and a note already on disk was
+	//     never compiled. It looked exactly like the census not firing.
+	//
+	//     KB-11's readiness header is the fix and it already exists: Core sends
+	//     it after Subscribe returns, so a stream whose Header() has arrived is
+	//     a subscription that is registered. Waiting inside this goroutine and
+	//     not in Start is deliberate — Start stays as quick as it was, and a
+	//     Core that never sent the header would leave a census pending rather
+	//     than a module that will not start.
 	if s.announceExisting() {
 		if !s.run.enter() {
 			return nil, errors.New("notepadpp: stopping")
 		}
 		go func() {
 			defer s.run.leave()
+			if _, err := readStream.Header(); err != nil {
+				log.Printf("notepadpp: not announcing the folder's existing files: waiting for the %s subscription failed: %v",
+					topicReadRequest, err)
+				return
+			}
 			s.announceExistingFiles(runCtx, core, f)
 		}()
 	}

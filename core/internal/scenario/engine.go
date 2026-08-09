@@ -39,7 +39,9 @@ const RecordTypePrefix = "scenario."
 // instance — the point of KB-45 being fixed is that there can be two of them.
 const (
 	suffixMessageReceived = ".message_received"
+	suffixFileChanged     = ".file_changed"
 	suffixReadResult      = ".read_result"
+	suffixReadRequest     = ".read_request"
 	suffixSendRequest     = ".send_request"
 	suffixWriteRequest    = ".write_request"
 )
@@ -228,11 +230,110 @@ func (e *Engine) run() {
 
 func (e *Engine) dispatch(ctx context.Context, evt eventbus.Event) {
 	switch {
+	case strings.HasSuffix(evt.Topic, suffixFileChanged):
+		e.onFileChanged(ctx, evt)
 	case strings.HasSuffix(evt.Topic, suffixReadResult):
 		e.onReadResult(evt)
 	case strings.HasSuffix(evt.Topic, suffixMessageReceived):
 		e.onMessage(ctx, evt)
 	}
+}
+
+// fileChanged is the half of a folder module's file_changed this engine reads.
+// It carries a hash and a size and deliberately not the file's content, which
+// is why a read has to follow it at all.
+type fileChanged struct {
+	Path string `json:"path"`
+	Op   string `json:"op"`
+}
+
+// opDeleted is the one op that must not be answered with a read: the file is
+// gone, so the read fails and the module publishes a read_result carrying an
+// error, which onReadResult drops. Asking is a wasted round trip per delete.
+//
+// A scenario whose note is deleted goes on running — that is KB-53, and it is
+// unchanged here. Unloading it is a decision about what a deleted note means,
+// not a consequence of who issues the read.
+const opDeleted = "deleted"
+
+// onFileChanged asks the module that announced a change to read the file back.
+//
+// # Why this is Core's job and not a rule the operator writes
+//
+// A file_changed carries a hash, never content, so a note cannot be compiled
+// from it — something has to ask for the bytes. That ask used to be an operator
+// rule (`file_changed` where op == created → `read_request`), and every way of
+// getting it wrong was silent: no rule and the note was never seen; a rule
+// matching only `created` and a Notepad++ save that rewrites the file reports
+// `modified`; a note already on disk at boot is announced as `existing` and
+// needed a *second* rule; and because a rule is loaded from PostgreSQL before
+// modules start, creating that rule against a running Core missed the census by
+// minutes and looked like nothing happening at all. Four ways to end up with a
+// bot that does not answer and no error anywhere — MANUAL_TESTS §9.3a was three
+// screens of instructions for one of them.
+//
+// The engine is the thing that wants the bytes, so the engine asks. It is
+// in-process and running before any module starts, so there is no ordering to
+// get right and no rule to forget. Every op but a delete is read, because the
+// question "did this file become a scenario" has the same answer whether a
+// human created the file, saved over it, or left it there since last boot.
+//
+// # Why this cannot storm
+//
+// # Why only file_changed, and not note_changed
+//
+// This reads the Notepad++ template's topic and not the Obsidian template's,
+// which is the one asymmetry here and it is deliberate. The vault is the far
+// end of the B1 transfer: the same note arrives there as a copy, and reading it
+// too would compile a *second* scenario with the same name from a different
+// source. Both would then match every inbound message, so one typed message
+// would be captured twice and appended to two files. The folder is the door
+// scenarios come in by (docs/SCENARIO_SPEC.md §1); the vault is where they end
+// up. A vault that should also host scenarios can still have the rule the
+// operator used to need.
+//
+// One read per announced change, and a folder module announces a change once —
+// its own writes are suppressed by the write guard (folderkit), so the capture
+// append this engine makes does not come back as a change to be read again. A
+// read_result produces no file_changed, so nothing here feeds itself.
+//
+// ponytail: no de-duplication by hash. A boot census over a folder of N files
+// is N reads, which is the cost NEXUSCORE_<ID>_ANNOUNCE_EXISTING already
+// carries and the reason it is off by default. If a folder ever gets big
+// enough for that to hurt, remember the last hash compiled per source and skip
+// the read when it has not moved.
+func (e *Engine) onFileChanged(ctx context.Context, evt eventbus.Event) {
+	var fc fileChanged
+	if err := json.Unmarshal(evt.Payload, &fc); err != nil {
+		return // not a file_changed shape; not ours to complain about
+	}
+	if fc.Path == "" || fc.Op == opDeleted {
+		return
+	}
+	moduleID := topicModuleID(evt.Topic)
+	if moduleID == "" {
+		return
+	}
+	payload, err := json.Marshal(map[string]string{"path": fc.Path})
+	if err != nil {
+		return
+	}
+	out := eventbus.Event{
+		ID:        newEventID(),
+		Topic:     "module." + moduleID + suffixReadRequest,
+		Source:    SourceName,
+		Payload:   payload,
+		CreatedAt: time.Now().UTC(),
+	}
+	e.bus.Publish(ctx, out)
+	if e.events != nil {
+		if err := e.events.SaveEvent(ctx, out); err != nil {
+			e.logger.Error("scenario: asked for a file but failed to persist the request",
+				"module", moduleID, "path", fc.Path, "event", out.ID, "error", err)
+		}
+	}
+	e.logger.Debug("scenario: asked to read a changed file",
+		"module", moduleID, "path", fc.Path, "op", fc.Op)
 }
 
 // readResult is the half of a folder module's read_result this engine reads.

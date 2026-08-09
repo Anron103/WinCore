@@ -525,7 +525,13 @@ go run nexuscore/core/cmd/synccheck -core /tmp/nexuscore
 
 **The two-node half** runs when `NEXUSCORE_SYNC_TEST_DB_A` and
 `NEXUSCORE_SYNC_TEST_DB_B` are set to two separate PostgreSQL 15+ databases,
-both migrated and both `wal_level = logical`. It starts **two real Core
+both migrated and both `wal_level = logical`. **Set but unreachable is a `SKIP`,
+not a `FAIL`** — a variable left pointing at a container MANUAL_TESTS §6 has
+already deleted is a stale pointer, and reporting it as a replication defect
+cost an hour and a bug number ([KB-60](KNOWN_BUGS.md#kb-60)) the first time. A
+database that answers and then misbehaves still fails; the discrimination is a
+dial failure (`*net.OpError`), not a substring of the message, because
+connection-refused is worded differently on Windows and Linux. It starts **two real Core
 processes**, one against each — node A running `discord,obsidian`, node B
 running `discord,telegram`, so they share one module and each has one the other
 does not — lets them build their own publications and subscriptions, and then
