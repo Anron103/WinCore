@@ -222,7 +222,7 @@ is open.
 ### Step 9 — Full suite, from the repository root
 
 ```bash
-cd <repo root> && ./autotest.sh
+cd "$(git rev-parse --show-toplevel)" && ./autotest.sh
 ```
 
 20 steps. Not the one you touched — the whole thing. Fixes in this codebase
@@ -300,9 +300,10 @@ Each has one harness that asserts the whole contract: health before start,
 secret scope, clean failure, clean stop, no self-echo.
 
 ```bash
-go build -o /tmp/mod-<name> nexuscore/modules/<name>
-go build -o /tmp/<name>check nexuscore/core/cmd/<name>check
-/tmp/<name>check -<name> /tmp/mod-<name>
+name=discord          # or notepadpp, obsidian, telegram, ai, ping
+go build -o "/tmp/mod-$name" "nexuscore/modules/$name"
+go build -o "/tmp/${name}check" "nexuscore/core/cmd/${name}check"
+"/tmp/${name}check" "-$name" "/tmp/mod-$name"
 ```
 
 Six modules, six harnesses. A module change that does not run its harness is

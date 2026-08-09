@@ -1661,6 +1661,34 @@ Neither is wrong. `refused` is the one worth watching live — it is the answer 
 takes its exported variables with it, which is the advantage of keeping the Core
 in its own shell: there is nothing for §5 or §9 to inherit.
 
+**Then delete what §8 stored, in BASH-B.** This is not tidiness. Everything above
+lives in the *database*, so it survives the Ctrl+C and loads again in **§9**,
+which uses the same one — and §8.2's heartbeat schedule keeps firing there once a
+minute into a rule whose payload has no `content`, so §9's Core log fills with
+
+```
+notepadpp: dropping event …: write request: content is required
+```
+
+one line per surviving rule per minute, for as long as §9 runs. The events are
+refused correctly ([KB-49](KNOWN_BUGS.md#kb-49) working); the cost is that §9's
+log — the only place §9 reports anything — becomes unreadable. Running §8.1 or
+§8.2 twice leaves *duplicate* rules, and the flood multiplies with them.
+
+```bash
+# BASH-B
+psql -d "$NEXUSCORE_DATABASE_URL" -c "
+DELETE FROM rules     WHERE name IN ('github opened -> notepadpp', 'heartbeat -> notepadpp');
+DELETE FROM schedules WHERE name = 'heartbeat';
+DELETE FROM workflows WHERE name = 'note then announce';"
+
+psql -d "$NEXUSCORE_DATABASE_URL" -c 'SELECT count(*) AS rules FROM rules;
+                                      SELECT count(*) AS schedules FROM schedules;'
+```
+
+Both counts should be `0` before you start §9. Workflow *runs* are left alone —
+a run is a record of something that happened, and §7 reads them.
+
 ---
 
 ## 9 — The scenario, for real (B6)
@@ -1681,7 +1709,11 @@ harness that sent the message as the bot would be exercising a path the design
 switches off. Somebody has to type.
 
 **Prerequisites:** §1 green, §4 green (both bots live), and a Windows host with
-Notepad++ and Obsidian installed. Nothing from §5 or §8 still listening on 8080.
+Notepad++ and Obsidian installed. Nothing from §5 or §8 still listening on 8080,
+**and nothing §8 stored still in the database** — §8's teardown deletes it, and
+if you skipped that, do it now. §8 and §9 share one PostgreSQL, so a rule or a
+schedule left behind runs here too, and the first thing you will notice is §9's
+log scrolling with events you did not cause.
 
 ### 9.1 Preflight
 
@@ -1758,7 +1790,7 @@ go build -o "bin/nexuscore$EXE" ./core/cmd/nexuscore
 export NEXUSCORE_ADMIN_TOKEN='b6-token'
 export NEXUSCORE_WEBHOOK_SECRET='b6-secret'
 export NEXUSCORE_SECRETS_KEY="$(cat ~/.nexuscore-b6-key)"   # generated once, above
-export NEXUSCORE_DATABASE_URL='postgres://…'
+export NEXUSCORE_DATABASE_URL='postgres://nexuscore:nexuscore-dev@127.0.0.1:5432/nexuscore?sslmode=disable'
 export NEXUSCORE_RULES_ENABLED=true
 export NEXUSCORE_SCENARIO_ENABLED=true
 export NEXUSCORE_MODULES='notepadpp,obsidian,discord,telegram'
@@ -1771,10 +1803,40 @@ export NEXUSCORE_OBSIDIAN_VAULT_PATH="$HOME/ObsidianVault"
 "./bin/nexuscore$EXE"
 ```
 
-**The bot tokens go in the secrets store, not the environment** — under
-`discord.bot_token` and `telegram.bot_token` ([SETUP.md](SETUP.md) §4). §4's
-harness variables are for the harnesses; a module reads its own credential from
-secrets and fails to start without it.
+**Expect `discord` and `telegram` to fail to start on this first run**, with
+
+```
+discord:  open gateway (…): websocket: close 4004: Authentication failed.
+telegram: secret "telegram.bot_token" is not set; store the bot token in Core
+          (PUT /api/v1/secrets/telegram.bot_token) before starting this module
+```
+
+That is not a defect and it is not §4 having lied to you. **The bot tokens go in
+the secrets store, not the environment** ([SETUP.md](SETUP.md) §4). §4's
+`NEXUSCORE_*_BOT_TOKEN` variables are read by the *harnesses*; a module under
+Core reads its own credential from the secrets store and cannot see them. So the
+same token has to be put in a second place, once, against the Core that is now
+running — and it can only be done now, because storing a secret is an API call:
+
+```bash
+# BASH-B, with Core up. read -rs keeps the token out of your shell history.
+read -rs -p 'Discord bot token: '  D; echo
+read -rs -p 'Telegram bot token: ' T; echo
+curl -s -X PUT -H "$AUTH" -H 'Content-Type: application/json' \
+     -d "{\"value\":\"${D:?nothing was typed}\"}" "$B/api/v1/secrets/discord.bot_token"
+curl -s -X PUT -H "$AUTH" -H 'Content-Type: application/json' \
+     -d "{\"value\":\"${T:?nothing was typed}\"}" "$B/api/v1/secrets/telegram.bot_token"
+
+curl -s -H "$AUTH" "$B/api/v1/secrets"                 # keys only, never values
+curl -s -X POST -H "$AUTH" "$B/api/v1/modules/discord/start"
+curl -s -X POST -H "$AUTH" "$B/api/v1/modules/telegram/start"
+curl -s -H "$AUTH" "$B/api/v1/modules"                 # both now "running"
+```
+
+No restart is needed: `POST /api/v1/modules/{name}/start` retries a module that
+failed, which is what that route is for. **A `4004` after storing the token means
+the token is wrong**, not missing — Discord distinguishes the two and §4's
+harness would have passed with a different one, since it reads the environment.
 
 ### 9.3 The two transfer rules
 
@@ -1790,6 +1852,40 @@ curl -s -H "$AUTH" -X POST -H 'Content-Type: application/json' -d '{
   "action":{"kind":"publish","topic":"module.obsidian.write_request"}}' "$B/api/v1/rules"
 ```
 
+### 9.3a Watching it, without the dashboard
+
+§9 has no browser in it, and every check below otherwise asks you to look at
+Notepad++, Obsidian or Discord. **Open a fourth terminal and watch the bus
+instead** — this is the dashboard's event panel, in a shell, and it is the one
+view that shows the whole chain rather than its endpoints:
+
+```bash
+# BASH-D
+export B='http://localhost:8080' AUTH='Authorization: Bearer b6-token'
+curl -sN -H "$AUTH" "$B/api/v1/events/stream"
+```
+
+It prints `: ok` immediately — that is the stream opening, and a Core that
+prints nothing there is not connected ([KB-54](KNOWN_BUGS.md#kb-54)). Then one
+`data:` line per event as it happens. For only the topics B6 is about:
+
+```bash
+# BASH-D
+curl -sN -H "$AUTH" "$B/api/v1/events/stream" \
+  | grep --line-buffered -o '"topic":"[^"]*"' | uniq
+```
+
+`--line-buffered` matters: without it `grep` holds its output in a 4 KiB buffer
+and the stream looks dead for minutes at a time.
+
+**The chain B6 is testing, in the order it should appear.** Saving the note
+produces `module.notepadpp.file_changed`; rule 1 turns that into
+`module.notepadpp.read_request`; the module answers `module.notepadpp.read_result`;
+rule 2 turns *that* into `module.obsidian.write_request`, and the scenario engine
+reads the same `read_result` to load the scenario. Five topics, one save. Seeing
+which one is missing is the difference between "B6 does not work" and a named
+failure — and none of it is visible in the folders.
+
 ### 9.4 The note, and the human step
 
 Save this in the Notepad++ folder as `bot rules.txt`:
@@ -1804,16 +1900,30 @@ require "quote"
 store "quotes"
 ```
 
-Then check, in this order:
+Then check, in this order. Steps 1 and 5 are commands — run them from BASH-B:
 
-1. `curl -s -H "$AUTH" "$B/api/v1/scenarios"` lists it, sourced
-   `notepadpp:bot rules.txt`.
+```bash
+# BASH-B — step 1: the scenario loaded, sourced from the note
+curl -s -H "$AUTH" "$B/api/v1/scenarios"
+```
+
+1. That lists the scenario, with `"source":"notepadpp:bot rules.txt"`. An empty
+   `[]` means the chain in §9.3a stopped somewhere; the stream says where.
 2. The same note appears in the Obsidian vault — that is B1's transfer.
 3. **Type `foo` in the Discord channel.** The bot answers `bar`.
 4. Type something containing `quote`. The note in Notepad++ gains a line:
    `  { …what you typed… }`. That is B5.
-5. `curl -s -H "$AUTH" "$B/api/v1/scenarios/stats"` shows the replies and
-   captures counted.
+
+```bash
+# BASH-B — step 5: the replies and captures, counted
+curl -s -H "$AUTH" "$B/api/v1/scenarios/stats"
+```
+
+**Do not paste steps 1–4 as a block.** They are prose, and the backticks in a
+rendered list are markdown, not shell — pasted into bash, a backtick is command
+substitution, so the line runs the `curl` and then tries to execute its output
+as a command (`bash: []: command not found`). The two fenced blocks above are
+the runnable halves; that is the only reason they are fenced separately.
 
 **Expect the note to grow.** B5 appends every capture back into it, one `{ … }`
 line per matched message. That is the feature, not a leak.
@@ -1854,13 +1964,16 @@ never need to delete one by hand.
 | 6 | 2026-08-07 | Windows, Git Bash, Docker Desktop, postgres:16 | **BLOCKED at setup, no replication observed.** The offline half passed — all four refusals (`decision`, `refuses-role`, `refuses-store`, `refuses-peer`). The live half failed with `database A: module_records has no sync_scope column`, because §6 had been rewritten back to a pre-[KB-44](KNOWN_BUGS.md#kb-44) form whose host `psql … -f` applied no migrations at all. [KB-55](KNOWN_BUGS.md#kb-55). The section has been restored; **replication itself is still unobserved** and §6 needs a rerun. |
 | 8 | 2026-08-07 | Windows, Git Bash, PostgreSQL | **PARTIAL — four document defects, no Core defect.** 8.1: the rule was created over the API and listed back; the webhook was refused `{"error":"unauthorized"}` because the section's `curl` omitted the admin token that [KB-12](KNOWN_BUGS.md#kb-12) requires, so *the rule was never seen to fire*. 8.2: the Core booted with `schedules=0` — the `INSERT` had gone into an interactive `psql` ([KB-55](KNOWN_BUGS.md#kb-55)), so nothing was scheduled. 8.3: same cause. 8.4: the documented workflow body names a `topic` per step where the API wants `module_id`+`action`, so it was refused and nothing was created — [KB-56](KNOWN_BUGS.md#kb-56). All four are fixed, and 8.1 and 8.4 have since been **replayed against a real Core**: the rule fires on a signed webhook (`budget` reads `actions:1`) and the workflow runs to `done` with both request topics published. **8.2 and 8.3 still need PostgreSQL and a rerun**; nothing has yet observed a schedule firing or a task row. |
 
+| 9 | 2026-08-08 | Windows, Git Bash, PostgreSQL, live bots | **BLOCKED, no scenario reached.** Core, Notepad++ and Obsidian all started and claimed their folders. `discord` and `telegram` did not: §9.2 never said to put the bot tokens in the *secrets store*, so one was missing and one was stale — [KB-59](KNOWN_BUGS.md#kb-59). §8's rules, schedule and workflow were still in the shared database and filled the log with three correctly-refused writes a minute, which is the only output §9 has. §9.4's two check commands were inline in prose and ran as command substitution when pasted. All three fixed, plus a new §9.3a for watching the run from a terminal; **the human step has still never been reached** and §9 needs a full rerun. |
+
 **Five of the nine have passed.** §1, §2 and §3 were run on 2026-07-31 and
 2026-08-02 (see the *Verified by* column in [KNOWN_BUGS.md](KNOWN_BUGS.md) for
 KB-16, KB-32 and KB-7), and §4 and §5 are green above. **§6 and §8 have been
 attempted and not completed** — both were stopped by defects in this file rather
 than in Core, both are fixed, and neither has observed the thing it exists to
 observe: no row has been seen to replicate, and no stored rule or schedule has
-been seen to fire against a running Core. §7 and §9 have never been run.
+been seen to fire against a running Core. **§9 has now been attempted and was
+blocked before its first check**; §7 has never been run at all.
 
 **Three sections' worth of failure came from two document defects.** That is the
 argument for rerunning §6 and §8 before trusting either — a section that fails

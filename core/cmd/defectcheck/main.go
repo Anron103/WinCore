@@ -34,6 +34,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -90,6 +91,7 @@ func main() {
 		{"KB-6", "FIXED", "an open SSE stream can be ended for shutdown", checkStreamsCloseable},
 		{"KB-54", "FIXED", "the SSE stream opens its body before any event exists", checkStreamOpensBeforeAnyEvent},
 		{"KB-56", "FIXED", "every rule and workflow body in the docs is one the API accepts", checkDocumentedBodiesAccepted},
+		{"KB-58", "FIXED", "every documented command block parses and holds no placeholder", checkDocumentedCommandsAreRunnable},
 		{"KB-13", "FIXED", "the start route uses a process-lifetime context", checkStartRouteContext},
 		{"KB-3", "FIXED", "an unhealthy module is reported as unhealthy", checkHealthPolling},
 		{"KB-1", "FIXED", "a rule can be created over HTTP and fires immediately", checkRulesAPI},
@@ -802,6 +804,142 @@ func checkDocumentedBodiesAccepted() error {
 			"has stopped matching and this check is no longer checking anything", posted)
 	}
 	return nil
+}
+
+// ------------------------------------------------------------------ KB-58
+
+// runnableDocs are the documents whose command blocks a reader is told to run.
+//
+// KNOWN_BUGS.md and FIXED_BUGS.md are deliberately absent. They are the
+// register, and their fenced blocks are evidence — a three-line excerpt of a
+// harness, a transcript with the middle elided. Those are supposed not to run.
+var runnableDocs = []string{
+	"docs/MANUAL_TESTS.md", "docs/SETUP.md", "docs/OPERATIONS.md",
+	"docs/TESTING.md", "docs/ORDER_OF_WORK.md", "docs/FIXING.md",
+}
+
+// quotedPlaceholders are placeholders that a shell parses happily, so only
+// reading them catches them. Each entry has to be *impossible* in a working
+// command rather than merely suspicious: a check that fires on correct input is
+// a warning people learn to scroll past, which is KB-57's whole lesson.
+//
+// Unquoted placeholders — `<repo root>`, `<name>`, `<id>` — are not listed,
+// because bash itself catches those and does it better than any word list: they
+// are a syntax error, and a redirect or a heredoc is not.
+var quotedPlaceholders = []struct{ text, why string }{
+	{"…", "a typographic ellipsis, which is never valid in a command. Pasted verbatim it " +
+		"became a hostname (`lookup …: no such host`) and an admin token that 401s every request"},
+	{"/c/Users/you", "someone else's home directory; $HOME is correct when pasted"},
+	{"<bot token>", "a placeholder credential, stored as the literal string"},
+	{"<api key>", "a placeholder credential, stored as the literal string"},
+}
+
+// checkDocumentedCommandsAreRunnable: a command block a reader is told to paste
+// must be one that works when pasted.
+//
+// Four defects in four sections were this one shape — `<id>` in §8.4,
+// `/c/Users/you` in §9.1, `postgres://…` in §9.2, `<bot token>` in SETUP.md §6
+// — and the third was walked past while the second was being fixed eight lines
+// below it. Four fixes and no check is how a class survives being fixed.
+//
+// Two oracles, because there are two ways to write one:
+//
+//   - `bash -n` parses every block. An unquoted placeholder is a syntax error,
+//     and this needs no word list and cannot be fooled by a redirect.
+//   - a short list of strings that parse fine but cannot work, for the ones
+//     inside quotes — where the shell has no opinion and only a reader does.
+func checkDocumentedCommandsAreRunnable() error {
+	bash, bashErr := exec.LookPath("bash")
+	if bashErr != nil {
+		notChecked = append(notChecked, struct{ ref, why string }{"KB-58",
+			"the shell-parse half needs bash on PATH; the string half ran. autotest.sh is a bash " +
+				"script, so a suite run always parses them"})
+	}
+	blocks := 0
+	for _, doc := range runnableDocs {
+		src, err := os.ReadFile(repoFile(doc))
+		if err != nil {
+			return fmt.Errorf("read %s: %w", doc, err)
+		}
+		for _, b := range bashBlocks(string(src)) {
+			blocks++
+			for _, p := range quotedPlaceholders {
+				for i, line := range strings.Split(b.body, "\n") {
+					// A comment is prose that happens to live in a fence, and
+					// "# …and the rest" is a legitimate thing to write at the
+					// end of a working command.
+					if strings.Contains(stripComment(line), p.text) {
+						return fmt.Errorf("%s:%d is a command a reader is told to paste and it contains %q — %s:\n             %s",
+							doc, b.line+1+i, p.text, p.why, strings.TrimSpace(line))
+					}
+				}
+			}
+			if bashErr != nil {
+				continue
+			}
+			cmd := exec.Command(bash, "-n")
+			cmd.Stdin = strings.NewReader(b.body)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				return fmt.Errorf("%s:%d is a command block that does not parse, so it cannot work when "+
+					"pasted (an unquoted <placeholder> reads as a redirect):\n             %s",
+					doc, b.line, strings.TrimSpace(string(out)))
+			}
+		}
+	}
+	if blocks < 20 {
+		return fmt.Errorf("only %d command blocks were found across %d documents; the extraction has "+
+			"stopped matching and this check is no longer checking anything", blocks, len(runnableDocs))
+	}
+	return nil
+}
+
+// stripComment removes a shell comment from a line, respecting quotes — a "#"
+// inside '...' or "..." is data, not a comment, and a URL fragment or a colour
+// literal would otherwise truncate the line being examined.
+func stripComment(line string) string {
+	var qs, qd bool
+	for i, r := range line {
+		switch {
+		case r == '\'' && !qd:
+			qs = !qs
+		case r == '"' && !qs:
+			qd = !qd
+		case r == '#' && !qs && !qd:
+			return line[:i]
+		}
+	}
+	return line
+}
+
+// bashBlocks returns every ```bash fence in a markdown document, with the line
+// the fence opened on. A leading "> " is stripped: several of these blocks live
+// inside blockquotes, and the quote marker is markdown, not shell.
+func bashBlocks(text string) []struct {
+	body string
+	line int
+} {
+	var out []struct {
+		body string
+		line int
+	}
+	var buf []string
+	open, start := false, 0
+	for n, raw := range strings.Split(text, "\n") {
+		line := strings.TrimPrefix(strings.TrimPrefix(raw, ">"), " ")
+		switch {
+		case !open && strings.TrimSpace(line) == "```bash":
+			open, start, buf = true, n+1, nil
+		case open && strings.TrimSpace(line) == "```":
+			out = append(out, struct {
+				body string
+				line int
+			}{strings.Join(buf, "\n"), start})
+			open = false
+		case open:
+			buf = append(buf, line)
+		}
+	}
+	return out
 }
 
 // ------------------------------------------------------------------ KB-13

@@ -133,11 +133,15 @@ process behind.
 To also exercise the real Gateway, set a bot token before running:
 
 ```bash
-export NEXUSCORE_DISCORD_BOT_TOKEN='<bot token>'
-# optional: also send one real message and confirm the module stays connected
-export NEXUSCORE_DISCORD_TEST_CHANNEL_ID='<channel id>'
+. scripts/manual/credentials.sh   # the one place these are typed; it prints what it set
 ./autotest.sh
 ```
+
+`credentials.sh` reads `deploy/credentials.env` and exports
+`NEXUSCORE_DISCORD_BOT_TOKEN` (and, to also send one real message and confirm
+the module stays connected, `NEXUSCORE_DISCORD_TEST_CHANNEL_ID`). Setting them
+by hand works too; sourcing the script is how they stay out of your shell
+history and out of this file. `MANUAL_TESTS.md` §4.1 is the long version.
 
 Without those variables the live part self-skips, exactly like the pgstore test
 does without `NEXUSCORE_DATABASE_URL`. See `modules/discord/README.md` for the
@@ -199,11 +203,13 @@ Core's real event bus:
 To also run one completion against a real provider, set all three:
 
 ```bash
-export NEXUSCORE_AI_TEST_BASE_URL='https://api.example.com/v1'
-export NEXUSCORE_AI_TEST_MODEL='<model name>'
-export NEXUSCORE_AI_TEST_API_KEY='<api key>'
+. scripts/manual/credentials.sh   # the one place these are typed
 ./autotest.sh
 ```
+
+The three it exports are `NEXUSCORE_AI_TEST_BASE_URL`, `NEXUSCORE_AI_TEST_MODEL`
+and `NEXUSCORE_AI_TEST_API_KEY` — a local Ollama at
+`http://localhost:11434/v1` is the cheapest way to satisfy them.
 
 Without them the live part self-skips. See `modules/ai/README.md` for the event
 payload shapes and how to run the module under Core.

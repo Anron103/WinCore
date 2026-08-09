@@ -318,9 +318,25 @@ Then the two transfer rules (docs/ORDER_OF_WORK.md B1), the note from
 SCENARIO_SPEC §3 saved in the Notepad++ folder, and — the part no script does —
 type `foo` in your Discord channel. The bot should say `bar`.
 
-Store the bot tokens in the secrets store under `<module id>.bot_token`
-(SETUP.md §4), not in the environment. The environment is where *this* script
-reads them from because the harnesses do; a module reads its own from secrets.
+THE ONE THING ABOVE THAT IS NOT CHECKED, AND THE MOST LIKELY WAY B6 STOPS:
+the bot tokens must be in the **secrets store**, under discord.bot_token and
+telegram.bot_token. This script validated the tokens in your *environment*,
+because that is where the §4 harnesses read them from — a module under Core
+reads its own from the secrets store and cannot see the environment at all.
+They are two different places and they can hold two different values, so a
+PASS above does not mean the modules will start. Storing a secret is an API
+call, so it can only be done once Core is up:
+
+  read -rs -p 'Discord bot token: ' D; echo
+  curl -s -X PUT -H "Authorization: Bearer \$NEXUSCORE_ADMIN_TOKEN" \\
+       -H 'Content-Type: application/json' -d "{\\"value\\":\\"\$D\\"}" \\
+       http://localhost:8080/api/v1/secrets/discord.bot_token
+  curl -s -X POST -H "Authorization: Bearer \$NEXUSCORE_ADMIN_TOKEN" \\
+       http://localhost:8080/api/v1/modules/discord/start
+
+MANUAL_TESTS.md §9.2 is this with both modules and the expected output.
+An unstored token is 'secret "…" is not set' at Start; a wrong one is
+websocket close 4004. Neither is a defect in Core.
 NEXT
 else
   echo "== b6_preflight: $pass passed, $fail failed =="

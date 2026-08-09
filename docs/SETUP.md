@@ -442,9 +442,10 @@ reads it over gRPC at `Start`; it is never read from an environment variable, a
 config file, or a command-line argument:
 
 ```bash
+read -rs -p 'Discord bot token: ' TOKEN; echo    # not in your shell history
 curl -X PUT "$U/api/v1/secrets/discord.bot_token" \
   -H "$AUTH" -H 'Content-Type: application/json' \
-  -d '{"value":"<bot token>"}'          # -> 204
+  -d "{\"value\":\"${TOKEN:?nothing was typed}\"}"          # -> 204
 ```
 
 **6.4 Register the module and restart Core.** The module list is read at boot,
@@ -488,9 +489,10 @@ Telegram only delivers commands and replies, which is the single most common
 **7.3 Store the token** under exactly `telegram.bot_token`:
 
 ```bash
+read -rs -p 'Telegram bot token: ' TOKEN; echo
 curl -X PUT "$U/api/v1/secrets/telegram.bot_token" \
   -H "$AUTH" -H 'Content-Type: application/json' \
-  -d '{"value":"<bot token>"}'
+  -d "{\"value\":\"${TOKEN:?nothing was typed}\"}"
 ```
 
 **7.4 Register and restart:**
@@ -583,8 +585,9 @@ API, so it works against OpenAI, a local Ollama/llama.cpp server, or anything
 else with that shape.
 
 ```bash
+read -rs -p 'AI api key: ' KEY; echo
 curl -X PUT "$U/api/v1/secrets/ai.api_key" \
-  -H "$AUTH" -H 'Content-Type: application/json' -d '{"value":"<api key>"}'
+  -H "$AUTH" -H 'Content-Type: application/json' -d "{\"value\":\"${KEY:?nothing was typed}\"}"
 
 export NEXUSCORE_MODULES="ai"
 export NEXUSCORE_MODULE_AI_COMMAND=./bin/ai
@@ -644,9 +647,12 @@ deployment looks like:
 #!/usr/bin/env bash
 set -eu
 
-export NEXUSCORE_ADMIN_TOKEN="…"          # from your password manager
-export NEXUSCORE_WEBHOOK_SECRET="…"
-export NEXUSCORE_SECRETS_KEY="…"          # only if there is no OS keyring
+# The three below are the only lines you must replace. ${VAR:?} makes the shell
+# refuse to run with them unset, rather than starting a Core whose admin token
+# is the literal placeholder — which boots cleanly and 401s every request.
+export NEXUSCORE_ADMIN_TOKEN="${NEXUSCORE_ADMIN_TOKEN:?put your token here, or export it first}"
+export NEXUSCORE_WEBHOOK_SECRET="${NEXUSCORE_WEBHOOK_SECRET:?put your webhook secret here}"
+export NEXUSCORE_SECRETS_KEY="${NEXUSCORE_SECRETS_KEY-}"   # only if there is no OS keyring
 export NEXUSCORE_LISTEN_ADDR="127.0.0.1:8080"
 export NEXUSCORE_CORS_ORIGINS="http://localhost:5173"
 
@@ -711,10 +717,12 @@ replaced by `_`, so `tg-alerts` reads `NEXUSCORE_MODULE_TG_ALERTS_COMMAND`.
 **13.2 Store one token per instance,** under that instance's own prefix:
 
 ```bash
+read -rs -p 'tg-alerts bot token: ' A; echo
 curl -X PUT "$U/api/v1/secrets/tg-alerts.bot_token" \
-  -H "$AUTH" -H 'Content-Type: application/json' -d '{"value":"<first bot token>"}'
+  -H "$AUTH" -H 'Content-Type: application/json' -d "{\"value\":\"${A:?nothing was typed}\"}"
+read -rs -p 'tg-support bot token: ' S; echo
 curl -X PUT "$U/api/v1/secrets/tg-support.bot_token" \
-  -H "$AUTH" -H 'Content-Type: application/json' -d '{"value":"<second bot token>"}'
+  -H "$AUTH" -H 'Content-Type: application/json' -d "{\"value\":\"${S:?nothing was typed}\"}"
 ```
 
 Not `telegram.bot_token`. Each instance reads `<its own id>.bot_token` and Core

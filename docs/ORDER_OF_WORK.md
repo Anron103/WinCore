@@ -66,8 +66,8 @@ Everything here works on a fresh clone with no accounts, no database and no
 network. If any of it fails, stop — the problem is not your configuration.
 
 ```bash
-cd <repo root>                       # always; defectcheck refuses elsewhere
-./autotest.sh                        # 20 steps, ending in scenario-test.sh
+cd "$(git rev-parse --show-toplevel)"   # always; defectcheck refuses elsewhere
+./autotest.sh                           # 20 steps, ending in scenario-test.sh
 ```
 
 What that proves, and what it does not, is [TESTING.md](TESTING.md).

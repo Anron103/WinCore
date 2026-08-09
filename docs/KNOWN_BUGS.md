@@ -10,7 +10,7 @@ still has a regression check in `core/cmd/defectcheck`, and each still carries
 the reasoning a future change needs in order not to undo it. They moved so that
 this file answers one question only: *what is broken right now.*
 
-**The index below stays complete.** All 57 entries are listed, fixed and live
+**The index below stays complete.** All 59 entries are listed, fixed and live
 alike, and the last column says which file holds the body. Source comments
 across the tree cite `docs/KNOWN_BUGS.md KB-N`; every one of those still lands
 here and is forwarded from this table, so nothing was orphaned by the split.
@@ -45,7 +45,7 @@ non-fix next to it:
 
 Ordered by how much they block the system doing what it was built for.
 
-## Index — all 57, fixed and live
+## Index — all 59, fixed and live
 
 | Ref | What | Status | Verified by | Body |
 | --- | --- | --- | --- | --- |
@@ -106,6 +106,8 @@ Ordered by how much they block the system doing what it was built for.
 | [KB-55](#kb-55) | KB-44's fix to §6 was lost in a rewrite, and the `psql` form it warned about still ran §8 and §9 | **FIXED** (docs) | manual: §6, §8.2, §8.3 — Windows, Git Bash, psql 16.14, 2026-08-07 | here |
 | [KB-56](#kb-56) | §8.4's documented workflow body was one the API refuses, and nothing checked any documented body | **FIXED** | `defectcheck`, manual: §8.4 — Windows, 2026-08-07 | here |
 | [KB-57](#kb-57) | §9's preflight failed a working Discord bot, and told you to paste a folder path with someone else's username in it | **FIXED** | manual: §9.1 — Windows, live bot, 2026-08-07 | here |
+| [KB-58](#kb-58) | Eight command blocks across five documents could not work when pasted | **FIXED** | `defectcheck` (`bash -n` over all 98 blocks), manual: §9.2 — Windows, 2026-08-08 | here |
+| [KB-59](#kb-59) | §9 never stored the tokens its modules read, §8's leftovers flooded its only output, and its checks were unrunnable | **FIXED** (docs) | manual: §9.2–§9.4 — Windows, live Core, 2026-08-08; the fixed blocks replayed against a real Core | here |
 
 ## The live worklist
 
@@ -1823,6 +1825,175 @@ more unexplained failure to start.
 leaving it pointed at `flags`. A warning that fires on every correctly
 configured small bot is noise that trains the reader to skip the output, and the
 next real failure scrolls past inside it.
+
+**Amended by [KB-58](#kb-58).** This entry originally closed by arguing that the
+placeholder half needed no check, because `<name>` cannot be told from a shell
+redirect without parsing the shell. That is true and was the wrong conclusion:
+the answer was to parse the shell. The very next run of §9 hit a third instance.
+
+---
+
+## KB-58
+### Eight command blocks could not work when pasted, and one of them was walked past while its neighbour was being fixed
+
+**Status: FIXED**, and the entry is really about the check.
+
+**Symptom.** §9.2, from BASH-C, following the section exactly:
+
+```console
+$ "./bin/nexuscore$EXE"
+level=ERROR msg="nexuscore: fatal" error="connecting to NEXUSCORE_DATABASE_URL
+  (did you run deploy/migrations/0001_init.sql against it first?):
+   pgstore: ping: dial tcp: lookup …: no such host"
+```
+
+`lookup …` — the hostname is a typographic ellipsis, because the block said
+`export NEXUSCORE_DATABASE_URL='postgres://…'` and it was pasted, which is what
+a command block is for. The error is exactly right and reads like a network
+fault.
+
+**Why this is one entry and not eight.** It is one shape: *a command block
+containing something no shell can use*. It had already been found twice in the
+same week — `<id>` in §8.4 ([KB-56](#kb-56)) and `/c/Users/you` in §9.1
+([KB-57](#kb-57)) — and both times it was fixed where it was found. This third
+instance was **eight lines above two lines that were being edited to fix the
+second**, and was not seen, because reading is how it was being looked for.
+
+The sweep that followed found five more: `<bot token>` and `<api key>` in
+`SETUP.md` §6, §7, §9 and §13 — each stored as a *literal string* in the secrets
+store, so the module starts, the provider rejects the credential, and the
+operator debugs a token they believe they set — plus `cd <repo root>` in
+`FIXING.md` §9 and `ORDER_OF_WORK.md`, and `/tmp/mod-<name>` in `FIXING.md`.
+Eight blocks, five documents, one shape.
+
+**The fix.** Every one replaced by something that works verbatim:
+`"$(git rev-parse --show-toplevel)"` for the repo root, `$HOME` for the home
+directory, the real development URL for the database, a `name=discord` variable
+for the module loop, `read -rs` for a credential typed at the prompt (which also
+keeps it out of shell history), `${VAR:?message}` where the value must come from
+the environment, and `. scripts/manual/credentials.sh` — which already existed
+for exactly this — wherever a document was re-inventing a place to type tokens.
+
+**The check, which is the point.** `defectcheck` KB-58 takes every ` ```bash `
+block in the six documents a reader is told to run — 98 of them — and applies
+two oracles:
+
+- **`bash -n` parses each block.** An unquoted placeholder is a syntax error, so
+  this needs no word list at all and cannot be fooled: a redirect, a heredoc and
+  a process substitution all parse, and `<repo root>` does not.
+- **A four-string list** for placeholders that parse happily because they are
+  inside quotes — `…`, `/c/Users/you`, `<bot token>`, `<api key>` — where the
+  shell has no opinion and only a reader can have one. Trailing comments are
+  stripped first, quote-aware, so `# …and the rest` stays legal.
+
+Verified in both directions: it fires on all four defect shapes and stays silent
+on a redirect, a heredoc and an ellipsis inside a comment.
+
+**Why `KNOWN_BUGS.md` and `FIXED_BUGS.md` are excluded.** Their fenced blocks are
+*evidence* — a three-line excerpt of a harness, a transcript with the middle
+elided. They are supposed not to run, and a check that demanded otherwise would
+force this file to stop quoting the code it is about.
+
+**Where the fix fails, and the mitigation.** `bash -n` needs bash on `PATH`. It
+is always there when it matters — `defectcheck` is step 17 of `autotest.sh`,
+which is a bash script — but a Windows user running `defectcheck.exe` from
+PowerShell gets only the string half. *Mitigation:* the check says so, in
+`NOT CHECKED`, rather than reporting a green it did not earn.
+
+Parsing also proves a block is *syntactically* runnable, not that it is correct:
+`psql "$URL" -f x.sql` ([KB-55](#kb-55)) parses perfectly and does nothing. This
+check is one of three that together cover a documented command — KB-56 posts the
+JSON bodies to a real server, KB-55's rule is written down in §0.2, and this one
+parses the shell. None of the three would have caught the other two's defect.
+
+**Refuse.** Writing `<repo root>` and adding a note that says "substitute your
+own". Every one of these had that note. A block that is displayed as
+copy-pasteable is copy-pasted, and the prose beside it is read afterwards, if at
+all — which is the honest reason all eight survived review by a person and none
+survived one run of `bash -n`.
+
+---
+
+## KB-59
+### §9 could not be completed as written, and its own log hid why
+
+**Status: FIXED** (in the document; nothing in Core misbehaved). Found on the
+first run of §9 that got as far as starting Core.
+
+**Symptom.** Three things at once, from one BASH-C log:
+
+```
+level=ERROR msg="module: failed to start" module=discord
+  error="… open gateway (…): websocket: close 4004: Authentication failed."
+level=ERROR msg="module: failed to start" module=telegram
+  error="… telegram: secret \"telegram.bot_token\" is not set …"
+…
+notepadpp: dropping event …: write request: content is required   ← ×3, every minute, forever
+```
+
+and `GET /api/v1/scenarios` answering `[]`.
+
+**Why, part one — the tokens.** §9.2 started Core and then said, in prose after
+the block, that the bot tokens "go in the secrets store, not the environment",
+with a pointer to `SETUP.md` §4. It gave no command. A module under Core reads
+its credential from the secrets store and cannot see the environment at all, so
+§9 as written could never reach step 3 — *type `foo` in the Discord channel* —
+because the bot was never up to answer. §4 passing makes this worse rather than
+better: §4's harnesses read the *environment*, so the same token can be valid
+there and absent here, which is exactly what the two errors above are saying —
+`not set` for the one that was missing, `4004` for the one that was stale.
+
+**Why, part two — the flood.** §8 and §9 share one PostgreSQL, and everything
+§8.1–§8.4 creates lives in it. §8's teardown said "Ctrl+C the Core" and stopped
+there, so §9 booted with `rules=5`, `schedules=1`, `workflows=1` inherited —
+including §8.2's `@every 1m` heartbeat wired to a rule that publishes
+`module.notepadpp.write_request` with a payload that has no `content` field.
+Notepad++ refuses it ([KB-49](FIXED_BUGS.md#kb-49) working exactly as designed)
+and logs a line each time, one per surviving duplicate rule, once a minute, for
+as long as §9 runs. §9's Core log is the only place §9 reports anything, and it
+was full of correctly-refused events nobody asked for.
+
+**Why, part three — the checks were unrunnable.** §9.4's steps 1 and 5 put whole
+`curl` commands *inline in a numbered list*. Pasted into bash, the markdown
+backticks are command substitution: the shell runs the `curl`, then tries to
+execute its output as a command — `bash: []: command not found`. The output was
+right there in the error message and unreadable as output.
+
+**The fix.**
+
+- §9.2 gains the missing step: `read -rs` for each token, two `PUT
+  /api/v1/secrets/{key}`, then `POST /api/v1/modules/{name}/start` for each —
+  **no Core restart**, because that route exists to retry a failed module. The
+  expected first-run failure is now documented as expected, with both error
+  shapes and what each means.
+- §8's teardown gains the three `DELETE`s and a count that must read `0` before
+  §9 starts. §9's prerequisites say the same thing from the other side.
+- §9.4's two commands moved into fences, with the backtick trap named.
+- New **§9.3a**: how to watch the run from a terminal — `curl -sN` on
+  `/api/v1/events/stream`, and the five topics one save should produce, in
+  order. §9 has no browser in it and every other check in it asks you to look at
+  Notepad++, Obsidian or Discord; the bus is the only view that shows the middle
+  of the chain rather than its ends.
+
+**Verified against a real Core**, not reasoned: the secrets round-trip answers
+`204` and `GET /api/v1/secrets` returns keys with no values; the stream emits
+`: ok` on connect with nothing published; and — the claim worth proving — with
+the secret stored and `POST /api/v1/modules/telegram/start` called on the failed
+module, the error *changes* from `secret … is not set` to `unauthorized` from
+`api.telegram.org`. The module re-read the store; no restart was needed.
+
+**Where the fix fails, and the mitigation.** Nothing checks that the secrets
+store holds what the modules need — `b6_preflight.sh` validates the *environment*
+tokens, because that is what it can reach before Core exists. It now says so in
+its closing text instead of leaving it as a comment in the source.
+*Mitigation:* `GET /api/v1/secrets` lists the keys, and §9.2 runs it one line
+after storing them.
+
+**Refuse.** Making a module fall back to the environment when its secret is
+missing. It would have made §9 work today and quietly undone the boundary the
+secret scope exists to draw — a module could then read any `NEXUSCORE_*` in
+Core's environment, which is the whole thing `bogus-token:` in §4 exists to
+prove it cannot.
 
 ---
 
