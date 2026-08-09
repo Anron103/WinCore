@@ -47,6 +47,18 @@ func TestSettingPrefersThisInstance(t *testing.T) {
 // the operator should set. Reporting the template's name is how somebody sets a
 // variable, sees no change, and concludes the module is broken.
 func TestSettingNamesThePerInstanceVariableWhenUnset(t *testing.T) {
+	// "Unset" has to be *made* true, not assumed. This call consults two
+	// variables, and the fallback — NEXUSCORE_NOTEPADPP_FOLDER_PATH — is one an
+	// operator exports for real: MANUAL_TESTS.md §9.2 sets it, and a developer
+	// who runs §9 and then ./autotest.sh in the same window had this test read
+	// their own folder and report it as "nothing". The failure was in the test,
+	// which is the worst place for it: the message accuses the code.
+	//
+	// t.Setenv restores both on cleanup, and SettingName is used rather than
+	// the literals so the two cannot drift from what Setting actually looks up.
+	t.Setenv(SettingName("notes-c", "folder_path"), "")
+	t.Setenv(SettingName("notepadpp", "folder_path"), "")
+
 	got, from := Setting("notes-c", "notepadpp", "folder_path")
 	if got != "" {
 		t.Fatalf("got %q from nothing", got)

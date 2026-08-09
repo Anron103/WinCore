@@ -242,6 +242,7 @@ ones most often left running; they hold 5443/5444 and about 400 MB.
 ```bash
 # BASH-A
 docker rm -f pg-a pg-b 2>/dev/null
+unset NEXUSCORE_SYNC_TEST_DB_A NEXUSCORE_SYNC_TEST_DB_B   # or step 15 fails, not skips
 docker ps
 ```
 
@@ -1258,11 +1259,27 @@ have bypassed the only thing standing between you and a replica that is quietly
 empty.
 
 **Teardown** — these two containers are the most commonly forgotten thing in
-this file:
+this file, and the two variables that point at them are the second:
 
 ```bash
 docker rm -f pg-a pg-b
+unset NEXUSCORE_SYNC_TEST_DB_A NEXUSCORE_SYNC_TEST_DB_B
 ```
+
+**Both lines, or the next `./autotest.sh` in this window fails step 15.**
+`synccheck` skips the two-node half when the variables are unset and *runs* it
+when they are set — so a shell that still names two databases you have just
+deleted asks for the check and cannot have it:
+
+```
+FAIL: two-node: opening NEXUSCORE_SYNC_TEST_DB_A: pgstore: ping:
+      dial tcp 192.168.0.5:5443: No connection could be made…
+```
+
+That is `synccheck` being right. `host.docker.internal` resolved to the host's
+LAN address exactly as §6 intends; nothing was listening on it, because you
+removed the container. The `unset` is what turns the next run's step 15 back
+into the honest `SKIP` it should be.
 
 ---
 
@@ -1852,6 +1869,79 @@ curl -s -H "$AUTH" -X POST -H 'Content-Type: application/json' -d '{
   "action":{"kind":"publish","topic":"module.obsidian.write_request"}}' "$B/api/v1/rules"
 ```
 
+### 9.3a A file that was already in the folder
+
+**By default a folder module announces nothing about files that were already
+there when it started.** Not as `created`, not at all. Save a note, restart
+Core, and that note is invisible to every rule until you touch it again — which
+is why deleting the file and saving it afresh appears to "fix" the module, and
+why the first rule above never fires for it.
+
+That is deliberate, and `folderkit.WalkExisting` says why: *"A census is not a
+creation, and calling it one would make every rule written for 'a new file
+appeared' fire for the entire folder on every restart"* — which, wired to the
+second rule, means rewriting every note into the vault on every boot.
+
+**The quick answer is to make the save a creation:**
+
+```bash
+# BASH-B
+rm -f "${NEXUSCORE_NOTEPADPP_FOLDER_PATH:?}/bot rules.txt"    # then save it again
+```
+
+**The real answer needs two things, and one alone does nothing.** First the
+module has to be asked for a census, which is off by default:
+
+```bash
+# BASH-C, added to §9.2's block, before starting Core
+export NEXUSCORE_NOTEPADPP_ANNOUNCE_EXISTING=1
+```
+
+It publishes one `file_changed` per file already present, with `op: existing`,
+at every Start — `notepadpp: announcing N file(s) already present as op=existing`
+in the log. For a renamed instance the variable is
+`NEXUSCORE_<ID>_ANNOUNCE_EXISTING`.
+
+Then a rule that matches that op, because the first rule does not:
+
+```bash
+# BASH-B — scenario-test.sh step 12 is this same rule
+curl -s -H "$AUTH" -X POST -H 'Content-Type: application/json' -d '{
+  "name":"a note already present is read at boot","topic":"module.notepadpp.file_changed",
+  "field":"op","equals":"existing",
+  "action":{"kind":"publish","topic":"module.notepadpp.read_request"}}' "$B/api/v1/rules"
+```
+
+**Order matters and is easy to get wrong.** The census is published inside the
+module's Start. §9 runs on PostgreSQL, where Core loads its rules *before* it
+starts modules — so create the rule, then **restart Core**, and the census
+arrives to a rule that is already waiting. Create the rule against a Core that
+is already running and nothing happens: the census fired minutes ago. If you do
+not want to restart everything, restart just the module:
+
+```bash
+# BASH-B
+curl -s -o /dev/null -X POST -H "$AUTH" "$B/api/v1/modules/notepadpp/stop"
+sleep 2
+curl -s -X POST -H "$AUTH" "$B/api/v1/modules/notepadpp/start"
+sleep 3
+curl -s -H "$AUTH" "$B/api/v1/events?limit=20" | grep -o 'module.notepadpp.read_result' | wc -l
+```
+
+**Verified end to end**: with the variable unset, a file already in the folder
+produced no event and never reached the vault; with it set and the rule in place
+before the restart, the census fired, the read followed, and the file arrived in
+the vault with its bytes.
+
+**Turn it off again when §9 is done.** Every restart re-reads every file in the
+folder and rewrites all of them into the vault — fine for B6's two notes, a
+thousand writes a boot for a real folder:
+
+```bash
+psql -d "$NEXUSCORE_DATABASE_URL" -c \
+  "DELETE FROM rules WHERE name = 'a note already present is read at boot';"
+```
+
 ### 9.3a Watching it, without the dashboard
 
 §9 has no browser in it, and every check below otherwise asks you to look at
@@ -1888,7 +1978,15 @@ failure — and none of it is visible in the folders.
 
 ### 9.4 The note, and the human step
 
-Save this in the Notepad++ folder as `bot rules.txt`:
+Save this in the Notepad++ folder as `bot rules.txt`. **Save it fresh.** If a
+file of that name is already there from an earlier attempt, delete it first —
+a file that was already in the folder when the module started is announced by
+nothing at all, and §9.3a is the whole story:
+
+```bash
+# BASH-B — make the save a creation, whatever happened before
+rm -f "${NEXUSCORE_NOTEPADPP_FOLDER_PATH:?}/bot rules.txt"
+```
 
 ```
 # bot rules
@@ -1932,12 +2030,192 @@ line per matched message. That is the feature, not a leak.
 
 | Symptom | Known cause |
 | --- | --- |
-| The note never appears in `/api/v1/scenarios` | The first transfer rule is missing, or the save produced `op: modified` rather than `created` — Notepad++'s delete-and-rewrite save setting. Watch `/api/v1/events` for what `op` actually arrived |
+| The note never appears in `/api/v1/scenarios` | The first transfer rule is missing, or the save produced an `op` it does not match. Watch `/api/v1/events` for what actually arrived: `modified` is Notepad++'s delete-and-rewrite save setting. **No event at all means the file was already in the folder when the module started** — §9.3a, and the quickest answer is to delete it and save again |
 | Scenario loaded, bot silent | Message Content intent (§4.3), or the bot is not in that channel. `/api/v1/scenarios/stats` shows whether a reply was refused by the engine's own limit |
 | Bot answers in Discord but not Telegram | Privacy mode (§4.4) |
 | Capture stored but the note gains no line | The note was deleted or renamed. The append is refused with `cannot append to …` in the log — **[KB-53](KNOWN_BUGS.md#kb-53)**: nothing unloads a scenario when its note goes away, so it keeps matching |
 | The note grows every second | Two folder modules on one folder, or the write guard is not suppressing. The preflight's KB-9 check should have caught the first |
 | One module failed to start | The log names the reason per module. A folder claim conflict says which module holds the folder and where the marker is |
+
+### 9.5 Every door, in and out, and how to know it worked
+
+**Doors 1 and 2 below have been run end to end** against a real Core with both
+folder modules — the file arrived in the vault with its bytes and all four
+topics appeared. Doors 3 and 4 need the live bots, which is the half only you
+can run.
+
+§9.4 proves one path — a note becomes a scenario and a bot answers. **This
+proves each door on its own**, so that when the chain fails you know which half
+is broken instead of which section is. Run it in BASH-B with the §9.3a stream
+open in BASH-D.
+
+**The doors.** Everything in this system arrives on a topic and leaves on a
+topic; there is no other way in or out. That table *is* the test plan:
+
+| Door | Arrives as | Leaves as | Payload |
+| --- | --- | --- | --- |
+| Notepad++ folder | `module.notepadpp.file_changed` | `module.notepadpp.write_request` | `{"path","op","size","hash"}` in, `{"path","content","append"}` out |
+| Obsidian vault | `module.obsidian.note_changed` | `module.obsidian.write_request` | as above |
+| Either folder, on demand | `module.<id>.read_result` | `module.<id>.read_request` | `{"path"}` out, `{"path","content","event_id"}` back |
+| Discord | `module.discord.message_received` | `module.discord.send_request` | `{"channel_id","content","author_bot",…}` in, `{"channel_id","content"}` out |
+| Telegram | `module.telegram.message_received` | `module.telegram.send_request` | `{"chat_id","content",…}` in, `{"chat_id","text"}` out |
+| HTTP | `webhook.<source>` | — | whatever you signed and sent |
+| AI | `module.ai.completion_result` | `module.ai.completion_request` | §8 and `modules/ai/README.md` |
+
+**One technique makes all of it testable from a shell.** There is no HTTP route
+that publishes an arbitrary topic — deliberately, [SETUP.md](SETUP.md) §3 — but
+`POST /api/v1/webhooks/{source}` publishes `webhook.<source>`, and a rule
+forwards a payload *unchanged*. So a webhook whose body is already a module's
+request payload, plus a one-line rule, is a way to drive any outbound door by
+hand. Set that up once:
+
+**First, give BASH-B everything it needs — it inherits nothing.** §9.2's paths
+were exported in BASH-C and §4's ids in BASH-A; neither reaches this window
+(§0.2 rule 1), and an empty path variable is not an error you will see, it is a
+write to the filesystem root. Set them here, and let the shell refuse if one is
+still blank:
+
+```bash
+# BASH-B
+export B='http://localhost:8080' AUTH='Authorization: Bearer b6-token'
+export NEXUSCORE_NOTEPADPP_FOLDER_PATH="$HOME/NexusNotes"
+export NEXUSCORE_OBSIDIAN_VAULT_PATH="$HOME/ObsidianVault"
+. scripts/manual/credentials.sh          # brings the two chat ids with it
+
+: "${NEXUSCORE_NOTEPADPP_FOLDER_PATH:?set it to the folder Core is watching}"
+: "${NEXUSCORE_OBSIDIAN_VAULT_PATH:?set it to the vault Core is watching}"
+ls -d "$NEXUSCORE_NOTEPADPP_FOLDER_PATH" "$NEXUSCORE_OBSIDIAN_VAULT_PATH"
+```
+
+**Both paths must be the same ones BASH-C started Core with.** A second folder
+with the same name somewhere else will pass the `ls` and fail every door after
+it, silently, because nothing is watching it.
+
+```bash
+# BASH-B. One rule per outbound door under test.
+sign() { printf '%s' "$1" | openssl dgst -sha256 -hmac 'b6-secret' -hex | sed 's/^.*= //'; }
+post() { curl -s -X POST -H "$AUTH" -H "X-NexusCore-Signature: $(sign "$2")" \
+              -H 'Content-Type: application/json' -d "$2" "$B/api/v1/webhooks/$1"; echo; }
+
+for d in npp-write obs-write npp-read dm tg; do
+  case $d in
+    npp-write) t=module.notepadpp.write_request ;;
+    obs-write) t=module.obsidian.write_request  ;;
+    npp-read)  t=module.notepadpp.read_request  ;;
+    dm)        t=module.discord.send_request    ;;
+    tg)        t=module.telegram.send_request   ;;
+  esac
+  curl -s -H "$AUTH" -X POST -H 'Content-Type: application/json' \
+    -d "{\"name\":\"door $d\",\"topic\":\"webhook.$d\",
+         \"action\":{\"kind\":\"publish\",\"topic\":\"$t\"}}" "$B/api/v1/rules" > /dev/null
+done
+curl -s -H "$AUTH" "$B/api/v1/rules" | grep -o '"name":"door ' | wc -l   # want: 5
+```
+
+**`grep -o … | wc -l`, not `grep -c`.** The API answers with the whole list on
+one line, and `grep -c` counts *matching lines* — it prints `1` for five rules
+and `1` for one. Every count in this section is written that way for that
+reason; it is the same mistake as trusting an exit code, one layer down.
+
+**Door 1 — write into the Notepad++ folder, and read it back.** The write is
+outbound, the `file_changed` is inbound, and the read round-trip proves both
+halves of the module rather than just its ears:
+
+```bash
+# BASH-B
+post npp-write '{"path":"door-1.txt","content":"written by a webhook\n"}'
+sleep 1
+cat "${NEXUSCORE_NOTEPADPP_FOLDER_PATH:?}/door-1.txt"  # the file, on disk
+post npp-read  '{"path":"door-1.txt"}'
+sleep 1
+curl -s -H "$AUTH" "$B/api/v1/events?limit=20" | grep -o 'module.notepadpp.read_result' | wc -l
+```
+
+**Worked** when the `cat` prints `written by a webhook` and the count is `1`.
+The `read_result` carries the file's *content*; `file_changed` carries only a
+hash, which is the distinction §9.3's two rules exist to bridge and the single
+most common reason a chain "runs" and writes empty files.
+
+**Door 2 — the folder transfer, which is B1 itself.** Save a file by hand, in
+the editor or from the shell, and watch it arrive in the vault:
+
+```bash
+# BASH-B
+rm -f "${NEXUSCORE_NOTEPADPP_FOLDER_PATH:?}/door-2.txt"   # so the save is a *creation*
+printf 'from the folder to the vault\n' > "${NEXUSCORE_NOTEPADPP_FOLDER_PATH:?}/door-2.txt"
+sleep 2
+ls "${NEXUSCORE_OBSIDIAN_VAULT_PATH:?}"                 # door-2.txt should be here
+curl -s -H "$AUTH" "$B/api/v1/events?limit=20" | grep -o 'module\.[a-z]*\.[a-z_]*' | sort -u
+```
+
+**Worked** when `door-2.txt` is in the vault, its contents are the line you
+wrote, and the topic list contains all four of
+
+```
+module.notepadpp.file_changed
+module.notepadpp.read_request
+module.notepadpp.read_result
+module.obsidian.write_request
+```
+
+in that order of causation. A missing one names the broken link exactly: no
+`read_request` means §9.3's first rule did not match — check the `op`, because a
+Notepad++ save that rewrites the file reports `modified`, not `created` — and no
+`module.obsidian.write_request` means the second rule did not. Note it is
+*obsidian's* write topic that proves the transfer; `module.notepadpp.write_request`
+in the list is door 1's own doing, not this.
+
+**Door 3 — Discord and Telegram, outbound.** This is the half a script can
+reach; it needs no human and proves the bot, the token and the channel id
+together:
+
+```bash
+# BASH-B — put your own ids in these two variables first
+CHAN="$NEXUSCORE_DISCORD_TEST_CHANNEL_ID"
+CHAT="$NEXUSCORE_TELEGRAM_TEST_CHAT_ID"
+post dm "{\"channel_id\":\"${CHAN:?set it, or take it from credentials.sh}\",\"content\":\"door 3: from NexusCore\"}"
+post tg "{\"chat_id\":${CHAT:?set it too},\"text\":\"door 3: from NexusCore\"}"
+```
+
+**Worked** when both messages are *in the client*, by eye. Nothing else proves
+it: `send_request` on the bus means the request was published, not delivered —
+[KB-34](KNOWN_BUGS.md#kb-34) — so the event store cannot answer this one and the
+module log is the next best witness.
+
+**Door 4 — Discord and Telegram, inbound.** No shell can do this half. The
+scenario engine ignores any message whose author is a bot
+([SCENARIO_SPEC](SCENARIO_SPEC.md) §6), so a message sent by your own bot is
+discarded by design and proves nothing. **Type it yourself**, then:
+
+```bash
+# BASH-B
+curl -s -H "$AUTH" "$B/api/v1/events?limit=20" | grep -o '"topic":"module\.[a-z]*\.message_received"' | sort -u
+```
+
+**Worked** when your typed message is on the bus as `message_received`. If it is
+not, the inbound half never started: for Discord that is the Message Content
+intent (§4.3) or the bot not being in that channel, and it would have shown as a
+`4014` at Start, not as silence.
+
+**Then §9.4's human step is the only thing left**, and by now every part of it
+has been proved separately — so if `foo` does not come back as `bar`, the
+scenario is the only thing it can be, and `/api/v1/scenarios/stats` says whether
+the engine refused the reply.
+
+**Teardown for §9.5 — delete the five rules.** They are stored, so they outlive
+the Core, and a `webhook.dm` rule left behind will forward anything to your
+Discord channel:
+
+```bash
+# BASH-B
+psql -d "$NEXUSCORE_DATABASE_URL" -c "DELETE FROM rules WHERE name LIKE 'door %';"
+psql -d "$NEXUSCORE_DATABASE_URL" -c "SELECT count(*) AS doors_left FROM rules WHERE name LIKE 'door %';"
+```
+
+**Why this is not a script.** Doors 3 and 4 end in a human looking at a chat
+client, and a `b6_doors.sh` that skipped them would report a green exit code
+having tested the half that was never in doubt — §0.2 rule 4. The blocks above
+are the runnable part; the eyes are the point.
 
 **Teardown.** Ctrl+C the Core in BASH-C — that stops the four modules with it
 through the job object (KB-7, verified by §3). Then confirm:
@@ -2005,6 +2283,18 @@ failure.
 ---
 
 ## Cleanup — what is obsolete, checked rather than assumed
+
+> **Done — 2026-08-08.** All five steps were run; the files are gone and
+> `DOC_CLEANUP_PLAN.md` is in `docs/history/`. Steps 2 and 4 are **not**
+> idempotent (`git rm --cached` and `git mv` both fail on a path that is already
+> gone), so do not run this block again. It is kept because the table under it
+> is the evidence that each file was dead — which is the part worth having if
+> anybody ever wonders where they went.
+>
+> The `./autotest.sh` at the end of the block failed twice on that run, and
+> **neither failure came from this cleanup**: both were `NEXUSCORE_*` variables
+> still exported in the window (§0.2 rule 3), one from §9.2 and two from §6.
+> [KB-60](KNOWN_BUGS.md#kb-60) has the proof and the fix.
 
 Run this once, from the repository root, in **BASH-A**. Every line below was
 verified before it went in; the reasoning is under the block.

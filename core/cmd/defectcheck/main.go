@@ -834,6 +834,21 @@ var quotedPlaceholders = []struct{ text, why string }{
 	{"<api key>", "a placeholder credential, stored as the literal string"},
 }
 
+// unguardedPathWriteRE finds a documented command that writes, removes or
+// creates something at a path built from a bare variable: `> "$DIR/file"`.
+//
+// If that variable is empty the target becomes "/file" — the filesystem root —
+// and on Git Bash that is C:\. It is empty far more often than it looks:
+// MANUAL_TESTS.md §0.2 rule 1 is that variables do not cross windows, and every
+// one of these blocks runs in a different terminal from the one that exported
+// the path. The observed failure was `bash: /door-2.txt: Permission denied`,
+// which is the *lucky* outcome; with write access to the root it succeeds
+// silently and the check that follows looks in the empty folder it meant to.
+//
+// ${DIR:?message} is the whole fix: the shell refuses instead of writing.
+var unguardedPathWriteRE = regexp.MustCompile(
+	`(?:>>?|\brm\b|\bmkdir\b|\bcp\b|\bmv\b|\btouch\b)[^|;]*?"?\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/`)
+
 // checkDocumentedCommandsAreRunnable: a command block a reader is told to paste
 // must be one that works when pasted.
 //
@@ -872,6 +887,15 @@ func checkDocumentedCommandsAreRunnable() error {
 						return fmt.Errorf("%s:%d is a command a reader is told to paste and it contains %q — %s:\n             %s",
 							doc, b.line+1+i, p.text, p.why, strings.TrimSpace(line))
 					}
+				}
+			}
+			for i, line := range strings.Split(b.body, "\n") {
+				code := stripComment(line)
+				if m := unguardedPathWriteRE.FindStringSubmatch(code); m != nil &&
+					!strings.Contains(code, "${"+m[1]+":?") && !strings.Contains(code, "${"+m[1]+":-") {
+					return fmt.Errorf("%s:%d writes to a path built from $%s with no guard, so an empty "+
+						"%s makes the target the filesystem root. Use ${%s:?say what to set}:\n             %s",
+						doc, b.line+1+i, m[1], m[1], m[1], strings.TrimSpace(line))
 				}
 			}
 			if bashErr != nil {

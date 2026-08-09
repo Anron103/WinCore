@@ -143,7 +143,7 @@ bus** (verified for Obsidian; Notepad++ is the same module under another name):
 
 ```bash
 # Obsidian: touch a note, then look for the event
-echo hello > "$NEXUSCORE_OBSIDIAN_VAULT_PATH/liveness.md"
+echo hello > "${NEXUSCORE_OBSIDIAN_VAULT_PATH:?set it to the vault Core is watching}/liveness.md"
 sleep 2
 curl -s -H "Authorization: Bearer $TOKEN" "$U/api/v1/events?limit=5" | grep note_changed
 ```
@@ -610,7 +610,7 @@ ss -ltnp | grep -E '8080|1270'
 
 # 5. Confirm what it thinks, then confirm what is true
 curl -s -H "Authorization: Bearer $TOKEN" $U/api/v1/modules
-echo hello > "$NEXUSCORE_OBSIDIAN_VAULT_PATH/liveness.md" && sleep 2 && \
+echo hello > "${NEXUSCORE_OBSIDIAN_VAULT_PATH:?set it to the vault Core is watching}/liveness.md" && sleep 2 && \
   curl -s -H "Authorization: Bearer $TOKEN" "$U/api/v1/events?limit=5" | grep note_changed
 ```
 

@@ -10,7 +10,7 @@ still has a regression check in `core/cmd/defectcheck`, and each still carries
 the reasoning a future change needs in order not to undo it. They moved so that
 this file answers one question only: *what is broken right now.*
 
-**The index below stays complete.** All 59 entries are listed, fixed and live
+**The index below stays complete.** All 61 entries are listed, fixed and live
 alike, and the last column says which file holds the body. Source comments
 across the tree cite `docs/KNOWN_BUGS.md KB-N`; every one of those still lands
 here and is forwarded from this table, so nothing was orphaned by the split.
@@ -45,7 +45,7 @@ non-fix next to it:
 
 Ordered by how much they block the system doing what it was built for.
 
-## Index — all 59, fixed and live
+## Index — all 61, fixed and live
 
 | Ref | What | Status | Verified by | Body |
 | --- | --- | --- | --- | --- |
@@ -108,6 +108,8 @@ Ordered by how much they block the system doing what it was built for.
 | [KB-57](#kb-57) | §9's preflight failed a working Discord bot, and told you to paste a folder path with someone else's username in it | **FIXED** | manual: §9.1 — Windows, live bot, 2026-08-07 | here |
 | [KB-58](#kb-58) | Eight command blocks across five documents could not work when pasted | **FIXED** | `defectcheck` (`bash -n` over all 98 blocks), manual: §9.2 — Windows, 2026-08-08 | here |
 | [KB-59](#kb-59) | §9 never stored the tokens its modules read, §8's leftovers flooded its only output, and its checks were unrunnable | **FIXED** (docs) | manual: §9.2–§9.4 — Windows, live Core, 2026-08-08; the fixed blocks replayed against a real Core | here |
+| [KB-60](#kb-60) | A unit test asserting "nothing is set" read the operator's own exported variable, and §6's teardown left two more behind | **FIXED** | `go test` with the variables exported, before and after; manual: `./autotest.sh` after §9 — Windows, 2026-08-08 | here |
+| [KB-61](#kb-61) | §9.5 ran in a window that had none of its variables, so it wrote to the filesystem root; and §9 never said a folder census is opt-in | **FIXED** | `defectcheck`, and the census chain replayed with the setting off and on — 2026-08-09 | here |
 
 ## The live worklist
 
@@ -1994,6 +1996,163 @@ missing. It would have made §9 work today and quietly undone the boundary the
 secret scope exists to draw — a module could then read any `NEXUSCORE_*` in
 Core's environment, which is the whole thing `bogus-token:` in §4 exists to
 prove it cannot.
+
+---
+
+## KB-60
+### A test asserting "nothing is set" read the operator's own folder path
+
+**Status: FIXED.** Found by running `./autotest.sh` in the window that had just
+finished §9 — two failures out of twenty, neither of them a defect in Core, and
+neither caused by the file cleanup performed in the same session.
+
+**Symptom.**
+
+```console
+$ ./autotest.sh
+== 4. go test ==
+FAIL  --- FAIL: TestSettingNamesThePerInstanceVariableWhenUnset
+          modulekit_test.go:52: got "C:/Users/Z/NexusNotes" from nothing
+== 15. sync manager end-to-end (synccheck) ==
+FAIL  two-node: opening NEXUSCORE_SYNC_TEST_DB_A: pgstore: ping:
+      dial tcp 192.168.0.5:5443: No connection could be made…
+  TOTAL: 23 passed, 2 failed
+```
+
+**Why, the first one — and this is the real defect.** `Setting("notes-c",
+"notepadpp", "folder_path")` consults two variables: the per-instance
+`NEXUSCORE_NOTES_C_FOLDER_PATH`, then the template's
+`NEXUSCORE_NOTEPADPP_FOLDER_PATH`. The test asserted the result is empty and
+called that "from nothing" — but it never *made* it nothing. §9.2 exports
+`NEXUSCORE_NOTEPADPP_FOLDER_PATH` for real, so a developer who ran §9 and then
+the suite in the same window had the test read their own folder and report it as
+a defect in `Setting`.
+
+Its two sibling tests in the same file use `t.Setenv`, and the test four lines
+below it uses `t.Setenv(EnvModuleID, "")` for exactly this purpose. This one was
+the only place in the tree that assumed a clean shell — **established by
+measurement, not by reading**: the whole suite was run with the §9.2 exports
+present and again without them, and the difference was this one test.
+
+**Why, the second one.** `synccheck` skips the two-node half when
+`NEXUSCORE_SYNC_TEST_DB_A/B` are unset and runs it when they are set. §6's
+teardown removed the containers and said nothing about the variables, so the
+shell went on naming two databases that no longer existed. `synccheck` is right
+to fail: you asked for the check by leaving the variables set. The address in
+the error is `host.docker.internal` resolved to the host's LAN address, which is
+§6 working as designed.
+
+**The fix.**
+
+- `modulekit_test.go` blanks both names with `t.Setenv` before asserting, using
+  `SettingName` rather than literals so the test cannot drift from what
+  `Setting` looks up. It now passes with the variables exported and still fails
+  if the guard is removed — verified both ways.
+- §6's teardown gained `unset NEXUSCORE_SYNC_TEST_DB_A NEXUSCORE_SYNC_TEST_DB_B`
+  beside its `docker rm -f`, and so did §0.4's between-sections block. A
+  teardown that removes the thing and leaves the pointer to it is half a
+  teardown.
+
+**What the cleanup did *not* break, checked rather than assumed.** The same
+session untracked five `*.go.<digits>` leftovers, deleted build artifacts and
+`tmp-watch/`, moved `DOC_CLEANUP_PLAN.md` to `history/` and restored
+`web/package-lock.json`. None of it is an input to either failure: the failing
+test was reproduced from a tree that never contained any of those files, steps
+1–3 (`gofmt`, `go vet`, three builds) passed, step 19 built the dashboard from
+the restored lock file, and a link check across every document reports zero
+broken references after the move. The `*.go.<digits>` files could not have been
+compiled in the first place — Go only reads paths ending in `.go`.
+
+**Where the fix fails, and the mitigation.** Nothing stops a *new* test from
+reading the ambient environment. A check would mean running the whole suite
+twice, once with a decoy variable exported — minutes of CI to protect a class
+with one member, now zero. *Mitigation:* `go test` already fails loudly when it
+happens, which is how this was found; §0.2 rule 3 and the block at the top of
+`MANUAL_TESTS.md` remain the operator-side answer.
+
+**Refuse.** Making `autotest.sh` clear `NEXUSCORE_*` before step 4. It would
+have hidden this test's defect instead of fixing it, and step 4 is *supposed* to
+see `NEXUSCORE_DATABASE_URL` — that is how the `pgstore` tests run against a
+real database when you have one. The test had to stop caring; the suite had to
+keep caring.
+
+---
+
+## KB-61
+### §9.5 wrote to the filesystem root, and §9 never mentioned that a folder census is opt-in
+
+**Status: FIXED** (documents and one check; Core behaved correctly throughout).
+Two findings from one §9 run, both of which made a working system look broken.
+
+**Symptom, the first.**
+
+```console
+$ printf 'from the folder to the vault\n' > "$NEXUSCORE_NOTEPADPP_FOLDER_PATH/door-2.txt"
+bash: /door-2.txt: Permission denied
+$ ls "$NEXUSCORE_OBSIDIAN_VAULT_PATH"
+ls: cannot access '': No such file or directory
+```
+
+**Why.** §9.5 was written to run in BASH-B and used two variables that §9.2
+exports in **BASH-C**. Variables do not cross windows — that is §0.2 rule 1, the
+first rule in the file — so both were empty, `"$EMPTY/door-2.txt"` became
+`/door-2.txt`, and every door after the first failed for a reason that was not
+about doors at all. Doors 3 and 4 failed the same way on the two chat ids, which
+`credentials.sh` exports into BASH-A.
+
+**The `Permission denied` was the lucky outcome.** With write access to the root
+— which Git Bash on Windows has, at `C:\` — the write *succeeds*, the check that
+follows looks in the folder it meant to, finds nothing, and reports the module
+as broken while a stray file sits at the top of the drive.
+
+**Fixed** by giving §9.5 its own opening block that exports what it needs, and by
+guarding every path built from a variable with `${VAR:?message}` so the shell
+refuses rather than writing to the root. `defectcheck` KB-58 now fails on any
+documented `>`, `rm`, `mkdir`, `cp`, `mv` or `touch` whose target starts with an
+unguarded `$VAR/` — it found this line, and two older ones in `OPERATIONS.md`
+that had the same shape and had been there far longer.
+
+**Symptom, the second.** A note already in the watched folder is invisible: the
+transfer chain does nothing until the file is deleted and saved again.
+
+**Why.** A folder module publishes a census of what is already present only when
+asked. `announceExisting()` reads `NEXUSCORE_<ID>_ANNOUNCE_EXISTING` and
+**defaults to false**, so by default a pre-existing file produces no event of any
+kind — not `created`, not `existing`, nothing. With the census on it publishes
+`op: existing`, which is deliberately *not* `created`, for the reason
+`folderkit.WalkExisting` gives: a census that claimed to be a creation would make
+every "a new file appeared" rule fire for the whole folder on every restart, and
+for §9.3's pair that means rewriting every note into the vault at each boot.
+
+None of that was in §9. The section said to save a note and watch it transfer,
+which works only if the save happens while the module is already watching.
+
+**Fixed** by a new **§9.3a** covering all three parts, because any one alone
+still does nothing: the setting on the module, a rule matching `op: existing`,
+and the ordering — the census is published inside the module's Start, so the
+rule has to exist first. On §9's PostgreSQL deployment Core loads rules before it
+starts modules, so creating the rule and restarting Core is enough; against a
+Core that is already running, the census fired long ago and only a module
+restart replays it.
+
+**Verified by replaying the whole chain both ways**, not by reading:
+with `NEXUSCORE_NOTEPADPP_ANNOUNCE_EXISTING` unset a file already in the folder
+produced no event and never reached the vault; with it set and the rule created
+before the restart, the log showed `announcing 1 file(s) already present as
+op=existing`, the read followed, and the file arrived in the vault with its
+bytes. An earlier draft of this entry's fix named only the rule — it would have
+changed nothing, and running it is what caught that.
+
+**Where the fix fails, and the mitigation.** The guard check only sees targets
+that *begin* with a variable. `cd "$DIR" && echo x > file` is the same hazard and
+is invisible to it, as is any path assembled in a variable first. *Mitigation:*
+the failure it does catch is the one that has now happened, and the shape it
+enforces — `${VAR:?}` — is the thing to copy when writing a new block.
+
+**Refuse.** Making the census the default so §9 "just works". It would trade a
+missing sentence in a document for a thousand writes per boot on every real
+folder, and `WalkExisting`'s comment already refused that trade for the right
+reason.
 
 ---
 
