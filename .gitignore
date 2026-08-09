@@ -1,78 +1,79 @@
+# .gitignore has no inline comments: a trailing "# why" becomes part of the
+# pattern and the rule silently matches nothing. `*.test` and `*.out` were
+# written that way and ignored neither. Comments go on their own line.
 
 # ---- Compiled binaries -------------------------------------------------
-# Windows executables anywhere (no source file uses .exe).
 *.exe
 *.dll
 *.so
 *.dylib
-# The Core binary when built at the repo root (`go build -o nexuscore ...`).
-# Leading slash anchors to root so it never matches the modules/ or cmd/
-# source directories.
+# Leading slash anchors to the root, so /nexuscore never matches the source
+# directories under modules/ or core/cmd/.
 /nexuscore
-# Recommended output dirs — build here to keep binaries out of git.
+/defectcheck
 /bin/
 /dist/
+/tmp-watch/
+# A module built with no -o lands in its own directory.
+/modules/*/ai
+/modules/*/discord
+/modules/*/notepadpp
+/modules/*/obsidian
+/modules/*/ping
+/modules/*/telegram
 
 # ---- Go test / profiling output ----------------------------------------
-*.test          # `go test -c` binaries
-*.out           # coverage.out, cpu.out, autotest scratch, etc.
+# `go test -c` binaries.
+*.test
+# coverage.out, cpu.out, and autotest.sh's scratch file.
+*.out
 *.prof
 coverage.*
+*-go-tmp-umask
+
+# Go's failed-atomic-write leftovers: complete stale copies of live sources
+# that answer every grep and do not compile. They appear when a rename cannot
+# replace atomically — a mounted Windows share, for one. Five were committed
+# once; 24 more accumulated on disk afterwards, ignored but still greppable.
+#   find . -name '*.go.[0-9]*' -not -path './web/*' -delete
+*.go.[0-9]*
 
 # ---- Secrets & local config (never commit) -----------------------------
-# The file secrets backend writes these (normally under the OS config dir,
-# but ignore them defensively in case config points at the repo).
+# The file secrets backend normally writes under the OS config dir; ignored
+# here too in case config points at the repo.
 *.enc
 secrets.index.json
 .env
 .env.*
+# Bot tokens, chat ids and a database URL, written by
+# scripts/manual/credentials.sh. Remove this line and a token enters the
+# history and has to be revoked.
+/deploy/credentials.env
+credentials.env
+
+# ---- Documentation kept only on disk -----------------------------------
+# Per-plan merge documents, superseded drafts and completed-work records.
+# They are reference for whoever has the working copy, not part of the
+# repository — docs/README.md states the retirement rule. Nothing in the
+# tree cites them: the citations that existed were inlined instead.
+/docs/history/
 
 # ---- Local workspace overrides -----------------------------------------
-# Sandbox/CI-only workspace files with machine-specific replace directives.
 go.work.sandbox
 go.work.*.local
 
-# ---- OS / editor junk --------------------------------------------------
+# ---- Editor and OS junk ------------------------------------------------
 .DS_Store
 Thumbs.db
 .idea/
 .vscode/
 *.swp
 *~
-
-# NOTE — intentionally committed, do NOT ignore:
-#   go.work, go.work.sum      (define the multi-module workspace)
-#   proto/gen/**              (generated stubs are committed so a fresh
-#                              checkout builds without protoc)
-
-# Go's failed-atomic-write leftovers: full stale copies of live sources that
-# answer every grep and do not compile. They appear when a write is interrupted
-# on a filesystem where rename cannot replace atomically (a mounted Windows
-# share, for one). Five of them were committed once already.
-*.go.[0-9]*
-
-# Built binaries. Four were committed once already; a module builds into bin/
-# or into the module's own directory depending on how you invoke go build.
-/bin/
-/tmp-watch/
-/modules/*/discord
-/modules/*/telegram
-/modules/*/notepadpp
-/modules/*/obsidian
-/modules/*/ai
-/modules/*/ping
-*-go-tmp-umask
-
-# Live-test credentials: bot tokens, chat ids, a database URL. Written by
-# scripts/manual/credentials.sh, typed once, never committed. If this line is
-# ever removed, a token goes into the history and has to be revoked.
-/deploy/credentials.env
-credentials.env
-
-# vite writes these beside the config while building and removes them after; a
-# build interrupted by a filesystem it cannot delete on leaves them behind.
+# vite writes these beside the config and removes them after; a build
+# interrupted on a filesystem it cannot delete on leaves them behind.
 web/vite.config.js.timestamp-*
 
-# 'go build' with no -o drops the binary in the working directory.
-/defectcheck
-/nexuscore
+# ---- Intentionally committed, do NOT ignore ----------------------------
+#   go.work, go.work.sum   define the multi-module workspace
+#   proto/gen/**           generated stubs, so a fresh checkout builds
+#                          without protoc

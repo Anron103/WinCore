@@ -777,9 +777,8 @@ grep -n 'no rules API' docs/OPERATIONS.md            # the claim
 
 **Why.** Every one of these was true when written. `memstore` really was
 unbounded until KB-5; there really was no rules API until Plan I closed KB-1.
-The sentences were never revisited, because a merge updates the *plan's* section
-of `history/REFERENCE.md` and adds a `ROADMAP.md` part — there is no step that asks
-"which existing paragraph does this make false?". `KNOWN_BUGS.md` is executable
+The sentences were never revisited, because a merge adds a `ROADMAP.md` part and
+nothing asks "which existing paragraph does this make false?". `KNOWN_BUGS.md` is executable
 and stayed right; the prose around it drifted.
 
 The boot-fatality claim is a different error: an over-generalisation from the

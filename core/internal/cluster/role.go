@@ -16,11 +16,8 @@
 // what it buys is that "what is this node?" has exactly one answer, and it is
 // the one somebody wrote down.
 //
-// A Manager is therefore immutable after New. That is the same fact as the
-// paragraph above, expressed in the type: there is no setter, so the read-only
-// accessors are safe from any goroutine without a mutex, and a caller that
-// wants a different role restarts the process instead of talking this one out
-// of its configuration.
+// A Manager is therefore immutable after New: no setter, so the accessors are
+// safe from any goroutine without a mutex.
 package cluster
 
 import (
@@ -47,17 +44,15 @@ const (
 	// machine with no desktop session and therefore no OS keyring).
 	RoleServer Role = "server"
 
-	// RoleServerAggregate is a server that additionally holds the merged view
-	// of what the other nodes have. The distinction from RoleServer only
-	// starts to *do* anything in Part M, where it answers "whose copy wins";
-	// it exists here because that answer must be configuration an operator
-	// chose, not a fight the nodes have among themselves at 3am.
+	// RoleServerAggregate is a server that additionally keeps rows for modules
+	// it does not itself run — the one behaviour that makes it more than a
+	// second spelling of RoleServer, asserted by synccheck's decision check.
+	// It is configuration an operator chose, not a fight the nodes have at 3am.
 	RoleServerAggregate Role = "server+aggregate"
 )
 
-// Roles is every valid Role. Exported so an error message, a log line or an
-// admin surface can list them without re-declaring the set — the same reason
-// tasks.Statuses is exported.
+// Roles is every valid Role, exported so an error or an admin surface can list
+// them without re-declaring the set.
 var Roles = []Role{RoleClientOnly, RoleServer, RoleServerAggregate}
 
 // DefaultRole is what a Core is when nothing says otherwise.
@@ -68,9 +63,8 @@ var Roles = []Role{RoleClientOnly, RoleServer, RoleServerAggregate}
 // missing data is the worst kind. A machine that should serve says so.
 const DefaultRole = RoleClientOnly
 
-// Valid reports whether r is one of the three roles. The zero value is not one
-// of them: an unset role must not be a claim about the machine, which is the
-// same call config.getBool makes for NEXUSCORE_RULES_ENABLED=yes.
+// Valid reports whether r is one of the three. The zero value is not: an unset
+// role must not be a claim about the machine.
 func (r Role) Valid() bool {
 	switch r {
 	case RoleClientOnly, RoleServer, RoleServerAggregate:
@@ -79,18 +73,14 @@ func (r Role) Valid() bool {
 	return false
 }
 
-// String makes Role printable in a log line without a conversion at every call
-// site.
 func (r Role) String() string { return string(r) }
 
 // ParseRole turns a configured string into a Role, refusing anything that is
 // not one of the three.
 //
-// Surrounding whitespace and letter case are tolerated because they are typing,
-// not meaning: NEXUSCORE_ROLE=" Server " is unambiguous. Synonyms are not
-// tolerated — "aggregate" and "primary" are not accepted for
-// server+aggregate — because a second name for a role is a second vocabulary,
-// and the point of the closed set is that there is only one.
+// Case and surrounding whitespace are typing, not meaning, so both are
+// tolerated. Synonyms are not: "aggregate" and "primary" are refused, because a
+// second name for a role is a second vocabulary.
 //
 // An unrecognized value is an error rather than a fallback to the default, for
 // the fail-fast reason main.go refuses an unreachable NEXUSCORE_DATABASE_URL:

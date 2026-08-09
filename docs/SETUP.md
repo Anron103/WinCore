@@ -193,11 +193,6 @@ at the next restart because a rule is configuration. SQL against the `rules`
 table also works. And with `pgstore`, `deploy/migrations/0003_rules.sql` has to
 be applied like the other two. `MANUAL_TESTS.md` §8.1 is the worked example.
 
-*(This paragraph said "there is no rules API yet" for three plans after the
-routes shipped. `KNOWN_BUGS.md` **KB-30** is the same claim in `OPERATIONS.md`,
-which `defectcheck` now keeps honest; this copy was missed because nothing
-executed it.)*
-
 **Why the scheduler is off by default,** for a different reason: a schedule can
 only publish into `scheduler.<its name>.fired`, which nothing acts on until a
 rule says so — so unlike the rule engine, the capability is not what needs your
@@ -323,9 +318,8 @@ exists on both sides. And **no module can choose a scope yet** — the gRPC
 contract has no field for it — so every module-written row is `module-match`,
 and `global` or `local-only` today means an `UPDATE` against the table.
 
-`history/REFERENCE.md` "Plan M" has the whole design, the exact DDL, and a worked
-three-node configuration; `ARCHITECTURE.md` §7 has the reasoning; `OPERATIONS.md`
-has what to do when a node stops receiving.
+`ARCHITECTURE.md` §7 has the reasoning, `core/internal/sync/ddl.go` the exact
+DDL, and `OPERATIONS.md` what to do when a node stops receiving.
 
 Generate real values — do not ship the examples:
 

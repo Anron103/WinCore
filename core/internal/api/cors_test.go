@@ -10,7 +10,7 @@ import (
 // TestCORSAllowsAdminPreflight guards the Plan C integration point: the
 // browser dashboard calls PUT/DELETE on the secrets routes and sends an
 // Authorization header, so a cross-origin preflight must be told those are
-// allowed. See withCORS in server.go and mention.md (Plan C, "CORS").
+// allowed. See withCORS in server.go.
 func TestCORSAllowsAdminPreflight(t *testing.T) {
 	s := &Server{allowedOrigins: []string{"*"}}
 	handler := s.withCORS(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

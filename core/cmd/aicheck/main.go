@@ -443,8 +443,9 @@ type completionResult struct {
 // carries the same event id, so a duplicate delivery produces an identical
 // result rather than a second, differently-correlated one.
 //
-// See PLAN_BDEFGH_MERGE.md: closing this properly means Core signalling that the
-// subscription is live, which is a Core change and not this module's to make.
+// Core now signals this: SubscribeEvents sends a readiness header once the bus
+// subscription exists (grpcmodule.SubscribeReadyHeader, KB-11). Waiting on it
+// would replace the republish loop below.
 //
 // Results are matched on event_id, so a duplicate answer to an earlier phase's
 // request is skipped rather than mistaken for this one's.

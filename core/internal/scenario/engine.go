@@ -258,50 +258,28 @@ const opDeleted = "deleted"
 
 // onFileChanged asks the module that announced a change to read the file back.
 //
-// # Why this is Core's job and not a rule the operator writes
+// A file_changed carries a hash, never content, so something has to ask for the
+// bytes before a note can compile. That ask used to be an operator-written rule,
+// and every way of getting it wrong was silent: no rule at all; a rule matching
+// `created` against a Notepad++ save that reports `modified`; a note already on
+// disk, announced as `existing`, needing a second rule; and that second rule
+// being uncreatable in time, because rules load from PostgreSQL before modules
+// start. The engine wants the bytes, is in-process, and is subscribed before any
+// module starts — so it asks. MANUAL_TESTS.md §9.3 was three screens about one
+// of those four.
 //
-// A file_changed carries a hash, never content, so a note cannot be compiled
-// from it — something has to ask for the bytes. That ask used to be an operator
-// rule (`file_changed` where op == created → `read_request`), and every way of
-// getting it wrong was silent: no rule and the note was never seen; a rule
-// matching only `created` and a Notepad++ save that rewrites the file reports
-// `modified`; a note already on disk at boot is announced as `existing` and
-// needed a *second* rule; and because a rule is loaded from PostgreSQL before
-// modules start, creating that rule against a running Core missed the census by
-// minutes and looked like nothing happening at all. Four ways to end up with a
-// bot that does not answer and no error anywhere — MANUAL_TESTS §9.3a was three
-// screens of instructions for one of them.
+// Only file_changed, not note_changed: the vault is the far end of the B1
+// transfer, so the same note arrives there as a copy, and reading it too would
+// compile a second scenario with the same name from a different source — one
+// message captured twice, appended to two files.
 //
-// The engine is the thing that wants the bytes, so the engine asks. It is
-// in-process and running before any module starts, so there is no ordering to
-// get right and no rule to forget. Every op but a delete is read, because the
-// question "did this file become a scenario" has the same answer whether a
-// human created the file, saved over it, or left it there since last boot.
+// This cannot storm. A folder module announces a change once, its own writes
+// are suppressed by the write guard, and a read_result produces no file_changed.
 //
-// # Why this cannot storm
-//
-// # Why only file_changed, and not note_changed
-//
-// This reads the Notepad++ template's topic and not the Obsidian template's,
-// which is the one asymmetry here and it is deliberate. The vault is the far
-// end of the B1 transfer: the same note arrives there as a copy, and reading it
-// too would compile a *second* scenario with the same name from a different
-// source. Both would then match every inbound message, so one typed message
-// would be captured twice and appended to two files. The folder is the door
-// scenarios come in by (docs/SCENARIO_SPEC.md §1); the vault is where they end
-// up. A vault that should also host scenarios can still have the rule the
-// operator used to need.
-//
-// One read per announced change, and a folder module announces a change once —
-// its own writes are suppressed by the write guard (folderkit), so the capture
-// append this engine makes does not come back as a change to be read again. A
-// read_result produces no file_changed, so nothing here feeds itself.
-//
-// ponytail: no de-duplication by hash. A boot census over a folder of N files
-// is N reads, which is the cost NEXUSCORE_<ID>_ANNOUNCE_EXISTING already
-// carries and the reason it is off by default. If a folder ever gets big
-// enough for that to hurt, remember the last hash compiled per source and skip
-// the read when it has not moved.
+// ponytail: no de-duplication by hash. A boot census over N files is N reads,
+// which is the cost NEXUSCORE_<ID>_ANNOUNCE_EXISTING already carries and why it
+// is off by default. If a folder gets big enough to hurt, remember the last hash
+// compiled per source and skip the read when it has not moved.
 func (e *Engine) onFileChanged(ctx context.Context, evt eventbus.Event) {
 	var fc fileChanged
 	if err := json.Unmarshal(evt.Payload, &fc); err != nil {

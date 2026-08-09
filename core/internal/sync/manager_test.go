@@ -79,8 +79,7 @@ func TestReplicates(t *testing.T) {
 // module's publication, and a publisher only offers publications for modules it
 // runs. A node holding rows for a module it does not run keeps them from a
 // non-aggregate subscriber that does. Manager.Missing exists to report exactly
-// that, and it is written up in PLAN_M_MERGE.md rather than left to be
-// discovered.
+// that.
 func TestFiltersAgreeWithReplicates(t *testing.T) {
 	publisherModules := []string{"discord", "obsidian"}
 	subscriberSets := [][]string{

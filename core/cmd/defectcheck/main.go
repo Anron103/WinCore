@@ -35,6 +35,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -102,7 +103,8 @@ func main() {
 		{"KB-9", "FIXED", "a second module cannot claim a folder another one is watching", checkOverlapRefused},
 		{"KB-12", "OPEN", "the webhook route still requires the admin token", checkWebhookNeedsToken},
 		{"KB-29", "FIXED", "autotest.sh gives each run its own output file", checkAutotestOutputPerRun},
-		{"KB-30", "FIXED", "the rules API exists, so OPERATIONS.md may not say otherwise", checkRulesAPIDocumented},
+		{"KB-30", "FIXED", "the rules API exists, so no active document may say otherwise", checkRulesAPIDocumented},
+		{"KB-30", "FIXED", "every document in docs/ has a row in README.md saying what it answers", checkDocsIndexed},
 		{"KB-30", "FIXED", "pgstore.Open touches no table, so a missing one is not a boot failure", checkOpenTouchesNoTable},
 		{"KB-31", "OPEN", "a non-positive ?limit= silently becomes 100, not 'no limit'", checkLimitSilentlyDefaults},
 		{"KB-33", "OPEN", "a workflow step is not counted by the rule engine's budget", checkWorkflowBypassesSpendLimit},
@@ -203,13 +205,27 @@ func checkRulesAPIDocumented() error {
 		return errors.New("the rules API routes are gone, so KB-30's correction is now itself wrong")
 	}
 
-	ops, err := os.ReadFile(repoFile("docs/OPERATIONS.md"))
-	if err != nil {
-		return fmt.Errorf("read OPERATIONS.md: %w", err)
-	}
-	for _, claim := range []string{"There is no rules API", "no rules API"} {
-		if strings.Contains(string(ops), claim) {
-			return fmt.Errorf("OPERATIONS.md still claims %q while core/internal/api registers the routes", claim)
+	// Every active document, not just the one that rotted first. OPERATIONS.md
+	// was the instance this entry was opened for; TESTING.md and SETUP.md then
+	// carried the same false sentence, unchecked, because the oracle named one
+	// file instead of the class.
+	//
+	// The register is exempt for the reason runnableDocs exempts it: KB-30's own
+	// body *quotes* the claim as the evidence that it was made. A check that
+	// cannot tell an assertion from a citation of one would force the register
+	// to stop showing its work.
+	for _, doc := range activeDocs {
+		if doc == "docs/KNOWN_BUGS.md" || doc == "docs/FIXED_BUGS.md" {
+			continue
+		}
+		src, err := os.ReadFile(repoFile(doc))
+		if err != nil {
+			return fmt.Errorf("read %s: %w", doc, err)
+		}
+		for _, claim := range []string{"no rules API", "no rules CRUD API"} {
+			if strings.Contains(string(src), claim) {
+				return fmt.Errorf("%s still claims %q while core/internal/api registers the routes", doc, claim)
+			}
 		}
 	}
 	return nil
@@ -816,6 +832,57 @@ func checkDocumentedBodiesAccepted() error {
 var runnableDocs = []string{
 	"docs/MANUAL_TESTS.md", "docs/SETUP.md", "docs/OPERATIONS.md",
 	"docs/TESTING.md", "docs/ORDER_OF_WORK.md", "docs/FIXING.md",
+}
+
+// activeDocs is every document in docs/ that is maintained. docs/history/ is
+// deliberately absent: it holds records, it is gitignored, and nothing in the
+// tree may cite it.
+//
+// This list is the register's copy of docs/README.md's table, and
+// checkDocsIndexed asserts the two agree — which is what stops a document
+// being added without a stated purpose, or deleted while something still
+// points at it.
+var activeDocs = []string{
+	"docs/README.md", "docs/ORDER_OF_WORK.md", "docs/SETUP.md",
+	"docs/OPERATIONS.md", "docs/FIXING.md", "docs/KNOWN_BUGS.md",
+	"docs/FIXED_BUGS.md", "docs/TESTING.md", "docs/MANUAL_TESTS.md",
+	"docs/ARCHITECTURE.md", "docs/SCENARIO_SPEC.md", "docs/SCENARIO_AUDIT.md",
+	"docs/ROADMAP.md",
+}
+
+// checkDocsIndexed holds docs/README.md's "one question each" rule to the
+// filesystem, in both directions.
+//
+// Documents pile up because adding one costs nothing and nothing ever notices.
+// The index was already wrong when this was written — it said "Eleven
+// documents" over a directory holding fourteen, two of which nothing linked to.
+// A count in prose cannot be checked; a table that must match `ls` can.
+func checkDocsIndexed() error {
+	readme, err := os.ReadFile(repoFile("docs/README.md"))
+	if err != nil {
+		return fmt.Errorf("read README.md: %w", err)
+	}
+	for _, doc := range activeDocs {
+		name := path.Base(doc)
+		if name != "README.md" && !strings.Contains(string(readme), "("+name+")") {
+			return fmt.Errorf("docs/README.md does not link %s: every active document needs a row saying which question it answers", name)
+		}
+	}
+
+	onDisk, err := filepath.Glob(repoFile("docs/*.md"))
+	if err != nil {
+		return fmt.Errorf("list docs: %w", err)
+	}
+	known := map[string]bool{}
+	for _, doc := range activeDocs {
+		known[path.Base(doc)] = true
+	}
+	for _, p := range onDisk {
+		if name := filepath.Base(p); !known[name] {
+			return fmt.Errorf("docs/%s is not in README.md's table: give it a row, or move it to docs/history/", name)
+		}
+	}
+	return nil
 }
 
 // quotedPlaceholders are placeholders that a shell parses happily, so only

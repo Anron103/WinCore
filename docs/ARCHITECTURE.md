@@ -388,7 +388,7 @@ decision, not a settled design.
 
 ## §11 — What comes after the base Core
 
-**[inferred]** — from the plan sequence in `history/REFERENCE.md`.
+**[inferred]** — from the order the plans were merged in.
 
 The order the system was built in: the admin surface and storage (Plan A), the
 gRPC module contract and proxy (B), the dashboard (C), then real modules

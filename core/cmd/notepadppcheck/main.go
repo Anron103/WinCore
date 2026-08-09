@@ -575,8 +575,9 @@ func (h *harness) publishWriteRequest(path, content string) {
 // identical content, so a duplicate delivery is a no-op rather than a second,
 // different file.
 //
-// See PLAN_BDEFGH_MERGE.md: closing this properly means Core signalling that the
-// subscription is live, which is a Core change and not this module's to make.
+// Core now signals this: SubscribeEvents sends a readiness header once the bus
+// subscription exists (grpcmodule.SubscribeReadyHeader, KB-11). Waiting on it
+// would replace the republish loop below.
 func (h *harness) requestWriteAndAwaitFile(path, content, target string) error {
 	const republishEvery = 2 * time.Second
 
