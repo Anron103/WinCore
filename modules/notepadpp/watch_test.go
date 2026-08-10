@@ -1,4 +1,4 @@
-package main
+package notepadpp
 
 import (
 	"nexuscore/proto/modulekit/folderkit"

@@ -77,3 +77,6 @@ web/vite.config.js.timestamp-*
 #   go.work, go.work.sum   define the multi-module workspace
 #   proto/gen/**           generated stubs, so a fresh checkout builds
 #                          without protoc
+
+# Test logs kept by scenario-test.sh for reading after a run.
+/test-logs/

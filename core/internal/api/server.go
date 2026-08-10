@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"nexuscore/core/internal/dashboard"
 	"nexuscore/core/internal/eventbus"
 	"nexuscore/core/internal/module"
 	"nexuscore/core/internal/rules"
@@ -216,6 +217,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/secrets/{key}", s.handleDeleteSecret)
 	mux.HandleFunc("GET /api/v1/config", s.handleGetConfig)
 
+	// The stored settings file, which is what a browser edits. Separate from
+	// GET /api/v1/config above: that reports what the running Core resolved to.
+	mux.HandleFunc("GET /api/v1/settings", s.handleGetSettings)
+	mux.HandleFunc("PUT /api/v1/settings", s.handlePutSettings)
+
 	// The rule engine's admin surface (see rules.go). "budget" is registered
 	// before "{id}" only for readability — ServeMux prefers the more specific
 	// pattern regardless.
@@ -250,6 +256,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/workflows/{id}", s.handleGetWorkflow)
 	mux.HandleFunc("PUT /api/v1/workflows/{id}", s.handleUpdateWorkflow)
 	mux.HandleFunc("DELETE /api/v1/workflows/{id}", s.handleDeleteWorkflow)
+
+	// The dashboard, last and least specific. ServeMux prefers a more specific
+	// pattern, so every /api/ and /healthz route above still wins; this catches
+	// what is left. Registered here rather than wrapped around this handler so
+	// there is one mux and one place routing is decided.
+	mux.Handle("GET /", dashboard.Handler())
 
 	return s.withLogging(s.withCORS(mux))
 }

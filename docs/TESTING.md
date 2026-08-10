@@ -7,13 +7,13 @@ prove. Anything a script cannot reach is [MANUAL_TESTS.md](MANUAL_TESTS.md).
 path and reports a missing file as a regression from anywhere else.
 
 ```bash
-./autotest.sh          # 20 steps; exit 0 only if all of them pass
+./autotest.sh          # 21 steps; exit 0 only if all of them pass
 ```
 
 Needs Go 1.22+. `curl` and `openssl` are needed only for step 18, `npm` only for
 step 19; both steps skip themselves if the tool is absent.
 
-## The 20 steps
+## The 21 steps
 
 | # | Step | Skips when |
 | --- | --- | --- |
@@ -37,6 +37,15 @@ step 19; both steps skip themselves if the tool is absent.
 | 18 | `smoke-test.sh` — 26 assertions over HTTP | without `curl` or `openssl` |
 | 19 | web — `node --test`, then `vite build` | without `npm` |
 | 20 | `scenario-test.sh` — the system as a whole, 42 checks | — |
+| 21 | `onecheck` — one binary, shipping configuration, end to end | — |
+
+**Step 21 is the only one that runs what ships.** Every other step configures
+its way around the part it is testing — module binaries built to a temp
+directory, `NEXUSCORE_MODULE_*_COMMAND` pointing at them, a Vite dev server for
+the dashboard. All twenty can pass while the single executable an operator
+unzips does not start. `onecheck` boots that binary with a settings file and no
+module binaries, and asserts a note already on disk becomes a bot reply. It
+leaves the Core log in `test-logs/`.
 
 **Each check's detail is in its own package doc**, next to the code it drives:
 `core/cmd/<name>check/main.go`. That is the only copy — this file says which

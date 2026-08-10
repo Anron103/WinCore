@@ -75,11 +75,20 @@ CORE_PID=""
 FOLDER_CORE_PID=""
 INSTANCE_CORE_PID=""
 OVERLAP_CORE_PID=""
+# Every Core this script starts logs into $WORK, which used to be deleted with
+# it — so the one artifact worth reading after a failure was the one thing the
+# run destroyed. They are copied out first now, always and not only on failure:
+# a passing run's log is what you compare the next failing one against.
+LOGDIR="${NEXUSCORE_TEST_LOG_DIR:-$PWD/test-logs}"
 cleanup() {
   for pid in "$CORE_PID" "$FOLDER_CORE_PID" "$INSTANCE_CORE_PID" "$OVERLAP_CORE_PID"; do
     [ -n "$pid" ] && kill "$pid" 2>/dev/null
     [ -n "$pid" ] && wait "$pid" 2>/dev/null
   done
+  if mkdir -p "$LOGDIR/scenario-test" 2>/dev/null; then
+    cp "$WORK"/*.log "$LOGDIR/scenario-test/" 2>/dev/null
+    echo "logs: $LOGDIR/scenario-test"
+  fi
   rm -rf "$WORK"
 }
 trap cleanup EXIT INT TERM
@@ -135,8 +144,8 @@ fi
 
 step "0. build"
 if go build -o "$BIN/nexuscore$EXE" nexuscore/core/cmd/nexuscore 2>"$WORK/build.log" \
-   && go build -o "$BIN/ping$EXE" nexuscore/modules/ping 2>>"$WORK/build.log"; then
-  ok "built Core and the ping module"
+   ; then
+  ok "built the one binary: Core and every module"
 else
   bad "build" "$(head -5 "$WORK/build.log")"
   echo "== cannot continue =="; exit 1
@@ -159,8 +168,8 @@ NEXUSCORE_NODE_ID="scenario" \
 NEXUSCORE_INSTANCE_LOCK="$WORK/scenario.lock" \
 NEXUSCORE_RULES_ENABLED=1 \
 NEXUSCORE_MODULES="bot-alpha,bot-beta" \
-NEXUSCORE_MODULE_BOT_ALPHA_COMMAND="$BIN/ping$EXE" \
-NEXUSCORE_MODULE_BOT_BETA_COMMAND="$BIN/ping$EXE" \
+NEXUSCORE_MODULE_BOT_ALPHA_COMMAND="$BIN/nexuscore$EXE module ping" \
+NEXUSCORE_MODULE_BOT_BETA_COMMAND="$BIN/nexuscore$EXE module ping" \
   "$BIN/nexuscore$EXE" >"$WORK/core.log" 2>&1 &
 CORE_PID=$!
 
@@ -349,7 +358,7 @@ step "8. an unnamed module still uses its historical id"
 # Backwards compatibility: a module started by hand, or by a Core that predates
 # NEXUSCORE_MODULE_ID, must behave exactly as before rather than have no id.
 unset_out="$(env -u NEXUSCORE_MODULE_ID NEXUSCORE_MODULE_ADDR=127.0.0.1:8349 \
-             NEXUSCORE_CORE_ADDR=127.0.0.1:1 timeout 2 "$BIN/ping$EXE" 2>&1)"
+             NEXUSCORE_CORE_ADDR=127.0.0.1:1 timeout 2 "$BIN/nexuscore$EXE" module ping 2>&1)"
 if echo "$unset_out" | grep -q "ping:"; then
   ok "a module with no id given falls back to its own name"
 else
@@ -380,9 +389,8 @@ fup=no
 FBASE="http://127.0.0.1:$FPORT"
 fapi() { curl -s -m 10 -H "$AUTH" "$@"; }
 
-if go build -o "$BIN/notepadpp$EXE" nexuscore/modules/notepadpp 2>"$WORK/fbuild.log" \
-   && go build -o "$BIN/obsidian$EXE" nexuscore/modules/obsidian 2>>"$WORK/fbuild.log"; then
-  ok "built the two folder modules"
+if true; then   # the folder modules are in the Core binary built in step 0
+  ok "the folder modules are in the Core binary"
 
   NEXUSCORE_LISTEN_ADDR="127.0.0.1:$FPORT" \
   NEXUSCORE_ADMIN_TOKEN="$TOKEN" \
@@ -398,8 +406,6 @@ NEXUSCORE_SECRETS_FORCE_FILE=1 \
   NEXUSCORE_RULES_ENABLED=1 \
   NEXUSCORE_SCENARIO_ENABLED=1 \
   NEXUSCORE_MODULES="notepadpp,obsidian" \
-  NEXUSCORE_MODULE_NOTEPADPP_COMMAND="$BIN/notepadpp$EXE" \
-  NEXUSCORE_MODULE_OBSIDIAN_COMMAND="$BIN/obsidian$EXE" \
   NEXUSCORE_NOTEPADPP_FOLDER_PATH="$NOTES" \
   NEXUSCORE_OBSIDIAN_VAULT_PATH="$VAULT" \
     "$BIN/nexuscore$EXE" >"$WORK/folders.log" 2>&1 &
@@ -578,8 +584,8 @@ NEXUSCORE_SECRETS_FORCE_FILE=1 \
 NEXUSCORE_NODE_ID="scenario-instances" \
 NEXUSCORE_INSTANCE_LOCK="$WORK/instances.lock" \
 NEXUSCORE_MODULES="notes-a,notes-b" \
-NEXUSCORE_MODULE_NOTES_A_COMMAND="$BIN/notepadpp$EXE" \
-NEXUSCORE_MODULE_NOTES_B_COMMAND="$BIN/notepadpp$EXE" \
+NEXUSCORE_MODULE_NOTES_A_COMMAND="$BIN/nexuscore$EXE module notepadpp" \
+NEXUSCORE_MODULE_NOTES_B_COMMAND="$BIN/nexuscore$EXE module notepadpp" \
 NEXUSCORE_NOTES_A_FOLDER_PATH="$WORK/fa" \
 NEXUSCORE_NOTES_B_FOLDER_PATH="$WORK/fb" \
 NEXUSCORE_NOTEPADPP_FOLDER_PATH="$WORK/fa" \
@@ -681,7 +687,6 @@ NEXUSCORE_SECRETS_FORCE_FILE=1 \
   NEXUSCORE_RULES_ENABLED=1 \
   NEXUSCORE_SCENARIO_ENABLED=1 \
   NEXUSCORE_MODULES="notepadpp" \
-  NEXUSCORE_MODULE_NOTEPADPP_COMMAND="$BIN/notepadpp$EXE" \
   NEXUSCORE_NOTEPADPP_FOLDER_PATH="$NOTES" \
   NEXUSCORE_NOTEPADPP_ANNOUNCE_EXISTING=1 \
     "$BIN/nexuscore$EXE" >"$WORK/restart.log" 2>&1 &
@@ -840,8 +845,6 @@ NEXUSCORE_SECRETS_FORCE_FILE=1 \
 NEXUSCORE_NODE_ID="scenario-overlap" \
 NEXUSCORE_INSTANCE_LOCK="$WORK/overlap.lock" \
 NEXUSCORE_MODULES="notepadpp,obsidian" \
-NEXUSCORE_MODULE_NOTEPADPP_COMMAND="$BIN/notepadpp$EXE" \
-NEXUSCORE_MODULE_OBSIDIAN_COMMAND="$BIN/obsidian$EXE" \
 NEXUSCORE_NOTEPADPP_FOLDER_PATH="$WORK/shared" \
 NEXUSCORE_OBSIDIAN_VAULT_PATH="$WORK/shared" \
   "$BIN/nexuscore$EXE" >"$WORK/overlap.log" 2>&1 &

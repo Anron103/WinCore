@@ -16,7 +16,7 @@
 // Updates arrive by long polling (getUpdates), not by webhook, so running this
 // module needs no public HTTPS endpoint. See README.md for the event payload
 // shapes and how to run it.
-package main
+package telegram
 
 import (
 	modulev1 "nexuscore/proto/gen/go/modulev1"
@@ -26,6 +26,6 @@ import (
 // main is modulekit.Serve: read the two addresses Core supplied, listen, and
 // serve ModuleService until the process ends. The mechanics used to be
 // twenty lines here and in five other modules. docs/KNOWN_BUGS.md KB-20.
-func main() {
+func Serve() {
 	modulekit.Serve("telegram", func(c string) modulev1.ModuleServiceServer { return newServer(c) })
 }

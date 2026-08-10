@@ -1,4 +1,4 @@
-package main
+package obsidian
 
 import (
 	"nexuscore/proto/modulekit/folderkit"

@@ -6,7 +6,7 @@
 // address to serve ModuleService on, and the address to reach CoreService —
 // exactly as grpcmodule spawns it. The module imports only the generated
 // stubs from nexuscore/proto; it never touches core/internal/*.
-package main
+package ping
 
 import (
 	"context"
@@ -76,6 +76,6 @@ func (s *server) HealthCheck(context.Context, *modulev1.HealthCheckRequest) (*mo
 // main is modulekit.Serve: read the two addresses Core supplied, listen, and
 // serve ModuleService until the process ends. The mechanics used to be
 // twenty lines here and in five other modules. docs/KNOWN_BUGS.md KB-20.
-func main() {
+func Serve() {
 	modulekit.Serve("ping", func(c string) modulev1.ModuleServiceServer { return &server{coreAddr: c} })
 }

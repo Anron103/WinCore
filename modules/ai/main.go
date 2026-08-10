@@ -18,7 +18,7 @@
 // Neither is a secret. The one credential this module needs, the API key, is
 // deliberately not here: it is read at Start from Core's secrets backend under
 // "ai.api_key". See README.md for the event payload shapes and how to run it.
-package main
+package ai
 
 import (
 	modulev1 "nexuscore/proto/gen/go/modulev1"
@@ -28,6 +28,6 @@ import (
 // main is modulekit.Serve: read the two addresses Core supplied, listen, and
 // serve ModuleService until the process ends. The mechanics used to be
 // twenty lines here and in five other modules. docs/KNOWN_BUGS.md KB-20.
-func main() {
+func Serve() {
 	modulekit.Serve("ai", func(c string) modulev1.ModuleServiceServer { return newServer(c) })
 }

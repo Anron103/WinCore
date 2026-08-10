@@ -24,6 +24,7 @@ import (
 	"nexuscore/core/internal/auth"
 	"nexuscore/core/internal/cluster"
 	"nexuscore/core/internal/config"
+	"nexuscore/core/internal/dashboard"
 	"nexuscore/core/internal/eventbus"
 	"nexuscore/core/internal/instance"
 	"nexuscore/core/internal/module"
@@ -42,6 +43,13 @@ import (
 )
 
 func main() {
+	// `nexuscore module <id>` runs one bundled module in this process and never
+	// returns. First, before logging or configuration: a module is a different
+	// program that happens to ship in the same file.
+	if runBundledModule(os.Args[1:]) {
+		return
+	}
+
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	slog.SetDefault(logger)
 
@@ -52,12 +60,24 @@ func main() {
 }
 
 func run(logger *slog.Logger) error {
+	// The settings file, before anything reads the environment. It sets only
+	// what is unset, so an environment variable still wins — see
+	// config.ApplyFile for why that ordering is not negotiable.
+	configPath := config.FilePath()
+	applied, err := config.ApplyFile(configPath)
+	if err != nil {
+		return err
+	}
+
 	// Returned unwrapped: the config package already labels its own errors,
 	// and wrapping produced "config: config: NEXUSCORE_ADMIN_TOKEN is
 	// required". docs/KNOWN_BUGS.md KB-21.
 	cfg, err := config.Load()
 	if err != nil {
 		return err
+	}
+	if applied > 0 {
+		logger.Info("nexuscore: settings file applied", "path", configPath, "settings", applied)
 	}
 
 	// Membership before anything external is touched: this is local state and
@@ -453,7 +473,12 @@ func run(logger *slog.Logger) error {
 		if err := modules.Register(mod); err != nil {
 			return fmt.Errorf("registering module %q: %w", spec.Name, err)
 		}
-		logger.Info("nexuscore: module registered", "module", spec.Name, "out_of_process", len(spec.Command) > 0 || spec.Addr != "")
+		// Asked of the module rather than of the spec. A bundled module has an
+		// empty spec.Command and is still a separate process — Core spawns
+		// itself — so reading the spec here logged out_of_process=false for
+		// every module in the one-binary build.
+		_, inProcess := inProcessModules[spec.Name]
+		logger.Info("nexuscore: module registered", "module", spec.Name, "out_of_process", !inProcess)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -496,7 +521,10 @@ func run(logger *slog.Logger) error {
 	// carry no Authorization header, so they must reach the CORS handler
 	// rather than be rejected here).
 	handler := auth.Middleware(cfg.AdminToken, func(r *http.Request) bool {
-		return r.Method == http.MethodOptions || r.URL.Path == "/healthz"
+		// Plus the dashboard itself. It is a static page that asks the operator
+		// for the token; behind the token it could never be loaded to ask.
+		return r.Method == http.MethodOptions || r.URL.Path == "/healthz" ||
+			dashboard.IsStatic(r)
 	})(srv.Handler())
 
 	httpServer := &http.Server{
@@ -663,13 +691,28 @@ func buildModule(spec config.ModuleSpec) (module.Module, error) {
 		return newModule(), nil
 	}
 
+	command := spec.Command
+	// A module bundled into this binary needs no command: Core spawns itself.
+	// This is the only place a spec becomes a module, so it is the only place
+	// the default has to exist. NEXUSCORE_MODULE_<NAME>_COMMAND still wins, so
+	// an out-of-tree build of the same module is configured exactly as before.
+	if len(command) == 0 && spec.Addr == "" {
+		if _, bundled := bundledModules[spec.Name]; bundled {
+			var err error
+			if command, err = selfCommand(spec.Name); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	addr := spec.Addr
 	if addr == "" {
-		if len(spec.Command) == 0 {
+		if len(command) == 0 {
 			return nil, fmt.Errorf(
-				"module %q is not built into Core: set NEXUSCORE_MODULE_%s_COMMAND to the module "+
-					"binary for Core to spawn, or NEXUSCORE_MODULE_%s_ADDR to reach one already running",
-				spec.Name, strings.ToUpper(spec.Name), strings.ToUpper(spec.Name))
+				"module %q is not in this binary (have: %s), so Core cannot spawn it: set "+
+					"NEXUSCORE_MODULE_%s_COMMAND to a module binary, or NEXUSCORE_MODULE_%s_ADDR "+
+					"to reach one already running",
+				spec.Name, bundledModuleList(), strings.ToUpper(spec.Name), strings.ToUpper(spec.Name))
 		}
 		// Core spawns it, so Core may as well choose the port and tell the
 		// module about it over the environment at spawn time.
@@ -682,7 +725,7 @@ func buildModule(spec config.ModuleSpec) (module.Module, error) {
 	return grpcmodule.New(grpcmodule.Config{
 		Name:        spec.Name,
 		ModuleAddr:  addr,
-		Command:     spec.Command,
+		Command:     command,
 		DialTimeout: moduleDialTimeout,
 	}), nil
 }

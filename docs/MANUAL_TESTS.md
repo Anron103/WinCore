@@ -1807,8 +1807,7 @@ repository root — `$EXE` keeps this one block for Windows and Linux alike:
 ```bash
 # BASH-C
 EXE="$(go env GOEXE)"; mkdir -p bin
-for m in notepadpp obsidian discord telegram; do go build -o "bin/$m$EXE" "./modules/$m"; done
-go build -o "bin/nexuscore$EXE" ./core/cmd/nexuscore
+go build -o "bin/nexuscore$EXE" ./core/cmd/nexuscore   # every module is in it
 
 export NEXUSCORE_ADMIN_TOKEN='b6-token'
 export NEXUSCORE_WEBHOOK_SECRET='b6-secret'
@@ -1817,10 +1816,9 @@ export NEXUSCORE_DATABASE_URL='postgres://nexuscore:nexuscore-dev@127.0.0.1:5432
 export NEXUSCORE_RULES_ENABLED=true
 export NEXUSCORE_SCENARIO_ENABLED=true
 export NEXUSCORE_MODULES='notepadpp,obsidian,discord,telegram'
-export NEXUSCORE_MODULE_NOTEPADPP_COMMAND="./bin/notepadpp$EXE"
-export NEXUSCORE_MODULE_OBSIDIAN_COMMAND="./bin/obsidian$EXE"
-export NEXUSCORE_MODULE_DISCORD_COMMAND="./bin/discord$EXE"
-export NEXUSCORE_MODULE_TELEGRAM_COMMAND="./bin/telegram$EXE"
+# No NEXUSCORE_MODULE_*_COMMAND: a module named after one this binary contains
+# is spawned by Core running itself as `nexuscore module <id>`. Set one only to
+# point an id at a different binary.
 export NEXUSCORE_NOTEPADPP_FOLDER_PATH="$HOME/NexusNotes"
 export NEXUSCORE_OBSIDIAN_VAULT_PATH="$HOME/ObsidianVault"
 "./bin/nexuscore$EXE"

@@ -1,4 +1,4 @@
-package main
+package ai
 
 import (
 	"context"
@@ -216,9 +216,9 @@ func (s *server) Start(ctx context.Context, _ *modulev1.StartRequest) (_ *module
 	//    What this does *not* buy: SubscribeEvents returns a stream as soon as
 	//    the RPC is sent, so Core's handler may not have taken out the bus
 	//    subscription yet when Start returns, and a request published in that
-	//    window reaches nobody. There is no readiness signal in the contract to
-	//    wait for. It is microseconds in practice, and a publisher that cares
-	//    can republish (aicheck does).
+	//    window reaches nobody. Core sends a readiness header once the
+	//    subscription exists (grpcmodule.SubscribeReadyHeader, KB-11) for a
+	//    caller that needs to wait; this one does not.
 	stream, err := core.SubscribeEvents(runCtx, &modulev1.SubscribeEventsRequest{Pattern: topicCompletionRequest})
 	if err != nil {
 		return nil, fmt.Errorf("ai: subscribe %s: %w", topicCompletionRequest, err)

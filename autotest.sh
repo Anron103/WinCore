@@ -145,9 +145,9 @@ run "go test $PKGS" go test $PKGS
 step "5. grpc end-to-end (pingcheck)"
 BINDIR="$(mktemp -d)"
 EXE="$(go env GOEXE)"   # ".exe" on Windows, "" elsewhere — Go's spawner needs it
-if go build -o "$BINDIR/ping$EXE" nexuscore/modules/ping >"$OUT" 2>&1 \
+if go build -o "$BINDIR/nexuscore$EXE" nexuscore/core/cmd/nexuscore >"$OUT" 2>&1 \
    && go build -o "$BINDIR/pingcheck$EXE" nexuscore/core/cmd/pingcheck >>"$OUT" 2>&1; then
-  if "$BINDIR/pingcheck$EXE" -ping "$BINDIR/ping$EXE" >"$OUT" 2>&1; then
+  if "$BINDIR/pingcheck$EXE" -core "$BINDIR/nexuscore$EXE" >"$OUT" 2>&1; then
     ok "pingcheck end-to-end"; grep -E '^(bus|store|module|PASS)' "$OUT" | sed 's/^/      /'
   else
     bad "pingcheck end-to-end"; sed 's/^/      /' "$OUT"
@@ -168,9 +168,9 @@ step "6. discord module end-to-end (discordcheck)"
 # without NEXUSCORE_DATABASE_URL.
 BINDIR="$(mktemp -d)"
 EXE="$(go env GOEXE)"
-if go build -o "$BINDIR/discord$EXE" nexuscore/modules/discord >"$OUT" 2>&1 \
+if go build -o "$BINDIR/nexuscore$EXE" nexuscore/core/cmd/nexuscore >"$OUT" 2>&1 \
    && go build -o "$BINDIR/discordcheck$EXE" nexuscore/core/cmd/discordcheck >>"$OUT" 2>&1; then
-  if "$BINDIR/discordcheck$EXE" -discord "$BINDIR/discord$EXE" >"$OUT" 2>&1; then
+  if "$BINDIR/discordcheck$EXE" -core "$BINDIR/nexuscore$EXE" >"$OUT" 2>&1; then
     ok "discordcheck end-to-end"; grep -E '^(no-token|bogus-token|live|PASS)' "$OUT" | sed 's/^/      /'
   else
     bad "discordcheck end-to-end"; sed 's/^/      /' "$OUT"
@@ -192,9 +192,9 @@ step "7. telegram module end-to-end (telegramcheck)"
 # that part otherwise, like step 6 does for Discord.
 BINDIR="$(mktemp -d)"
 EXE="$(go env GOEXE)"
-if go build -o "$BINDIR/telegram$EXE" nexuscore/modules/telegram >"$OUT" 2>&1 \
+if go build -o "$BINDIR/nexuscore$EXE" nexuscore/core/cmd/nexuscore >"$OUT" 2>&1 \
    && go build -o "$BINDIR/telegramcheck$EXE" nexuscore/core/cmd/telegramcheck >>"$OUT" 2>&1; then
-  if "$BINDIR/telegramcheck$EXE" -telegram "$BINDIR/telegram$EXE" >"$OUT" 2>&1; then
+  if "$BINDIR/telegramcheck$EXE" -core "$BINDIR/nexuscore$EXE" >"$OUT" 2>&1; then
     ok "telegramcheck end-to-end"; grep -E '^(no-start|no-token|bogus-token|live|PASS)' "$OUT" | sed 's/^/      /'
   else
     bad "telegramcheck end-to-end"; sed 's/^/      /' "$OUT"
@@ -219,9 +219,9 @@ step "8. ai module end-to-end (aicheck)"
 # self-skips that part otherwise, like steps 6 and 7 do.
 BINDIR="$(mktemp -d)"
 EXE="$(go env GOEXE)"
-if go build -o "$BINDIR/ai$EXE" nexuscore/modules/ai >"$OUT" 2>&1 \
+if go build -o "$BINDIR/nexuscore$EXE" nexuscore/core/cmd/nexuscore >"$OUT" 2>&1 \
    && go build -o "$BINDIR/aicheck$EXE" nexuscore/core/cmd/aicheck >>"$OUT" 2>&1; then
-  if "$BINDIR/aicheck$EXE" -ai "$BINDIR/ai$EXE" >"$OUT" 2>&1; then
+  if "$BINDIR/aicheck$EXE" -core "$BINDIR/nexuscore$EXE" >"$OUT" 2>&1; then
     ok "aicheck end-to-end"; grep -E '^(no-start|no-config|no-key|round-trip|failure|live|PASS)' "$OUT" | sed 's/^/      /'
   else
     bad "aicheck end-to-end"; sed 's/^/      /' "$OUT"
@@ -248,9 +248,9 @@ step "9. obsidian module end-to-end (obsidiancheck)"
 # that Stop leaves no module process behind.
 BINDIR="$(mktemp -d)"
 EXE="$(go env GOEXE)"
-if go build -o "$BINDIR/obsidian$EXE" nexuscore/modules/obsidian >"$OUT" 2>&1 \
+if go build -o "$BINDIR/nexuscore$EXE" nexuscore/core/cmd/nexuscore >"$OUT" 2>&1 \
    && go build -o "$BINDIR/obsidiancheck$EXE" nexuscore/core/cmd/obsidiancheck >>"$OUT" 2>&1; then
-  if "$BINDIR/obsidiancheck$EXE" -obsidian "$BINDIR/obsidian$EXE" >"$OUT" 2>&1; then
+  if "$BINDIR/obsidiancheck$EXE" -core "$BINDIR/nexuscore$EXE" >"$OUT" 2>&1; then
     ok "obsidiancheck end-to-end"; grep -E '^(no-start|no-config|watch|subfolder|write|no-echo|containment|vault-gone|clean-stop|PASS)' "$OUT" | sed 's/^/      /'
   else
     bad "obsidiancheck end-to-end"; sed 's/^/      /' "$OUT"
@@ -280,9 +280,9 @@ step "10. notepadpp module end-to-end (notepadppcheck)"
 # module process behind.
 BINDIR="$(mktemp -d)"
 EXE="$(go env GOEXE)"
-if go build -o "$BINDIR/notepadpp$EXE" nexuscore/modules/notepadpp >"$OUT" 2>&1 \
+if go build -o "$BINDIR/nexuscore$EXE" nexuscore/core/cmd/nexuscore >"$OUT" 2>&1 \
    && go build -o "$BINDIR/notepadppcheck$EXE" nexuscore/core/cmd/notepadppcheck >>"$OUT" 2>&1; then
-  if "$BINDIR/notepadppcheck$EXE" -notepadpp "$BINDIR/notepadpp$EXE" >"$OUT" 2>&1; then
+  if "$BINDIR/notepadppcheck$EXE" -core "$BINDIR/nexuscore$EXE" >"$OUT" 2>&1; then
     ok "notepadppcheck end-to-end"; grep -E '^(no-start|no-config|watch|subfolder|write|no-echo|containment|folder-gone|clean-stop|PASS)' "$OUT" | sed 's/^/      /'
   else
     bad "notepadppcheck end-to-end"; sed 's/^/      /' "$OUT"
@@ -653,6 +653,31 @@ else
 fi
 
 echo
+
+step "21. one executable, end to end (onecheck)"
+# The only step that runs the *shipping* configuration: one binary, no module
+# binaries, no NEXUSCORE_MODULE_*_COMMAND, no Vite, and a settings file instead
+# of an environment. Everything else here configures its way around whichever
+# part it is testing, so all twenty can pass while the thing an operator
+# actually unzips does not start.
+#
+# It leaves a Core log in test-logs/, because the failure it catches is a module
+# that did not come up and the reason is always in the log.
+BINDIR="$(mktemp -d)"
+EXE="$(go env GOEXE)"
+if go build -o "$BINDIR/nexuscore$EXE" nexuscore/core/cmd/nexuscore >"$OUT" 2>&1 \
+   && go build -o "$BINDIR/onecheck$EXE" nexuscore/core/cmd/onecheck >>"$OUT" 2>&1; then
+  if "$BINDIR/onecheck$EXE" -core "$BINDIR/nexuscore$EXE" -logs "$PWD/test-logs" >"$OUT" 2>&1; then
+    ok "onecheck end-to-end"
+    grep -E '^(boots|settings|dashboard|auth|modules|scenario|reply|transfer|log|PASS)' "$OUT" | sed 's/^/      /'
+  else
+    bad "onecheck end-to-end"; sed 's/^/      /' "$OUT"
+  fi
+else
+  bad "onecheck build"; sed 's/^/      /' "$OUT"
+fi
+rm -rf "$BINDIR"
+
 echo "========================================"
 echo "  TOTAL: $pass passed, $fail failed"
 echo "========================================"

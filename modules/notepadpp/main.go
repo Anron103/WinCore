@@ -31,7 +31,7 @@
 //	NEXUSCORE_NOTEPADPP_FOLDER_PATH   path to the folder to watch (required)
 //
 // See README.md for the event payload shapes and how to run it.
-package main
+package notepadpp
 
 import (
 	modulev1 "nexuscore/proto/gen/go/modulev1"
@@ -41,6 +41,6 @@ import (
 // main is modulekit.Serve: read the two addresses Core supplied, listen, and
 // serve ModuleService until the process ends. The mechanics used to be
 // twenty lines here and in five other modules. docs/KNOWN_BUGS.md KB-20.
-func main() {
+func Serve() {
 	modulekit.Serve("notepadpp", func(c string) modulev1.ModuleServiceServer { return newServer(c) })
 }

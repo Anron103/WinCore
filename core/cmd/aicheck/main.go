@@ -98,10 +98,10 @@ const dummyKey = "sk-aicheck-notARealApiKey-0123456789"
 const testModel = "aicheck-model"
 
 func main() {
-	bin := flag.String("ai", "", "path to the built ai module binary")
+	bin := flag.String("core", "", "path to the built nexuscore binary; the module runs as `nexuscore module ai`")
 	flag.Parse()
 	if *bin == "" {
-		fmt.Fprintln(os.Stderr, "aicheck: -ai <binary> is required")
+		fmt.Fprintln(os.Stderr, "aicheck: -core <binary> is required")
 		os.Exit(2)
 	}
 
@@ -142,7 +142,7 @@ func checkHealthBeforeStart(bin string) error {
 		return fmt.Errorf("pick module address: %w", err)
 	}
 
-	cmd := exec.Command(bin)
+	cmd := exec.Command(bin, "module", "ai")
 	cmd.Env = append(os.Environ(),
 		envModuleAddr+"="+addr,
 		// Never dialled: the module only connects to Core in Start, and Start
@@ -612,7 +612,7 @@ func newHarness(bin string) (*harness, error) {
 	proxy := grpcmodule.New(grpcmodule.Config{
 		Name:        moduleID,
 		ModuleAddr:  addr,
-		Command:     []string{bin},
+		Command:     []string{bin, "module", "ai"},
 		DialTimeout: 30 * time.Second,
 	})
 	if err := mgr.Register(proxy); err != nil {

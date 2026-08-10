@@ -1,4 +1,4 @@
-package main
+package obsidian
 
 // The vault tests moved to proto/modulekit/folderkit with the code it tests
 // (KB-20). This file is empty rather than deleted because the working tree

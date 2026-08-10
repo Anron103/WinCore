@@ -14,7 +14,7 @@
 // backend under "discord.bot_token".
 //
 // See README.md for the event payload shapes and how to run it.
-package main
+package discord
 
 import (
 	modulev1 "nexuscore/proto/gen/go/modulev1"
@@ -24,6 +24,6 @@ import (
 // main is modulekit.Serve: read the two addresses Core supplied, listen, and
 // serve ModuleService until the process ends. The mechanics used to be
 // twenty lines here and in five other modules. docs/KNOWN_BUGS.md KB-20.
-func main() {
+func Serve() {
 	modulekit.Serve("discord", func(c string) modulev1.ModuleServiceServer { return &server{coreAddr: c} })
 }

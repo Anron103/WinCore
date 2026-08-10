@@ -55,15 +55,37 @@ func TestBuildModuleOutOfProcessByAddr(t *testing.T) {
 	}
 }
 
-// An unknown module with neither a command nor an address is a configuration
-// mistake Core should name precisely, not start and fail obscurely.
+// A module this binary does not contain, with neither a command nor an address,
+// is a configuration mistake Core should name precisely rather than start and
+// fail obscurely.
+//
+// The example used to be "discord", which stopped being one when the modules
+// were folded into this binary: Core spawns itself for those now. The check is
+// unchanged in subject and only its example moved — a name nothing can run.
 func TestBuildModuleUnknownNeedsCommandOrAddr(t *testing.T) {
-	_, err := buildModule(config.ModuleSpec{Name: "discord"})
+	_, err := buildModule(config.ModuleSpec{Name: "nosuchmodule"})
 	if err == nil {
-		t.Fatal("buildModule = nil error for an unknown module with no command or address")
+		t.Fatal("buildModule = nil error for a module this binary does not contain")
 	}
-	if !strings.Contains(err.Error(), "NEXUSCORE_MODULE_DISCORD_COMMAND") {
+	if !strings.Contains(err.Error(), "NEXUSCORE_MODULE_NOSUCHMODULE_COMMAND") {
 		t.Errorf("error does not name the setting to fix: %v", err)
+	}
+	if !strings.Contains(err.Error(), "notepadpp") {
+		t.Errorf("error does not list what this binary does contain, which is the "+
+			"first thing you need when you have mistyped a module name: %v", err)
+	}
+}
+
+// A bundled module needs no command at all: Core runs itself as it. This is the
+// whole of "one executable" as configuration sees it, so it gets an assertion
+// rather than being left to onecheck alone.
+func TestBuildModuleBundledNeedsNoCommand(t *testing.T) {
+	mod, err := buildModule(config.ModuleSpec{Name: "notepadpp"})
+	if err != nil {
+		t.Fatalf("buildModule(notepadpp) with no command: %v", err)
+	}
+	if _, ok := mod.(*grpcmodule.Proxy); !ok {
+		t.Fatalf("built %T, want *grpcmodule.Proxy — a bundled module is still its own process", mod)
 	}
 }
 

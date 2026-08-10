@@ -104,10 +104,10 @@ const changeTimeout = 30 * time.Second
 const quietWindow = 4 * time.Second
 
 func main() {
-	bin := flag.String("obsidian", "", "path to the built obsidian module binary")
+	bin := flag.String("core", "", "path to the built nexuscore binary; the module runs as `nexuscore module obsidian`")
 	flag.Parse()
 	if *bin == "" {
-		fmt.Fprintln(os.Stderr, "obsidiancheck: -obsidian <binary> is required")
+		fmt.Fprintln(os.Stderr, "obsidiancheck: -core <binary> is required")
 		os.Exit(2)
 	}
 
@@ -142,7 +142,7 @@ func checkHealthBeforeStart(bin string) error {
 		return fmt.Errorf("pick module address: %w", err)
 	}
 
-	cmd := exec.Command(bin)
+	cmd := exec.Command(bin, "module", "obsidian")
 	cmd.Env = append(os.Environ(),
 		envModuleAddr+"="+addr,
 		// Never dialled: the module only connects to Core in Start, and Start
@@ -520,7 +520,7 @@ func newHarness(bin string) (*harness, error) {
 	proxy := grpcmodule.New(grpcmodule.Config{
 		Name:        moduleID,
 		ModuleAddr:  addr,
-		Command:     []string{bin},
+		Command:     []string{bin, "module", "obsidian"},
 		DialTimeout: 30 * time.Second,
 	})
 	if err := mgr.Register(proxy); err != nil {

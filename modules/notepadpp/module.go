@@ -1,4 +1,4 @@
-package main
+package notepadpp
 
 import (
 	"context"
@@ -198,9 +198,9 @@ func (s *server) Start(_ context.Context, _ *modulev1.StartRequest) (_ *modulev1
 	//    What this does *not* buy: SubscribeEvents returns a stream as soon as
 	//    the RPC is sent, so Core's handler may not have taken out the bus
 	//    subscription yet when Start returns, and a write request published in
-	//    that window reaches nobody. There is no readiness signal in the
-	//    contract to wait for. It is microseconds in practice, and a publisher
-	//    that cares can republish (notepadppcheck does).
+	//    that window reaches nobody. Core sends a readiness header once
+	//    the subscription exists (grpcmodule.SubscribeReadyHeader, KB-11); the
+	//    census below waits on it. Nothing else here needs to.
 	stream, err := core.SubscribeEvents(runCtx, &modulev1.SubscribeEventsRequest{Pattern: topicWriteRequest})
 	if err != nil {
 		return nil, fmt.Errorf("notepadpp: subscribe %s: %w", topicWriteRequest, err)

@@ -68,10 +68,10 @@ const (
 const dummyToken = "MTIzNDU2Nzg5MDEyMzQ1Njc4.GaBcDe.thisIsNotARealDiscordBotTokenXXXXXXXXXXX"
 
 func main() {
-	bin := flag.String("discord", "", "path to the built discord module binary")
+	bin := flag.String("core", "", "path to the built nexuscore binary; the module runs as `nexuscore module discord`")
 	flag.Parse()
 	if *bin == "" {
-		fmt.Fprintln(os.Stderr, "discordcheck: -discord <binary> is required")
+		fmt.Fprintln(os.Stderr, "discordcheck: -core <binary> is required")
 		os.Exit(2)
 	}
 
@@ -292,7 +292,7 @@ func newHarness(bin string) (*harness, error) {
 	proxy := grpcmodule.New(grpcmodule.Config{
 		Name:        moduleID,
 		ModuleAddr:  addr,
-		Command:     []string{bin},
+		Command:     []string{bin, "module", "discord"},
 		DialTimeout: 30 * time.Second,
 	})
 	if err := mgr.Register(proxy); err != nil {

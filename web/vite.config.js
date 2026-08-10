@@ -14,6 +14,9 @@ const CORE_TARGET = process.env.NEXUSCORE_CORE_URL || 'http://localhost:8080'
 
 export default defineConfig({
   plugins: [react()],
+  // Built straight into the Go package that embeds it. The output is committed
+  // for the reason proto/gen is: a fresh checkout has to build without npm.
+  build: { outDir: '../core/internal/dashboard/dist', emptyOutDir: true },
   server: {
     proxy: {
       // http-proxy streams responses, so GET /api/v1/events/stream works as

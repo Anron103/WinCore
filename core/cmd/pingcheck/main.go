@@ -28,10 +28,10 @@ import (
 )
 
 func main() {
-	pingBin := flag.String("ping", "", "path to the built ping module binary")
+	pingBin := flag.String("core", "", "path to the built nexuscore binary; the module runs as `nexuscore module ping`")
 	flag.Parse()
 	if *pingBin == "" {
-		fmt.Fprintln(os.Stderr, "pingcheck: -ping <binary> is required")
+		fmt.Fprintln(os.Stderr, "pingcheck: -core <binary> is required")
 		os.Exit(2)
 	}
 
@@ -68,7 +68,7 @@ func run(pingBin string) error {
 	proxy := grpcmodule.New(grpcmodule.Config{
 		Name:        "ping",
 		ModuleAddr:  moduleAddr,
-		Command:     []string{pingBin},
+		Command:     []string{pingBin, "module", "ping"},
 		DialTimeout: 10 * time.Second,
 	})
 	if err := mgr.Register(proxy); err != nil {

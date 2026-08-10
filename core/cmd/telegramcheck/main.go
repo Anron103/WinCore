@@ -76,10 +76,10 @@ const (
 const dummyToken = "123456789:AAF-thisIsNotARealTelegramBotTokenXXXXXXXX"
 
 func main() {
-	bin := flag.String("telegram", "", "path to the built telegram module binary")
+	bin := flag.String("core", "", "path to the built nexuscore binary; the module runs as `nexuscore module telegram`")
 	flag.Parse()
 	if *bin == "" {
-		fmt.Fprintln(os.Stderr, "telegramcheck: -telegram <binary> is required")
+		fmt.Fprintln(os.Stderr, "telegramcheck: -core <binary> is required")
 		os.Exit(2)
 	}
 
@@ -117,7 +117,7 @@ func checkHealthBeforeStart(bin string) error {
 		return fmt.Errorf("pick module address: %w", err)
 	}
 
-	cmd := exec.Command(bin)
+	cmd := exec.Command(bin, "module", "telegram")
 	cmd.Env = append(os.Environ(),
 		envModuleAddr+"="+addr,
 		// Never dialled: the module only connects to Core in Start, and Start
@@ -361,7 +361,7 @@ func newHarness(bin string) (*harness, error) {
 	proxy := grpcmodule.New(grpcmodule.Config{
 		Name:        moduleID,
 		ModuleAddr:  addr,
-		Command:     []string{bin},
+		Command:     []string{bin, "module", "telegram"},
 		DialTimeout: 30 * time.Second,
 	})
 	if err := mgr.Register(proxy); err != nil {

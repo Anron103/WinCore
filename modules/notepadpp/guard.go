@@ -1,4 +1,4 @@
-package main
+package notepadpp
 
 // The self-write guard moved to proto/modulekit/folderkit (KB-20): it was
 // byte-identical in this module and in modules/obsidian, and every fix to it had to be

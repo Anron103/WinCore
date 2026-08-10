@@ -1470,7 +1470,23 @@ items from "worth doing" into "now load-bearing".
 
 ## Act on these — Part 9: one executable, configured from a web page
 
-**Agreed, not built.** Asked for as: *one executable for core with hooks to
+> **Built, 2026-08-10.** All three steps. `nexuscore` is one binary that serves
+> the dashboard, runs any module as `nexuscore module <id>`, and reads a
+> `nexuscore.json` beside itself that a browser writes over
+> `PUT /api/v1/settings`. `core/cmd/onecheck` is autotest step 21 and asserts
+> the whole of it against the shipping configuration. What is left is the
+> settings *page* — the API half is done, the UI half is not, so today the file
+> is written with curl or by hand.
+>
+> Two things changed from the plan below. Modules became subcommands of one
+> binary rather than staying separate executables, which made the build simpler
+> rather than harder: five `go build`s became one, and the shared gRPC and
+> protobuf code is linked once instead of five times — 86 MB of binaries became
+> 23 MB. And the settings file is applied by exporting what it names into the
+> environment before `config.Load`, so environment variables still win and no
+> existing deployment or harness changed behaviour.
+
+**The original plan, as agreed.** Asked for as: *one executable for core with hooks to
 execute modules from CLI or from web*, and *all configuration done on a web
 page* except the secrets-at-rest key. Three steps, each shippable alone.
 
