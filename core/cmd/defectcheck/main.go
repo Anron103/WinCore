@@ -31,6 +31,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -52,6 +53,7 @@ import (
 	"nexuscore/core/internal/rules"
 	"nexuscore/core/internal/secrets"
 	"nexuscore/core/internal/store/memstore"
+	"nexuscore/core/internal/store/pgstore"
 	"nexuscore/core/internal/workflows"
 	"nexuscore/proto/modulekit/folderkit"
 )
@@ -105,6 +107,7 @@ func main() {
 		{"KB-29", "FIXED", "autotest.sh gives each run its own output file", checkAutotestOutputPerRun},
 		{"KB-30", "FIXED", "the rules API exists, so no active document may say otherwise", checkRulesAPIDocumented},
 		{"KB-30", "FIXED", "every document in docs/ has a row in README.md saying what it answers", checkDocsIndexed},
+		{"KB-30", "FIXED", "the suite counts the documents quote are the counts the suites produce", checkQuotedCountsAreCurrent},
 		{"KB-30", "FIXED", "pgstore.Open touches no table, so a missing one is not a boot failure", checkOpenTouchesNoTable},
 		{"KB-31", "OPEN", "a non-positive ?limit= silently becomes 100, not 'no limit'", checkLimitSilentlyDefaults},
 		{"KB-33", "OPEN", "a workflow step is not counted by the rule engine's budget", checkWorkflowBypassesSpendLimit},
@@ -113,7 +116,10 @@ func main() {
 		{"KB-50", "FIXED", "a module's settings are read per instance, not from a constant", checkInstanceSettingsAreConfiguration},
 		{"KB-51", "FIXED", "a lock naming a recycled pid is reclaimed; a live holder still refuses", checkRecycledPIDReclaimed},
 		{"KB-52", "FIXED", "the secrets file's location is configuration, not machine-wide only", checkSecretsPathConfigurable},
+		{"KB-62", "FIXED", "an unreachable database is 'not checked'; one that answers and fails is a finding", checkUnreachableIsDialOnly},
+		{"KB-62", "FIXED", "onecheck starts its Core with no ambient NEXUSCORE_ setting", checkOnecheckEnvHermetic},
 	}
+	totalChecks = len(checks)
 
 	var failed int
 	for _, c := range checks {
@@ -237,6 +243,101 @@ func checkRulesAPIDocumented() error {
 // a ping and nothing else. Reading the source is the only way to assert that
 // here — an actual boot needs a database — but it is the assertion that matters,
 // because the claim was about what Open does, not about what Postgres says.
+// checkUnreachableIsDialOnly holds the line pgstore.Unreachable draws: a dial
+// that never completed means no database was reached and nothing about pgstore
+// was checked, while a server that answers and then fails is a finding. Three
+// callers skip or fail on that answer — the pgstore integration tests,
+// synccheck's two-node half, and through them the verdict ./autotest.sh prints.
+//
+// The half that is easy to lose while tidying is the second one, and it has
+// already been lost once: the predicate lived in synccheck first and accepted
+// *any* *net.OpError, so a server that accepted the connection and then dropped
+// it mid-handshake was announced as "nothing is listening there" — a false
+// sentence, printed by a check that had quietly stopped checking. KB-62.
+func checkUnreachableIsDialOnly() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. Nothing listening. Take a port and give it straight back, so the
+	//    address is one this machine has just proved it can bind and is not
+	//    using — a hardcoded port could belong to something real.
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return fmt.Errorf("reserving a closed port: %w", err)
+	}
+	closed := probe.Addr().String()
+	probe.Close()
+
+	if _, err := pgstore.Open(ctx, "postgres://u:p@"+closed+"/db?sslmode=disable"); err == nil {
+		return fmt.Errorf("something answered on %s in the moment after it was released, "+
+			"so the refused-dial half of this check did not run", closed)
+	} else if !pgstore.Unreachable(err) {
+		return fmt.Errorf("a refused dial is no longer read as unreachable, so a database nobody started "+
+			"is about to be reported as a pgstore defect again: %v", err)
+	}
+
+	// 2. A server that accepts and then hangs up. SetLinger(0) makes the close
+	//    send RST, which is what a Postgres dying mid-handshake looks like from
+	//    the client; the error is then a *net.OpError with Op "read", the exact
+	//    shape the old predicate mistook for an empty address.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return fmt.Errorf("starting the hangs-up listener: %w", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			if tc, ok := c.(*net.TCPConn); ok {
+				_ = tc.SetLinger(0)
+			}
+			c.Close()
+		}
+	}()
+
+	if _, err := pgstore.Open(ctx, "postgres://u:p@"+ln.Addr().String()+"/db?sslmode=disable"); err == nil {
+		return errors.New("a listener that hangs up completed a Postgres handshake, which cannot happen")
+	} else if pgstore.Unreachable(err) {
+		return fmt.Errorf("a server that answered and then hung up is being read as unreachable, so a real "+
+			"failure would be skipped and announced as 'nothing is listening there': %v", err)
+	}
+	return nil
+}
+
+// checkOnecheckEnvHermetic holds onecheck's environment closed.
+//
+// onecheck is the one harness that runs the shipping configuration, and it used
+// to hand the Core it starts the whole of os.Environ(). That failed twice over:
+// a NEXUSCORE_DATABASE_URL left in the shell by MANUAL_TESTS §6 stopped the boot
+// and was reported as "Core never answered /healthz", naming nothing that leads
+// back to the shell; and because the environment wins over the settings file by
+// design (config.ApplyFile), any other exported NEXUSCORE_ variable silently
+// supplied a setting the check's own file names — while the check went on
+// printing that the file had supplied it. KB-62.
+//
+// This is a source check because the behaviour only shows itself when the
+// operator's shell happens to carry the variable, which is exactly the condition
+// a regression check cannot arrange for itself.
+func checkOnecheckEnvHermetic() error {
+	src, err := os.ReadFile(repoFile("core/cmd/onecheck/main.go"))
+	if err != nil {
+		return fmt.Errorf("read onecheck/main.go: %w", err)
+	}
+	body := string(src)
+	if strings.Contains(body, "cmd.Env = append(os.Environ()") {
+		return errors.New("onecheck hands its Core the ambient environment again: a NEXUSCORE_ variable " +
+			"exported in the operator's shell now overrides the settings file this check exists to prove is read")
+	}
+	if !strings.Contains(body, "cmd.Env = append(hermeticEnv()") {
+		return errors.New("onecheck no longer builds its Core's environment with hermeticEnv(); if that moved, " +
+			"this check has to follow it rather than be deleted")
+	}
+	return nil
+}
+
 func checkOpenTouchesNoTable() error {
 	src, err := os.ReadFile(repoFile("core/internal/store/pgstore/pgstore.go"))
 	if err != nil {
@@ -883,6 +984,99 @@ func checkDocsIndexed() error {
 		}
 	}
 	return nil
+}
+
+// totalChecks is len(checks), published so that a check can assert the number
+// the documents quote is the number this binary prints. Set in main() before
+// any check runs, for the same reason resolvedRoot is.
+var totalChecks int
+
+var (
+	// quotedSteps finds a documented claim about how long autotest.sh is.
+	quotedSteps = regexp.MustCompile(`(\d+) steps`)
+	// quotedChecksHold finds a document quoting this binary's own PASS line.
+	quotedChecksHold = regexp.MustCompile("all (\\d+) checks hold")
+	// autotestStep matches the step lines autotest.sh announces.
+	autotestStep = regexp.MustCompile(`(?m)^step "`)
+)
+
+// checkQuotedCountsAreCurrent asserts that the counts the documents quote for
+// autotest.sh and for defectcheck are the counts those two actually produce.
+//
+// Both had rotted, in the direction that costs a session the most time. A
+// quoted count is read as the expected result: someone told "all 24 checks
+// hold" who sees 33, or "20 steps" who sees 21, has been handed evidence that a
+// green tree is broken. That is KB-35's failure — a wrong verdict out of a
+// wrong oracle — moved out of the harness and into the prose about it.
+//
+// The oracle is authoritative for both: autotest.sh's own step lines, and
+// len(checks). Two limits, stated because they are why this check is not
+// bigger:
+//
+//   - scenario-test.sh's count is deliberately not checked. It is knowable only
+//     by running the script for ninety seconds, and comparing the two documents
+//     that quote it would pass while both were stale. A check that can miss is
+//     worse than none, because it gets believed.
+//   - A "N steps" claim counts only near a mention of autotest.sh. A bare one
+//     further off is invisible here; the sites that had gone stale were all
+//     within the window, but that is an observation, not a guarantee.
+func checkQuotedCountsAreCurrent() error {
+	script, err := os.ReadFile(repoFile("autotest.sh"))
+	if err != nil {
+		return fmt.Errorf("read autotest.sh: %w", err)
+	}
+	steps := len(autotestStep.FindAllIndex(script, -1))
+	if steps == 0 {
+		return errors.New(`autotest.sh announces no steps ('step "…"'), so its length cannot be established here`)
+	}
+
+	quoted := 0
+	for _, doc := range activeDocs {
+		b, err := os.ReadFile(repoFile(doc))
+		if err != nil {
+			return fmt.Errorf("read %s: %w", doc, err)
+		}
+		lines := strings.Split(string(b), "\n")
+		for i, line := range lines {
+			if m := quotedSteps.FindStringSubmatch(line); m != nil && nearAutotestMention(lines, i) {
+				if m[1] != strconv.Itoa(steps) {
+					return fmt.Errorf("%s:%d says autotest.sh is %s steps; it announces %d. A quoted count is the reader's expected result, so a stale one reports a green suite as broken", doc, i+1, m[1], steps)
+				}
+			}
+			if m := quotedChecksHold.FindStringSubmatch(line); m != nil {
+				quoted++
+				if m[1] != strconv.Itoa(totalChecks) {
+					return fmt.Errorf("%s:%d quotes `all %s checks hold`; defectcheck prints %d", doc, i+1, m[1], totalChecks)
+				}
+			}
+		}
+	}
+	if quoted == 0 {
+		return errors.New("no active document quotes `all N checks hold` any more: FIXING.md §0.2 is what tells a session what a good defectcheck run looks like, and this check holds nothing once it goes")
+	}
+	return nil
+}
+
+// nearAutotestMention reports whether line i is close enough to a mention of
+// autotest.sh to be a claim about it. The count is often a line or two below
+// the command block rather than beside it — OPERATIONS.md quoted its own three
+// lines under the fence — so a same-line test would miss most of the sites that
+// had gone stale.
+func nearAutotestMention(lines []string, i int) bool {
+	const window = 6
+	lo, hi := i-window, i+window
+	if lo < 0 {
+		lo = 0
+	}
+	if hi >= len(lines) {
+		hi = len(lines) - 1
+	}
+	for j := lo; j <= hi; j++ {
+		if strings.Contains(lines[j], "autotest.sh") {
+			return true
+		}
+	}
+	return false
 }
 
 // quotedPlaceholders are placeholders that a shell parses happily, so only

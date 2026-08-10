@@ -29,17 +29,8 @@ import (
 // deploy/migrations/0006_module_records_sync.sql applied and wal_level =
 // logical.
 func TestPgstoreSyncApplier(t *testing.T) {
-	dsn := os.Getenv("NEXUSCORE_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("NEXUSCORE_DATABASE_URL not set — skipping pgstore sync integration test")
-	}
-
 	ctx := context.Background()
-	s, err := Open(ctx, dsn)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer s.Close()
+	s := openTestStore(t, ctx)
 
 	if err := s.LogicalReplicationReady(ctx); err != nil {
 		t.Skipf("this server cannot do logical replication, so there is nothing to test here: %v", err)
@@ -122,8 +113,9 @@ func TestPgstoreSyncApplier(t *testing.T) {
 
 	// The peer catalog read is the one call that leaves the machine. Pointed
 	// at this same database it is still a real round trip through the driver,
-	// and it must see what was just created here.
-	peerPubs, err := s.PeerPublications(ctx, dsn)
+	// and it must see what was just created here. openTestStore has already
+	// established that this address answers, so re-reading it here is safe.
+	peerPubs, err := s.PeerPublications(ctx, os.Getenv("NEXUSCORE_DATABASE_URL"))
 	if err != nil {
 		t.Fatalf("PeerPublications: %v", err)
 	}
@@ -142,17 +134,8 @@ func TestPgstoreSyncApplier(t *testing.T) {
 // migration's default rather than with an empty string — the same value
 // memstore assigns, so the two backends agree about a row they both hold.
 func TestPgstoreRecordSyncColumns(t *testing.T) {
-	dsn := os.Getenv("NEXUSCORE_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("NEXUSCORE_DATABASE_URL not set — skipping pgstore record scope test")
-	}
-
 	ctx := context.Background()
-	s, err := Open(ctx, dsn)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer s.Close()
+	s := openTestStore(t, ctx)
 
 	tag := fmt.Sprintf("pgscope-%d", time.Now().UnixNano())
 

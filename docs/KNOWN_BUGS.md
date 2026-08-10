@@ -10,7 +10,7 @@ still has a regression check in `core/cmd/defectcheck`, and each still carries
 the reasoning a future change needs in order not to undo it. They moved so that
 this file answers one question only: *what is broken right now.*
 
-**The index below stays complete.** All 61 entries are listed, fixed and live
+**The index below stays complete.** All 62 entries are listed, fixed and live
 alike, and the last column says which file holds the body. Source comments
 across the tree cite `docs/KNOWN_BUGS.md KB-N`; every one of those still lands
 here and is forwarded from this table, so nothing was orphaned by the split.
@@ -110,6 +110,7 @@ Ordered by how much they block the system doing what it was built for.
 | [KB-59](#kb-59) | §9 never stored the tokens its modules read, §8's leftovers flooded its only output, and its checks were unrunnable | **FIXED** (docs) | manual: §9.2–§9.4 — Windows, live Core, 2026-08-08; the fixed blocks replayed against a real Core | here |
 | [KB-60](#kb-60) | A unit test asserting "nothing is set" read the operator's own exported variable, and §6's teardown left two more behind | **FIXED** | `go test` with the variables exported, before and after; manual: `./autotest.sh` after §9 — Windows, 2026-08-08 | here |
 | [KB-61](#kb-61) | §9.5 ran in a window that had none of its variables, so it wrote to the filesystem root; and §9 never said a folder census is opt-in | **FIXED** | `defectcheck`, and the census chain replayed with the setting off and on — 2026-08-09 | here |
+| [KB-62](#kb-62) | A stale `NEXUSCORE_DATABASE_URL` made the `pgstore` tests and `onecheck` report an absent database as a defect in the code | **FIXED** | `defectcheck` ×2, the suite run with the variable unset / unreachable / unresolvable / answering-but-not-PostgreSQL — 2026-08-10 | here |
 
 ## The live worklist
 
@@ -2070,6 +2071,16 @@ with one member, now zero. *Mitigation:* `go test` already fails loudly when it
 happens, which is how this was found; §0.2 rule 3 and the block at the top of
 `MANUAL_TESTS.md` remain the operator-side answer.
 
+> **The paragraph above was wrong about the size of the class, and
+> [KB-62](#kb-62) is the correction.** "One member, now zero" was a count of the
+> places that had been *looked at*, not of the places that had the property, and
+> it was written without a search. Two more were found the next time somebody ran
+> the suite in a §6 window: `onecheck` handed its Core the whole of
+> `os.Environ()`, and the `pgstore` tests reported a database nobody had started
+> as a `pgstore` failure. The mitigation named here — "`go test` fails loudly" —
+> is the mechanism, not the answer: failing loudly about the wrong thing is what
+> both of them did.
+
 **Refuse.** Making `autotest.sh` clear `NEXUSCORE_*` before step 4. It would
 have hidden this test's defect instead of fixing it, and step 4 is *supposed* to
 see `NEXUSCORE_DATABASE_URL` — that is how the `pgstore` tests run against a
@@ -2358,6 +2369,129 @@ including stale reclaim, corrupt-file reclaim, release-ownership and the
 liveness check itself) and `./scenario-test.sh` checks 6 and 7. The
 cross-machine half has no check, because it is deferred rather than built —
 see its entry in the live worklist above.
+
+---
+
+## KB-62
+### Two harnesses reported an absent database as a defect in the code
+
+**Status: FIXED.** Found by running `./autotest.sh` on Windows in a shell that
+still had `NEXUSCORE_DATABASE_URL` exported from an earlier session, with no
+PostgreSQL running. Two steps of twenty-one failed, neither of them a defect in
+Core, and the suite's own summary said so in a way that pointed nowhere:
+
+```console
+== 4. go test ==
+      --- FAIL: TestPgstoreRoundTrip (0.00s)
+          pgstore_test.go:32: Open: pgstore: ping: dial tcp 127.0.0.1:5432:
+          connectex: No connection could be made because the target machine actively refused it.
+      … six more, identically ×7
+== 21. one executable, end to end (onecheck) ==
+FAIL  onecheck end-to-end
+      FAIL: Core never answered /healthz on http://127.0.0.1:56275
+========================================
+  TOTAL: 24 passed, 2 failed
+========================================
+```
+
+**Reproduce.** From the repository root, with nothing listening on 5432:
+
+```bash
+export NEXUSCORE_DATABASE_URL="postgres://nexuscore:nexuscore@127.0.0.1:5432/nexuscore?sslmode=disable"
+go test nexuscore/core/internal/store/pgstore/...          # 7 FAIL, before the fix
+go build -o /tmp/nexuscore nexuscore/core/cmd/nexuscore
+go build -o /tmp/onecheck  nexuscore/core/cmd/onecheck
+/tmp/onecheck -core /tmp/nexuscore                          # Core never answered /healthz
+```
+
+**Why, the first one.** The `pgstore` tests skip when `NEXUSCORE_DATABASE_URL`
+is unset, which is the right instinct asked of the wrong thing: the question
+that decides whether they can run is not *is the variable set* but *is a
+database there*. A variable naming a database that is gone — which is what
+[KB-60](#kb-60)'s §6 teardown leaves behind — sent all seven into
+`t.Fatalf("Open: …")`. `FAIL` in that column asserts that `pgstore` is broken.
+Nothing in that run had reached `pgstore` at all.
+
+**Why, the second one.** `onecheck` built its Core's environment with
+`append(os.Environ(), …)`. Two consequences, and the loud one is the lesser:
+
+- `NEXUSCORE_DATABASE_URL` reached a Core that `onecheck` intends to run on
+  `memstore`. Core is right to exit — it was pointed at a database and could not
+  have it — so the check reported the only thing it could see, `Core never
+  answered /healthz`, naming nothing that leads back to the shell.
+- Quieter, and the reason this is filed rather than shrugged at: the environment
+  **wins** over the settings file by design (`config.ApplyFile`, and the reason
+  is written there). Every other exported `NEXUSCORE_` variable therefore
+  supplied a setting `onecheck`'s own settings file names, while the check went
+  on printing *the file supplied the listen address, module list and both folder
+  paths*. The failing run showed `settings=5` where the file holds seven; two had
+  been taken from the shell and the line above still claimed the file. A check
+  that overstates what it proved is the failure `onecheck` exists to prevent,
+  occurring in `onecheck`.
+
+**The fix.**
+
+- `pgstore.Unreachable(err)` — one exported predicate beside `Open`, whose
+  errors it classifies. True only for a `*net.OpError` with `Op` `"dial"`: the
+  connection was never established, so no server was reached.
+- The seven tests route through one `openTestStore` helper, which skips on
+  `Unreachable` and still `t.Fatalf`s on everything else. Eight repeated lines
+  per test became two, so there is now one place where this decision is made.
+- `onecheck` builds its child environment with `hermeticEnv()`, dropping every
+  `NEXUSCORE_` variable before adding the six it owns. `clustercheck`,
+  `synccheck` and `scenario-test.sh` all did this already; `onecheck` was the
+  one that did not.
+- `synccheck` was asking the same question with the same type and getting it
+  slightly wrong — *any* `*net.OpError` counted — and now calls `Unreachable`
+  too. See *Why it works*.
+
+**Why it works.** The predicate is a type, not a substring. Connection-refused
+reads differently on every platform (`connectex: No connection could be made…`
+on Windows, `connect: connection refused` on Linux), so a check that greps for
+one behaves differently depending on who runs it; and `syscall.ECONNREFUSED` is
+not what Windows returns either ([golang/go#45621](https://github.com/golang/go/issues/45621)),
+so that spelling passes on a Linux CI box and quietly stops working on the
+machine this ships to. `Op == "dial"` is the part that carries the other half of
+the meaning: a server that accepts the connection and then drops it mid-handshake
+fails with the same `*net.OpError` carrying `Op` `"read"`. Something *is*
+listening in that case, so it is a finding — which is exactly what `synccheck`'s
+own comment promised and its code did not do.
+
+**Where the fix fails, and the mitigation.** A `pgstore` regression that breaks
+the DSN itself — mangling the port, say — would produce a dial failure against a
+database that is genuinely running, and these tests would skip rather than fail.
+The window is narrow (the skip prints the address it dialled, beside a database
+the operator knows they started) and it is not the only net: Core fails at boot
+on the same error, `onecheck` and `scenario-test.sh` run a real Core, and
+`synccheck` refuses a `memstore` Core by design. *Mitigation:* the skip is
+never silent — it names the address and says *pgstore was not checked here*.
+
+**Refuse.**
+
+- **Deleting the `pgstore` tests, or making them skip on any `Open` error.**
+  Skipping on any error is a guard that can never miss: break the SQL and the
+  suite goes green. The line has to be *unreachable*, not *unhappy*.
+- **Making `autotest.sh` clear `NEXUSCORE_*` before step 4.** [KB-60](#kb-60)
+  already refused this and the reason still holds: step 4 is *supposed* to see
+  `NEXUSCORE_DATABASE_URL`, because that is how the `pgstore` tests run against a
+  real database when you have one. The harness had to stop miscounting; the
+  suite had to keep caring.
+- **Telling the operator to `unset` it and closing this.** That is the fix that
+  works on the run where somebody remembers, which is the same non-fix
+  [KB-60](#kb-60) settled for and the reason there was a second occurrence to
+  find.
+
+**Verified by** `defectcheck` ×2 — `Unreachable` classifying a refused dial and
+an accepted-then-reset connection, and `onecheck`'s environment held closed —
+plus the suite run four ways: variable unset, set with nothing listening, set to
+a host that does not resolve, and set to an open port that is not PostgreSQL
+(that last one still fails, which is the point). `onecheck` was re-run with
+`NEXUSCORE_DATABASE_URL`, `NEXUSCORE_MODULES=ping`, `NEXUSCORE_RULES_ENABLED=0`
+and `NEXUSCORE_SCENARIO_ENABLED=0` all exported: it passes, the settings file
+supplies all seven settings, and `ping` never starts. Both fixes were watched
+failing with the fix removed. **Not verified:** the tests' own assertions against
+a real PostgreSQL — there is none in this sandbox ([FIXING.md](FIXING.md) §0.4),
+and that half is [MANUAL_TESTS.md](MANUAL_TESTS.md) §6's.
 
 ---
 

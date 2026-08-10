@@ -61,6 +61,38 @@ const (
 	settled = 30 * time.Second
 )
 
+// hermeticEnv is this process's environment with every NEXUSCORE_ setting
+// removed, so the Core started below is configured by its settings file and by
+// the handful of variables named at the call site — and by nothing the operator
+// happens to have exported into the shell they ran the suite from.
+//
+// Inheriting os.Environ() whole made this check a hostage to that shell, in two
+// ways that look nothing alike:
+//
+//   - A NEXUSCORE_DATABASE_URL left behind by MANUAL_TESTS §6, whose teardown
+//     stops the containers and does not unset the variables, points Core at a
+//     database that is gone. Core exits before it listens, and the check reports
+//     "Core never answered /healthz" — true, useless, and naming nothing that
+//     leads back to the shell.
+//   - Quieter and worse: the environment *wins* over the settings file by
+//     design (config.ApplyFile), so any other exported NEXUSCORE_ variable
+//     silently supplied a setting this file names. The line below prints
+//     "the file supplied the listen address, module list and both folder paths"
+//     while the file supplied fewer than it says. A check that overstates what
+//     it proved is the failure this command exists to prevent.
+//
+// clustercheck, synccheck and scenario-test.sh all drop the prefix already.
+// This was the one that did not.
+func hermeticEnv() []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "NEXUSCORE_") {
+			env = append(env, kv)
+		}
+	}
+	return env
+}
+
 func run(coreBin, logDir string) error {
 	work, err := os.MkdirTemp("", "onecheck-*")
 	if err != nil {
@@ -129,7 +161,7 @@ func run(coreBin, logDir string) error {
 
 	cmd := exec.Command(coreBin)
 	cmd.Stdout, cmd.Stderr = logFile, logFile
-	cmd.Env = append(os.Environ(),
+	cmd.Env = append(hermeticEnv(),
 		"NEXUSCORE_ADMIN_TOKEN="+token,
 		"NEXUSCORE_WEBHOOK_SECRET=onecheck-secret",
 		"NEXUSCORE_SECRETS_FORCE_FILE=1",

@@ -257,7 +257,7 @@ Do **not** start the PC+server split until 1–4 run on one node. §6.
 ## 5. Tests
 
 Strong where it is strong: 56 test files, per-package and honest about what they
-prove; `autotest.sh` (20 steps); `smoke-test.sh` (HTTP surface); `scenario-test.sh`
+prove; `autotest.sh` (21 steps); `smoke-test.sh` (HTTP surface); `scenario-test.sh`
 (8 whole-system checks); `defectcheck` executing the defect register. The comment
 block at the top of `scenario-test.sh` — "all of it passes while the system as a
 whole cannot do the thing it is for" — diagnosed this exact class of gap before I

@@ -34,7 +34,7 @@ and then its `defectcheck` case goes with it, in the same change.
 | [KB-19](#kb-19) | `store.Store` carried two unrelated responsibilities | **FIXED** | compiles; no behaviour to check |
 | [KB-21](#kb-21) | Cosmetic: error prefixes, body messages, stale comments, missing docs | **FIXED** | `defectcheck` ×2 |
 | [KB-29](#kb-29) | `autotest.sh` failed a green tree and blamed another run's output | **FIXED** | reproduced live, then `defectcheck` |
-| [KB-30](#kb-30) | `OPERATIONS.md` described a Core that had not existed for three plans | **FIXED** | `defectcheck` ×2 |
+| [KB-30](#kb-30) | `OPERATIONS.md` described a Core that had not existed for three plans | **FIXED** | `defectcheck` ×3 |
 | [KB-32](#kb-32) | Migrations added after the first `docker compose up` are never applied | **FIXED** (docs) | not checked — needs Docker |
 | [KB-35](#kb-35) | `defectcheck` reported a missing file as a regression | **FIXED** | `root_test.go` ×5, `autotest.sh` step 17 ×2 |
 | [KB-36](#kb-36) | A crash mid-write to the secrets file lost every credential | **FIXED** | `secrets` package tests ×13 |
@@ -807,7 +807,11 @@ for as long as nobody re-derives it.
   checklist item — "grep the prose docs for the behaviour this plan changed" —
   and, better, moving the falsifiable claims into `defectcheck` where they can
   fail the build. Two of the four here are now checked (see KB-31 and
-  `defectcheck`'s `KB-30` case).
+  `defectcheck`'s `KB-30` case). A third class joined them on 2026-08-10: the
+  suite counts the documents quote. `autotest.sh` had grown a 21st step while
+  six documents still said 20 and `OPERATIONS.md` said 12, and `defectcheck`
+  had grown from 24 checks to 34 while §0.2 still quoted 24 — the number a
+  session compares its own run against.
 - **A doc check cannot cover claims needing PostgreSQL**, which is exactly the
   boot-fatality row. *Mitigation:* `defectcheck` reports it `NOT CHECKED` with
   the reason, the convention this file already uses.

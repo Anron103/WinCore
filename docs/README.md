@@ -38,7 +38,7 @@ needs a row, and a row needs a question no other row already answers.
 ## Where the project is
 
 Feature-complete since Plan N, the workflow engine. Everything since has been
-stabilisation. `./autotest.sh` is 20 steps — **run it from the repository
+stabilisation. `./autotest.sh` is 21 steps — **run it from the repository
 root**, because `defectcheck` opens source files by relative path.
 
 **A green run covers less than it looks like**: nine register entries are

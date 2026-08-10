@@ -15,23 +15,49 @@ import (
 	"nexuscore/core/internal/tasks"
 )
 
+// openTestStore opens the database these integration tests need, or skips them.
+//
+// Two different things stop these tests and they are not the same verdict.
+// NEXUSCORE_DATABASE_URL unset means nobody asked for them. The variable set
+// with nothing answering at the address it names means they *could not run* —
+// a stale pointer left in a shell by MANUAL_TESTS §6's teardown is the usual
+// way — and a test that could not run has learned nothing about pgstore.
+// Reporting that as FAIL says "pgstore is broken", which is a claim this run
+// has no evidence for, and it reddens a suite line operators then learn to
+// ignore. Both cases skip; only the second says which address went unanswered.
+//
+// Everything else still fails, which is what keeps this from becoming a guard
+// that can never miss: a server that answers without being usable (EOF, a
+// refused password, a missing database) is a verdict, and once a database
+// really is there every Open failure reaches t.Fatalf as before. Break
+// pgstore's SQL and these tests still go red — Unreachable draws that line, and
+// documents why it is drawn by type rather than by message.
+func openTestStore(t *testing.T, ctx context.Context) *Store {
+	t.Helper()
+	dsn := os.Getenv("NEXUSCORE_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("NEXUSCORE_DATABASE_URL not set — skipping pgstore integration test")
+	}
+	s, err := Open(ctx, dsn)
+	if err != nil {
+		if Unreachable(err) {
+			t.Skipf("nothing answered at the address NEXUSCORE_DATABASE_URL names, "+
+				"so pgstore was not checked here: %v", err)
+		}
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
 // TestPgstoreRoundTrip exercises events and module records against a real
 // PostgreSQL. It is skipped unless NEXUSCORE_DATABASE_URL is set, so the
 // default `go test ./...` stays dependency-free; point it at a database with
 // deploy/migrations/0001_init.sql and 0002_module_records.sql already applied
 // to run it (the autotest.sh "postgres" path does exactly this).
 func TestPgstoreRoundTrip(t *testing.T) {
-	dsn := os.Getenv("NEXUSCORE_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("NEXUSCORE_DATABASE_URL not set — skipping pgstore integration test")
-	}
-
 	ctx := context.Background()
-	s, err := Open(ctx, dsn)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer s.Close()
+	s := openTestStore(t, ctx)
 
 	// Unique-per-run identifiers so repeated runs don't collide.
 	tag := fmt.Sprintf("pgtest-%d", time.Now().UnixNano())
@@ -79,17 +105,8 @@ func TestPgstoreRoundTrip(t *testing.T) {
 // Skipped without NEXUSCORE_DATABASE_URL, like the test above; the database it
 // points at also needs deploy/migrations/0003_rules.sql applied.
 func TestPgstoreRulesRoundTrip(t *testing.T) {
-	dsn := os.Getenv("NEXUSCORE_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("NEXUSCORE_DATABASE_URL not set — skipping pgstore rules integration test")
-	}
-
 	ctx := context.Background()
-	s, err := Open(ctx, dsn)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer s.Close()
+	s := openTestStore(t, ctx)
 
 	tag := fmt.Sprintf("pgrules-%d", time.Now().UnixNano())
 	created, err := s.CreateRule(ctx, rules.Rule{
@@ -173,17 +190,8 @@ func TestPgstoreRulesRoundTrip(t *testing.T) {
 // the database it points at also needs deploy/migrations/0004_schedules.sql
 // applied.
 func TestPgstoreSchedulesRoundTrip(t *testing.T) {
-	dsn := os.Getenv("NEXUSCORE_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("NEXUSCORE_DATABASE_URL not set — skipping pgstore schedules integration test")
-	}
-
 	ctx := context.Background()
-	s, err := Open(ctx, dsn)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer s.Close()
+	s := openTestStore(t, ctx)
 
 	// The schedules table has a UNIQUE name, so the per-run tag has to be a
 	// legal schedule name too: lowercase letters, digits and hyphens.
@@ -268,17 +276,8 @@ func TestPgstoreSchedulesRoundTrip(t *testing.T) {
 // Skipped without NEXUSCORE_DATABASE_URL, like the three tests above; the
 // database it points at also needs deploy/migrations/0005_tasks.sql applied.
 func TestPgstoreTasksRoundTrip(t *testing.T) {
-	dsn := os.Getenv("NEXUSCORE_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("NEXUSCORE_DATABASE_URL not set — skipping pgstore tasks integration test")
-	}
-
 	ctx := context.Background()
-	s, err := Open(ctx, dsn)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer s.Close()
+	s := openTestStore(t, ctx)
 
 	// module_id is the per-run tag: it is what ListTasks narrows on, so this
 	// keeps repeated runs from seeing each other's rows.

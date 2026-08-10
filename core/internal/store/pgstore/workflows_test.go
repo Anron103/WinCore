@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"testing"
 	"time"
 
@@ -17,17 +16,8 @@ import (
 // deploy/migrations/0007_workflows.sql applied (the autotest.sh "postgres" path
 // does exactly this).
 func TestPgstoreWorkflowsRoundTrip(t *testing.T) {
-	dsn := os.Getenv("NEXUSCORE_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("NEXUSCORE_DATABASE_URL not set — skipping pgstore workflows integration test")
-	}
-
 	ctx := context.Background()
-	s, err := Open(ctx, dsn)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer s.Close()
+	s := openTestStore(t, ctx)
 
 	tag := fmt.Sprintf("pgwf-%d", time.Now().UnixNano())
 

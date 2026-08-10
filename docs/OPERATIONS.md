@@ -582,7 +582,7 @@ the code compiles there.)
 ./autotest.sh
 ```
 
-12 steps, exit 0 only if all pass; `TESTING.md` §0 says what each proves and
+21 steps, exit 0 only if all pass; `TESTING.md` §0 says what each proves and
 which need optional credentials. It is the single gate — run it after every
 change above.
 

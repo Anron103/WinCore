@@ -20,7 +20,7 @@ step 19; both steps skip themselves if the tool is absent.
 | 1 | `gofmt` | — |
 | 2 | `go vet` | — |
 | 3 | `go build` — host, `GOOS=linux`, `GOOS=windows` | — |
-| 4 | `go test` — every package | pgstore tests, without `NEXUSCORE_DATABASE_URL` |
+| 4 | `go test` — every package | pgstore tests, without `NEXUSCORE_DATABASE_URL` — or when it names an address nothing answers at ([KB-62](KNOWN_BUGS.md#kb-62)) |
 | 5 | `pingcheck` — the gRPC loop end to end | — |
 | 6 | `discordcheck` | live half, without `NEXUSCORE_DISCORD_BOT_TOKEN` |
 | 7 | `telegramcheck` | live half, without `NEXUSCORE_TELEGRAM_BOT_TOKEN` |

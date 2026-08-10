@@ -61,21 +61,22 @@ itself was filed for, occurring in the tool that adjudicates KB-29. That was
 lesson generalises: **a harness that cannot do its job must say so, not produce
 a verdict.**
 
-From the repository root the same binary prints `PASS: all 24 checks hold`.
+From the repository root the same binary prints `PASS: all 36 checks hold`.
 
 ### 0.3 What the checked-in suite actually covers
 
-`./autotest.sh` is 20 steps. Verified green in full on 2026-08-04:
+`./autotest.sh` is 21 steps. Verified green in full on 2026-08-04:
 
 | Steps | What | Result |
 | --- | --- | --- |
 | 1–4 | `gofmt`, `go vet`, build (host + `GOOS=linux` + `GOOS=windows`), `go test` | pass, 0 unformatted |
 | 5–10 | one end-to-end harness per module: ping, discord, telegram, ai, obsidian, notepadpp | pass; the live half of discord/telegram/ai **skips** without real credentials |
 | 11–16 | rule engine, scheduler, task manager, cluster, sync, workflow engine | pass; sync's two-node half **skips** without two PostgreSQL databases |
-| 17 | `defectcheck` — the register, executed, plus two KB-35 assertions | pass, 24 checks + 2, 9 declared NOT CHECKED with reasons |
+| 17 | `defectcheck` — the register, executed, plus two KB-35 assertions | pass, 36 checks + 2, 9 declared NOT CHECKED with reasons |
 | 18 | `smoke-test.sh` — HTTP surface against a live Core | pass, 26 assertions |
 | 19 | web: `node --test` then `vite build` | pass, 14 tests, 43 modules |
-| 20 | `scenario-test.sh` — the system as a whole | pass, 16 checks |
+| 20 | `scenario-test.sh` — the system as a whole | pass, 42 checks |
+| 21 | `onecheck` — one binary, its own modules, its settings file, end to end | pass; this is the shipping configuration |
 
 **A green run means less than it looks like.** Of the register's 46 entries, 9
 are declared unreachable and skipped by design; three module harnesses skip
@@ -97,10 +98,29 @@ Established by attempting each one, not by assuming:
 | `node --test` and `vite build` | **Live Discord / Telegram / AI APIs** — no credentials, and they must not be invented |
 | Anything on `memstore` | **The dashboard as a browser renders it** — no browser |
 
-Two are environment quirks of a sandbox rather than project defects, and should
-not be filed as bugs: `vite build` fails at `emptyDir` because `rmdir` is denied
-on the mount (build with `--emptyOutDir=false` and it passes, 43 modules), and
-`rm`/`mv` are denied inside the working tree.
+Four are environment quirks of a sandbox rather than project defects, and should
+not be filed as bugs:
+
+- `vite build` fails at `emptyDir` because `rmdir` is denied on the mount (build
+  with `--emptyOutDir=false` and it passes), and it fails again on
+  `@rollup/rollup-linux-x64-gnu` — npm's optional-dependency bug. `npm i
+  @rollup/rollup-linux-x64-gnu --no-save` fixes it and leaves `package-lock.json`
+  byte-identical.
+- `rm` and `mv` are denied inside the working tree. A change that has to delete
+  a file ends with the command for the operator to run, not with a stub file.
+- **Go is not always on PATH.** Install it into `$HOME` — `/usr/local` is
+  read-only — and it costs about a minute:
+
+  ```bash
+  curl -sSLO https://go.dev/dl/go1.24.5.linux-amd64.tar.gz
+  mkdir -p ~/sdk && tar -C ~/sdk -xzf go1.24.5.linux-amd64.tar.gz
+  export PATH=$HOME/sdk/go/bin:$PATH
+  ```
+
+- **A tool call is capped at a few minutes and background processes are reaped
+  between calls**, so `./autotest.sh` cannot finish in one. Run the steps your
+  diff touches individually — each harness is its own binary — rather than
+  backgrounding the suite and polling, which returns a log that never advances.
 
 **The five items in the right-hand column are the entire subject of §4.** They
 are not excuses; each one has a written procedure and a runnable file.
@@ -225,7 +245,7 @@ is open.
 cd "$(git rev-parse --show-toplevel)" && ./autotest.sh
 ```
 
-20 steps. Not the one you touched — the whole thing. Fixes in this codebase
+21 steps. Not the one you touched — the whole thing. Fixes in this codebase
 cross layers: the rule engine publishes on module topics, the workflow engine
 publishes on the same ones, and the API and dashboard both read what they store.
 
@@ -431,7 +451,7 @@ Every line, or it is not done. No partial credit.
 [ ] Layer gate passes                                               (§3)
 [ ] "Where the fix fails" and "Refuse" are both written             (§1.7)
 [ ] Entry moved to FIXED_BUGS.md if fully fixed; index row kept     (§1.8)
-[ ] ./autotest.sh green from the repository root — all 20 steps     (§1.9)
+[ ] ./autotest.sh green from the repository root — all 21 steps     (§1.9)
 [ ] Anything unreachable here has a file + instructions in
     MANUAL_TESTS.md, and the KB entry says `manual`, not `defectcheck`  (§4)
 [ ] No claim of verification for anything not actually executed

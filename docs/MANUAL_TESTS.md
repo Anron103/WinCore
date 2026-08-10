@@ -36,7 +36,7 @@ does not, and a broken `NEXUSCORE_DATABASE_URL` fails seven `pgstore` tests
 there with a message about `sslmode` rather than about your shell.
 
 
-`./autotest.sh` is 20 steps and passes all 20. That is worth less than it looks
+`./autotest.sh` is 21 steps and passes all of them. That is worth less than it looks
 like, and this file is the exact size of the difference.
 
 Nine of `defectcheck`'s register entries are declared unreachable and skipped.
@@ -275,12 +275,12 @@ Remove-Item env:NEXUSCORE_ADMIN_TOKEN -ErrorAction SilentlyContinue
 
 ### 0.6 Reading a failed `./autotest.sh`
 
-The suite is 20 steps. Three of its failure modes have nothing to do with the
+The suite is 21 steps. Three of its failure modes have nothing to do with the
 code and every one of them was misread at least once:
 
 | Step fails | Reads like | Actually |
 | --- | --- | --- |
-| **4 `go test`** — seven `pgstore` tests fail with `wrong value for "sslmode"` | the store is broken | `NEXUSCORE_DATABASE_URL` is exported in your shell and is unusable. `go test` has no way to isolate itself from it; the `pgstore` tests take the URL from the environment on purpose. Clear it (§0's block) or fix it. Unset entirely, those tests **skip** |
+| **4 `go test`** — seven `pgstore` tests fail with `wrong value for "sslmode"` | the store is broken | `NEXUSCORE_DATABASE_URL` is exported in your shell and the driver cannot use it at all. The `pgstore` tests take the URL from the environment on purpose, so clear it (§0's block) or fix it. Unset entirely, those tests **skip** — and since [KB-62](KNOWN_BUGS.md#kb-62) they also skip when the URL is well-formed but **nothing answers** at the address, naming the address as they go. A `FAIL` here now means the driver reached something and did not like it, which is worth reading |
 | **18 `smoke-test.sh`** — every check `got 000, want 200`, including auth-exempt `/healthz` | the HTTP surface is broken | `000` is curl reporting it never connected. Core exited before binding the port, almost always because it inherited a bad `NEXUSCORE_DATABASE_URL`. **Fixed at the root:** `smoke-test.sh` and `scenario-test.sh` now clear the whole `NEXUSCORE_*` namespace before configuring their own Core, which is what makes their "no database, memstore" headers true |
 | **20 `scenario-test.sh`** — `these ports are already in use` | the harness is broken | It is refusing on purpose. A Core from an interrupted run still answers on 8340-8346; running anyway would test that Core, not your tree. §0's block clears it |
 

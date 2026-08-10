@@ -163,19 +163,20 @@ func (e *unreachableError) Unwrap() error { return e.err }
 // openTestDB opens one of the two test databases, separating "not there" from
 // "there and wrong".
 //
-// The test is a *net.OpError anywhere in the chain, not a substring of the
-// message: connection-refused reads differently on every platform — Windows
-// says "connectex: No connection could be made because the target machine
-// actively refused it", Linux says "connect: connection refused" — and a check
-// that greps for one of them is a check that behaves differently depending on
-// who runs it. A dial that never completed is a type, so ask the type.
+// pgstore.Unreachable draws that line and carries the reasoning: the question
+// is asked of the error's *type*, because connection-refused reads differently
+// on every platform and a check that greps for one platform's wording behaves
+// differently depending on who runs it. It used to be asked here, and asked
+// slightly wrong — any *net.OpError counted, so a server that accepted the
+// connection and then dropped it mid-handshake (Op "read") was reported as
+// nothing listening, contradicting the promise three comments below that a
+// database which answers and then misbehaves still fails.
 func openTestDB(ctx context.Context, variable, dsn string) (*pgstore.Store, error) {
 	st, err := pgstore.Open(ctx, dsn)
 	if err == nil {
 		return st, nil
 	}
-	var opErr *net.OpError
-	if errors.As(err, &opErr) {
+	if pgstore.Unreachable(err) {
 		// Addr is nil when the name never resolved — the same answer to the same
 		// question, and it must not be a nil dereference inside the diagnosis of
 		// an unreachable host. DNSError carries the host that failed to resolve,
@@ -183,9 +184,10 @@ func openTestDB(ctx context.Context, variable, dsn string) (*pgstore.Store, erro
 		// this harness plants one specifically to prove credentials stay out of
 		// output, so it may not leak one in its own error path.
 		address := "an address that does not resolve"
+		var opErr *net.OpError
 		var dnsErr *net.DNSError
 		switch {
-		case opErr.Addr != nil:
+		case errors.As(err, &opErr) && opErr.Addr != nil:
 			address = opErr.Addr.String()
 		case errors.As(err, &dnsErr) && dnsErr.Name != "":
 			address = dnsErr.Name

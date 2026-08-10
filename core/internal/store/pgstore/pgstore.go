@@ -22,7 +22,9 @@ package pgstore
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"net"
 	"strings"
 
 	_ "github.com/lib/pq"
@@ -58,6 +60,36 @@ func Open(ctx context.Context, databaseURL string) (*Store, error) {
 		return nil, fmt.Errorf("pgstore: ping: %w", err)
 	}
 	return &Store{db: db}, nil
+}
+
+// Unreachable reports whether err — from Open, or from anything else here that
+// dials a database — means no server was ever reached.
+//
+// It separates "could not run" from "did not hold", which are different
+// verdicts and belong in different places. A caller that never reached a
+// database has learned nothing about it and should say so; a caller that
+// reached one and was then refused has a finding. Conflating them files a
+// database nobody started as a defect in the code, and that costs an hour every
+// time — it is the mechanism behind KB-60 and behind synccheck's two-node SKIP.
+//
+// The test is *net.OpError, not a substring of the message. Connection-refused
+// reads differently on every platform — Windows says "connectex: No connection
+// could be made because the target machine actively refused it", Linux says
+// "connect: connection refused" — so a check that greps for one behaves
+// differently depending on who runs it. syscall.ECONNREFUSED is no better:
+// Windows does not return it (golang/go#45621), so that spelling passes on a
+// Linux CI box and quietly stops working on the machine this ships to. A dial
+// that never completed is a type, so ask the type.
+//
+// Op matters as much as the type, and this is the part that is easy to miss. A
+// server that accepts the connection and then drops it mid-handshake fails with
+// the same *net.OpError carrying Op "read" — something *is* listening there, so
+// that is a finding and must not be reported as "nothing answered". Only Op
+// "dial" means the connection was never established at all, and it covers
+// refused, DNS failure and timeout alike.
+func Unreachable(err error) bool {
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
 }
 
 // Close releases the underlying connection pool. Call it once, during

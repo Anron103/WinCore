@@ -67,7 +67,7 @@ network. If any of it fails, stop — the problem is not your configuration.
 
 ```bash
 cd "$(git rev-parse --show-toplevel)"   # always; defectcheck refuses elsewhere
-./autotest.sh                           # 20 steps, ending in scenario-test.sh
+./autotest.sh                           # 21 steps, ending in onecheck
 ```
 
 What that proves, and what it does not, is [TESTING.md](TESTING.md).

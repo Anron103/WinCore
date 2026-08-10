@@ -113,7 +113,7 @@ pass. `KNOWN_BUGS.md` **KB-9**.
 
 ```bash
 go version          # go1.22 or newer
-./autotest.sh       # 20 steps; do this before configuring anything
+./autotest.sh       # 21 steps; do this before configuring anything
 ```
 
 If `autotest.sh` fails, fix that first — it is the single gate, and a failure
