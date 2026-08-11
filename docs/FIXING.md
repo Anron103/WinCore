@@ -24,7 +24,7 @@ from the repository root — it fails with *"directory prefix . does not contain
 modules listed in go.work"*. Use the explicit package list:
 
 ```bash
-PKGS="nexuscore/core/... nexuscore/proto/... nexuscore/modules/ping/... \
+PKGS="nexuscore/core/... nexuscore/proto/... nexuscore/deploy/... nexuscore/modules/ping/... \
 nexuscore/modules/discord/... nexuscore/modules/telegram/... nexuscore/modules/ai/... \
 nexuscore/modules/obsidian/... nexuscore/modules/notepadpp/..."
 ```

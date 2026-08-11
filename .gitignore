@@ -2,13 +2,11 @@
 # pattern and the rule silently matches nothing. `*.test` and `*.out` were
 # written that way and ignored neither. Comments go on their own line.
 
-# ---- Compiled binaries -------------------------------------------------
+# binaries 
 *.exe
 *.dll
 *.so
 *.dylib
-# Leading slash anchors to the root, so /nexuscore never matches the source
-# directories under modules/ or core/cmd/.
 /nexuscore
 /defectcheck
 /bin/
@@ -22,8 +20,7 @@
 /modules/*/ping
 /modules/*/telegram
 
-# ---- Go test / profiling output ----------------------------------------
-# `go test -c` binaries.
+# go test -c` binaries.
 *.test
 # coverage.out, cpu.out, and autotest.sh's scratch file.
 *.out
@@ -38,31 +35,23 @@ coverage.*
 #   find . -name '*.go.[0-9]*' -not -path './web/*' -delete
 *.go.[0-9]*
 
-# ---- Secrets & local config (never commit) -----------------------------
-# The file secrets backend normally writes under the OS config dir; ignored
-# here too in case config points at the repo.
+# ---- Secrets & local config (never commit) 
 *.enc
 secrets.index.json
 .env
 .env.*
 # Bot tokens, chat ids and a database URL, written by
-# scripts/manual/credentials.sh. Remove this line and a token enters the
-# history and has to be revoked.
+# scripts/manual/credentials.sh.
 /deploy/credentials.env
 credentials.env
+nexuscore.json
+# ---- Documentation kept only on disk
+/docs_disk/
 
-# ---- Documentation kept only on disk -----------------------------------
-# Per-plan merge documents, superseded drafts and completed-work records.
-# They are reference for whoever has the working copy, not part of the
-# repository — docs/README.md states the retirement rule. Nothing in the
-# tree cites them: the citations that existed were inlined instead.
-/docs/history/
-
-# ---- Local workspace overrides -----------------------------------------
+# ---- Local workspace overrides 
 go.work.sandbox
 go.work.*.local
-
-# ---- Editor and OS junk ------------------------------------------------
+# ---- Editor and OS junk
 .DS_Store
 Thumbs.db
 .idea/
@@ -72,11 +61,6 @@ Thumbs.db
 # vite writes these beside the config and removes them after; a build
 # interrupted on a filesystem it cannot delete on leaves them behind.
 web/vite.config.js.timestamp-*
-
-# ---- Intentionally committed, do NOT ignore ----------------------------
-#   go.work, go.work.sum   define the multi-module workspace
-#   proto/gen/**           generated stubs, so a fresh checkout builds
-#                          without protoc
 
 # Test logs kept by scenario-test.sh for reading after a run.
 /test-logs/

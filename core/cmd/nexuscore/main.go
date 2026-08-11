@@ -50,6 +50,14 @@ func main() {
 		return
 	}
 
+	// `nexuscore setup` prepares the machine and exits. Also before logging and
+	// configuration, and for the same reason twice over: it runs when the
+	// configuration it would load does not exist yet, and its output is a
+	// procedure for a person to read rather than a log for a machine to parse.
+	if runSetup(os.Args[1:]) {
+		return
+	}
+
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	slog.SetDefault(logger)
 

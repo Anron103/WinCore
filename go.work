@@ -3,6 +3,7 @@ go 1.22.12
 use (
 	./core
 	./core/internal/store/pgstore
+	./deploy
 	./modules/ai
 	./modules/discord
 	./modules/notepadpp

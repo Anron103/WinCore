@@ -104,8 +104,8 @@ OUT="$(mktemp "${TMPDIR:-/tmp}/autotest.XXXXXXXX")" || {
 }
 trap 'rm -f "$OUT"' EXIT INT TERM
 
-PKGS="nexuscore/core/... nexuscore/proto/... nexuscore/modules/ping/... nexuscore/modules/discord/... nexuscore/modules/telegram/... nexuscore/modules/ai/... nexuscore/modules/obsidian/... nexuscore/modules/notepadpp/..."
-FMT_DIRS="core proto modules"
+PKGS="nexuscore/core/... nexuscore/proto/... nexuscore/deploy/... nexuscore/modules/ping/... nexuscore/modules/discord/... nexuscore/modules/telegram/... nexuscore/modules/ai/... nexuscore/modules/obsidian/... nexuscore/modules/notepadpp/..."
+FMT_DIRS="core proto modules deploy"
 
 # The modules built for each cross-compile target. They differ by exactly one
 # entry: modules/notepadpp is Plan H's Notepad++ module and Notepad++ only runs

@@ -64,7 +64,7 @@ Ordered by how much they block the system doing what it was built for.
 | [KB-13](FIXED_BUGS.md#kb-13) | An in-process module's `Start` context died with the response | **FIXED** | `defectcheck` | FIXED_BUGS |
 | [KB-14](FIXED_BUGS.md#kb-14) | Startup was serial and preceded the listener | **FIXED** | measured live: 13 ms vs 15 s | FIXED_BUGS |
 | [KB-15](#kb-15) | Nothing restarts a module that failed or died | **OPEN** | not checked — not built | here |
-| [KB-16](#kb-16) | `pgstore` does not run its own migrations | **OPEN** | manual: scripts/manual/pg_test.sh — Windows 11, PostgreSQL 16.14, 2026-08-02 | here |
+| [KB-16](#kb-16) | `pgstore` does not run its own migrations | **PARTLY FIXED** — `nexuscore setup` applies them; never yet run against a live server | `nexuscore/deploy/migrations` ×2, `TestMigrateRefusesAnEmptyFS` ×2 — 2026-08-10; the live half is unrun | here |
 | [KB-17](#kb-17) | Losing `NEXUSCORE_SECRETS_KEY` is unrecoverable | **BY DESIGN** | n/a | here |
 | [KB-18](FIXED_BUGS.md#kb-18) | Module ids were unvalidated | **FIXED** | `defectcheck` | FIXED_BUGS |
 | [KB-19](FIXED_BUGS.md#kb-19) | `store.Store` carried two unrelated responsibilities | **FIXED** | compiles; no behaviour to check | FIXED_BUGS |
@@ -551,8 +551,36 @@ restarting is safe.
 ## KB-16
 ### `pgstore` does not run its own migrations
 
-**Status: OPEN.** Not fixed here, and the honest reason is that it could not be
-tested.
+**Status: PARTLY FIXED — the runner is built and unverified against a real
+server.** `nexuscore setup` applies the schema; `pgstore.Migrate` is the code.
+What is closed and what is not, precisely:
+
+| Half | State |
+| --- | --- |
+| The binary carries its own schema | **Closed.** `deploy/migrations` is a Go package embedding its own `*.sql`, so a deployed binary needs nothing unpacked beside it. Held by `nexuscore/deploy/migrations`' tests and by `TestMigrateRefusesAnEmptyFS` |
+| Ordering, one transaction per file, idempotency | **Closed by construction and checked.** Filename order; `applyOne` commits or rolls back one file; every file is measurably re-runnable, asserted by `TestMigrationsStayIdempotent` |
+| The SQL actually applying to a live PostgreSQL | **Open.** Nothing in this sandbox has a database ([FIXING.md](FIXING.md) §0.4), so no statement here has ever reached a server |
+
+**The one command that closes the rest**, from the repository root on a machine
+with Docker:
+
+```bash
+docker compose -f deploy/docker-compose.dev.yml up -d
+go build -o /tmp/nexuscore nexuscore/core/cmd/nexuscore
+/tmp/nexuscore setup -database-url "postgres://nexuscore:nexuscore-dev@127.0.0.1:5432/nexuscore?sslmode=disable"
+# expect: migrations   7 applied, 0001_init.sql through 0007_workflows.sql
+# then run it a second time — it must say 7 applied again and change nothing,
+# which is the idempotency the missing schema_migrations table rests on.
+NEXUSCORE_DATABASE_URL="postgres://nexuscore:nexuscore-dev@127.0.0.1:5432/nexuscore?sslmode=disable" \
+  go test nexuscore/core/internal/store/pgstore/...
+# expect: ok, with the seven integration tests running rather than skipping
+```
+
+**The original entry follows, because its reasoning is what the fix was built
+against.**
+
+**Status when written: OPEN.** Not fixed then, and the honest reason was that it
+could not be tested.
 
 **Symptom.** Setting `NEXUSCORE_DATABASE_URL` against a fresh database fails at
 boot.
@@ -582,13 +610,39 @@ does not need the repo's `deploy/` directory), and a tracking table makes it
 idempotent and ordered. The explicit flag keeps schema change a decision rather
 than something that happens on every restart.
 
-**Why it is not done.** `go:embed` cannot reach outside its package directory,
+**Why it was not done.** `go:embed` cannot reach outside its package directory,
 so the SQL would have to be *copied* into `core/internal/store/pgstore/` with
 `deploy/migrations/` kept for docker compose — two copies that will drift
 unless a test asserts they are byte-identical. That is all buildable. What is
 not available here is a PostgreSQL to run it against, and shipping an untested
 migration runner is worse than shipping a documented manual step: the failure
 mode of a broken migration runner is a half-migrated production database.
+
+> **Both halves of that paragraph turned out to be answerable, and the way they
+> were answered is worth keeping.**
+>
+> *The two copies were a false choice.* `go:embed` cannot leave its package
+> directory — but which directory is a package is a decision, not a fact.
+> Declaring `package migrations` **in** `deploy/migrations/` makes the directory
+> compose mounts and the directory the binary embeds the same directory, so
+> there is nothing to copy and nothing to keep byte-identical. It cost one
+> `go.mod` and one line in `go.work`. The postgres image ignores the `.go` file.
+>
+> *The tracking table was too.* KB-16 proposed `schema_migrations` because the
+> usual migration is not safe to run twice. These are: all seven files were read
+> before the runner was written, and every statement is `IF NOT EXISTS`, `ADD
+> COLUMN IF NOT EXISTS`, or `REPLICA IDENTITY USING INDEX`, which sets a value.
+> A tracking table would not prevent a failure — it would add one, because it is
+> a second account of the schema that can disagree with the schema, and the
+> interesting disagreement (a row claiming 0004 ran, against a database restored
+> from before it) makes the runner skip the migration that is actually missing,
+> silently. The property the design rests on is asserted rather than assumed:
+> `TestMigrationsStayIdempotent` fails on a bare `CREATE`, and it was verified by
+> introducing one.
+>
+> *What could not be answered here is still the same thing.* No PostgreSQL. The
+> runner has never applied a statement to a live server, and the table above says
+> so rather than counting the code as done.
 
 **Where the fix will fail, and the mitigation.**
 

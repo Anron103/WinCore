@@ -108,13 +108,46 @@ pass. `KNOWN_BUGS.md` **KB-9**.
   root, always.
 - **curl** and **openssl** for the verification steps below.
 - **Node 18+ / npm** only if you want the web dashboard.
-- Nothing else. The default store is in-memory and the default secrets backend
-  falls back to a file, so there is no database and no keyring to install.
+- **Docker**, or a PostgreSQL you already run — *only* if you want anything to
+  survive a restart. See the paragraph below, because this is the one
+  prerequisite whose absence is invisible until later.
 
 ```bash
 go version          # go1.22 or newer
 ./autotest.sh       # 21 steps; do this before configuring anything
 ```
+
+**On the database, stated plainly, because the rest of this file used to imply
+it away.** The default store is in-memory and the default secrets backend falls
+back to a file, so Core installs with nothing else — and every caveat in §3
+about a migration file is what that costs. `memstore` forgets rules and captures
+at every restart, and the scheduler has no API, so a `memstore` Core with the
+scheduler on fires nothing at all. The observability pipeline is genuinely
+complete without a database; anything that has to outlive the process is not.
+
+**Let the binary tell you where you stand**, rather than reading four sections
+to find out:
+
+```bash
+go build -o nexuscore nexuscore/core/cmd/nexuscore
+./nexuscore setup -check      # reports Docker, PostgreSQL and the secrets backend; changes nothing
+```
+
+Then, once a database is running, the same command without `-check` applies all
+seven migrations, generates the admin token and webhook secret, and writes
+`nexuscore.json` beside the binary — after which §3 through §5 are already done
+and you can go straight to connecting modules:
+
+```bash
+docker compose -f deploy/docker-compose.dev.yml up -d
+./nexuscore setup -database-url "postgres://nexuscore:nexuscore-dev@127.0.0.1:5432/nexuscore?sslmode=disable"
+```
+
+It never overwrites a value that is already in the settings file, so running it
+again after adding a database is safe and will not rotate the token your
+dashboard is using. The schema half of that command has not yet been run against
+a live server by anyone — [KB-16](KNOWN_BUGS.md#kb-16) carries what is verified
+and what is not.
 
 If `autotest.sh` fails, fix that first — it is the single gate, and a failure
 there means the problem is not your configuration.
