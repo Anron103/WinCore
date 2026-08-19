@@ -11,10 +11,36 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 )
 
 const defaultFileName = "secrets.enc"
+
+// pathConversionHint names the one cause of an invalid key that is not the
+// operator's mistake, so the error says what to do instead of only what is
+// wrong.
+//
+// Git Bash rewrites an environment value that looks like a POSIX path into a
+// Windows one before a native binary sees it, and base64 whose first character
+// is "/" looks exactly like one — `openssl rand -base64 32`, which is what
+// every document here tells you to run, produces such a key about one time in
+// sixty-four. What arrives is `C:/Program Files/Git/<the rest of the key>`, and
+// the original is not recoverable from it: the only fix is at the shell, before
+// the value is passed.
+//
+// Detected on the value rather than by GOOS because the conversion happens in
+// the shell — a key mangled on a Windows host and copied into a Linux
+// deployment's settings arrives with the same shape and the same cause.
+func pathConversionHint(raw string) string {
+	if len(raw) < 2 || (raw[1] != ':' && !strings.HasPrefix(raw, `\\`)) {
+		return ""
+	}
+	return fmt.Sprintf(" — this value is a Windows path, so a shell rewrote it: "+
+		"Git Bash converts an environment value beginning with \"/\", which base64 keys "+
+		"sometimes do. Re-export it with MSYS2_ENV_CONV_EXCL=%s set, or generate another key",
+		EnvSecretsKey)
+}
 
 // FileStore is an AES-256-GCM encrypted JSON file. It's the fallback for
 // machines with no OS keyring available — a headless Linux VPS with no
@@ -38,7 +64,7 @@ func newFileStoreFromEnv(path string) (*FileStore, error) {
 	}
 	keyBytes, err := base64.StdEncoding.DecodeString(raw)
 	if err != nil {
-		return nil, fmt.Errorf("secrets: %s is not valid base64: %w", EnvSecretsKey, err)
+		return nil, fmt.Errorf("secrets: %s is not valid base64: %w%s", EnvSecretsKey, err, pathConversionHint(raw))
 	}
 	if len(keyBytes) != 32 {
 		return nil, fmt.Errorf(

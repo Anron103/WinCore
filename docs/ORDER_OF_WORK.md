@@ -67,15 +67,14 @@ network. If any of it fails, stop — the problem is not your configuration.
 
 ```bash
 cd "$(git rev-parse --show-toplevel)"   # always; defectcheck refuses elsewhere
-./autotest.sh                           # 21 steps, ending in onecheck
+./autotest.sh                           # 22 steps, ending in onecheck
 ```
 
 What that proves, and what it does not, is [TESTING.md](TESTING.md).
 
 ```bash
 mkdir -p bin
-go build -o bin/nexuscore ./core/cmd/nexuscore
-go build -o bin/telegram  ./modules/telegram      # …and the rest, one -o each
+go build -o bin/nexuscore ./core/cmd/nexuscore    # one binary; the modules are in it
 
 NEXUSCORE_ADMIN_TOKEN=dev NEXUSCORE_WEBHOOK_SECRET=dev NEXUSCORE_MODULES=none ./bin/nexuscore
 ```

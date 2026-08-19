@@ -61,24 +61,24 @@ itself was filed for, occurring in the tool that adjudicates KB-29. That was
 lesson generalises: **a harness that cannot do its job must say so, not produce
 a verdict.**
 
-From the repository root the same binary prints `PASS: all 36 checks hold`.
+From the repository root the same binary prints `PASS: all 37 checks hold`.
 
 ### 0.3 What the checked-in suite actually covers
 
-`./autotest.sh` is 21 steps. Verified green in full on 2026-08-04:
+`./autotest.sh` is 22 steps. Verified green in full on 2026-08-04:
 
 | Steps | What | Result |
 | --- | --- | --- |
 | 1–4 | `gofmt`, `go vet`, build (host + `GOOS=linux` + `GOOS=windows`), `go test` | pass, 0 unformatted |
 | 5–10 | one end-to-end harness per module: ping, discord, telegram, ai, obsidian, notepadpp | pass; the live half of discord/telegram/ai **skips** without real credentials |
 | 11–16 | rule engine, scheduler, task manager, cluster, sync, workflow engine | pass; sync's two-node half **skips** without two PostgreSQL databases |
-| 17 | `defectcheck` — the register, executed, plus two KB-35 assertions | pass, 36 checks + 2, 9 declared NOT CHECKED with reasons |
+| 17 | `defectcheck` — the register, executed, plus two KB-35 assertions | pass, 37 checks + 2, 9 declared NOT CHECKED with reasons |
 | 18 | `smoke-test.sh` — HTTP surface against a live Core | pass, 26 assertions |
 | 19 | web: `node --test` then `vite build` | pass, 14 tests, 43 modules |
 | 20 | `scenario-test.sh` — the system as a whole | pass, 42 checks |
 | 21 | `onecheck` — one binary, its own modules, its settings file, end to end | pass; this is the shipping configuration |
 
-**A green run means less than it looks like.** Of the register's 46 entries, 9
+**A green run means less than it looks like.** Of the register's 65 entries, 9
 are declared unreachable and skipped by design; three module harnesses skip
 their live half; sync skips replication entirely. That is where regressions
 hide, and it is what §4 is for.
@@ -88,18 +88,25 @@ hide, and it is what §4 is for.
 
 ### 0.4 What a Claude session can and cannot execute
 
-Established by attempting each one, not by assuming:
+Established by attempting each one, not by assuming — **and it depends on the
+host, so attempt them rather than reading this as a limit.** The table below was
+written from a Linux sandbox with none of the right-hand column. A session on
+the developer's own Windows machine on 2026-08-19 had every one of the first
+four, and used them: two PostgreSQL 16 containers for §6's two-node
+replication, `windows_test.ps1` 5/5 including the job object, and the dashboard
+driven in a real browser. Only live credentials stayed out of reach, and those
+must never be invented.
 
-| Can | Cannot |
+| Usually available | Needs a host that has it |
 | --- | --- |
-| The whole Go tree: fmt, vet, build, cross-compile, test | **PostgreSQL** — no server, no `psql`, no client |
-| All 14 check harnesses, including `defectcheck` | **Docker** — no daemon, no `docker`, no `compose` |
-| `smoke-test.sh` end to end (`curl` + `openssl` present) | **Windows job objects** — Linux host; only the Unix process-group path runs |
-| `node --test` and `vite build` | **Live Discord / Telegram / AI APIs** — no credentials, and they must not be invented |
-| Anything on `memstore` | **The dashboard as a browser renders it** — no browser |
+| The whole Go tree: fmt, vet, build, cross-compile, test | **PostgreSQL** — steps 4 and 15's live halves, §1, §6, §7 |
+| All 14 check harnesses, including `defectcheck` | **Docker** — §2 and `scripts/manual/docker_test.sh` |
+| `smoke-test.sh` end to end (`curl` + `openssl` present) | **Windows job objects** — a real Windows host; a Linux one runs only the process-group path |
+| `node --test` and `vite build` | **A browser** — §5, the dashboard as it renders |
+| Anything on `memstore` | **Live Discord / Telegram / AI APIs** — no credentials, and they must not be invented |
 
-Four are environment quirks of a sandbox rather than project defects, and should
-not be filed as bugs:
+The four below are environment quirks of a Linux sandbox rather than project
+defects, and should not be filed as bugs:
 
 - `vite build` fails at `emptyDir` because `rmdir` is denied on the mount (build
   with `--emptyOutDir=false` and it passes), and it fails again on
@@ -245,7 +252,7 @@ is open.
 cd "$(git rev-parse --show-toplevel)" && ./autotest.sh
 ```
 
-21 steps. Not the one you touched — the whole thing. Fixes in this codebase
+22 steps. Not the one you touched — the whole thing. Fixes in this codebase
 cross layers: the rule engine publishes on module topics, the workflow engine
 publishes on the same ones, and the API and dashboard both read what they store.
 
@@ -321,10 +328,14 @@ secret scope, clean failure, clean stop, no self-echo.
 
 ```bash
 name=discord          # or notepadpp, obsidian, telegram, ai, ping
-go build -o "/tmp/mod-$name" "nexuscore/modules/$name"
+go build -o /tmp/nexuscore nexuscore/core/cmd/nexuscore
 go build -o "/tmp/${name}check" "nexuscore/core/cmd/${name}check"
-"/tmp/${name}check" "-$name" "/tmp/mod-$name"
+"/tmp/${name}check" -core /tmp/nexuscore
 ```
+
+Every harness takes `-core` and a **Core** binary: it spawns the module as
+`nexuscore module <name>`, because that is what a running Core does. There is
+no module binary to build — `nexuscore/modules/<name>` is a library.
 
 Six modules, six harnesses. A module change that does not run its harness is
 untested regardless of what `go test` says — the unit tests do not start a
@@ -451,7 +462,7 @@ Every line, or it is not done. No partial credit.
 [ ] Layer gate passes                                               (§3)
 [ ] "Where the fix fails" and "Refuse" are both written             (§1.7)
 [ ] Entry moved to FIXED_BUGS.md if fully fixed; index row kept     (§1.8)
-[ ] ./autotest.sh green from the repository root — all 21 steps     (§1.9)
+[ ] ./autotest.sh green from the repository root — all 22 steps     (§1.9)
 [ ] Anything unreachable here has a file + instructions in
     MANUAL_TESTS.md, and the KB entry says `manual`, not `defectcheck`  (§4)
 [ ] No claim of verification for anything not actually executed

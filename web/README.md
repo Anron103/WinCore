@@ -23,7 +23,7 @@ Enter the Core's **admin bearer token** on the entry screen. Against the mock,
 the token is `dev-token` (override with `NEXUSCORE_ADMIN_TOKEN`).
 
 ```bash
-npm run build          # static production build -> dist/
+npm run build          # -> ../core/internal/dashboard/dist, which the Core binary embeds
 npm test               # unit tests (SSE frame parser + payload/format helpers)
 ```
 
@@ -117,12 +117,19 @@ status and control path is exercised.
 
 This was actually run, not just written:
 
-- `npm install` + `npm run build` — clean production build (43 modules → static `dist/`).
+- `npm install` + `npm run build` — clean production build. The output goes
+  straight into `core/internal/dashboard/dist`, which is committed and embedded,
+  so a fresh checkout builds a working binary without npm.
 - `npm test` — 14 unit tests pass (SSE frame parser incl. chunk splitting / CRLF / keep-alive; base64 payload decode with graceful fallback; timestamp formatting).
 - **Live run in a real headless browser** (Chromium via Playwright) against the mock Core through the Vite proxy: the token screen authenticates, the dashboard renders with **no console errors**, all three modules show with correct statuses and controls, the event stream loads history and goes **live** over SSE, and the config and secrets panels populate. A screenshot was captured from this run.
 - Every listed endpoint was also exercised directly against the mock (correct shapes, `401`/`204`/`400` status codes, base64 payloads).
 
+Since then it has also been run against the real Core: the binary serves this
+dashboard itself at `/` (`core/internal/dashboard`), the token gate connects,
+both modules render with their status, Stop takes effect, and a file saved in a
+watched folder appears in the event stream over live SSE — Windows 11,
+2026-08-19. The mock stays for developing without a Go toolchain.
+
 Not verified here: a real `npm install` against your registry on your OS
 (`node_modules` is intentionally not shipped — install it yourself so you get
-the right platform binaries), and running against the actual Go Core (this
-environment has no Go toolchain — hence the mock).
+the right platform binaries).

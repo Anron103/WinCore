@@ -10,7 +10,7 @@
 
 | | |
 |---|---|
-| **[Overview](#DistributedTasksCore-or-DTC)** | What NexusCore is and why it exists |
+| **[Overview](#distributedtaskscore-or-dtc)** | What NexusCore is and why it exists |
 | **[Architecture](#architecture)** | Core, modules, gRPC and process model |
 | **[Event Bus](#the-event-bus)** | Topics, subscriptions and delivery |
 | **[Automation](#automation-layers)** | Rules, scheduler, workflows and tasks |
@@ -21,7 +21,6 @@
 | **[Operations](#observability)** | Health, modules, logs and troubleshooting |
 | **[Testing](#verification-and-quality-model)** | Automated and manual verification |
 | **[Roadmap](#roadmap)** | Current and planned work |
-| **[Documentation](#documentation-map)** | Complete documentation index |
 
 
 # DistributedTasksCore or DTC
@@ -31,18 +30,18 @@ document answers in one line, it does not belong here.
 
 | Read | To answer |
 | --- | --- |
-| **[ORDER_OF_WORK.md](ORDER_OF_WORK.md)** | What do I do next, and which steps need me present? |
-| [SETUP.md](SETUP.md) | How do I get it running and connect a module? |
-| [OPERATIONS.md](OPERATIONS.md) | It is running — how do I restart, upgrade, roll back or inspect it? |
-| [FIXING.md](FIXING.md) | How do I fix something without leaving it half-fixed? |
-| [KNOWN_BUGS.md](KNOWN_BUGS.md) | What is broken now? |
-| [FIXED_BUGS.md](FIXED_BUGS.md) | Has something that was fixed come back? |
-| [TESTING.md](TESTING.md) | What does the automated suite run, and what does it miss? |
-| [MANUAL_TESTS.md](MANUAL_TESTS.md) | How do I check the nine things no script can reach? |
-| [ARCHITECTURE.md](ARCHITECTURE.md) | Why are the bus, secrets and webhooks shaped like this? |
-| [SCENARIO_SPEC.md](SCENARIO_SPEC.md) | What exactly does a scenario note mean? |
-| [SCENARIO_AUDIT.md](SCENARIO_AUDIT.md) | Why is the scenario language shaped like that? |
-| [ROADMAP.md](ROADMAP.md) | What should be built next? |
+| **[ORDER_OF_WORK.md](docs/ORDER_OF_WORK.md)** | What do I do next, and which steps need me present? |
+| [SETUP.md](docs/SETUP.md) | How do I get it running and connect a module? |
+| [OPERATIONS.md](docs/OPERATIONS.md) | It is running — how do I restart, upgrade, roll back or inspect it? |
+| [FIXING.md](docs/FIXING.md) | How do I fix something without leaving it half-fixed? |
+| [KNOWN_BUGS.md](docs/KNOWN_BUGS.md) | What is broken now? |
+| [FIXED_BUGS.md](docs/FIXED_BUGS.md) | Has something that was fixed come back? |
+| [TESTING.md](docs/TESTING.md) | What does the automated suite run, and what does it miss? |
+| [MANUAL_TESTS.md](docs/MANUAL_TESTS.md) | How do I check the nine things no script can reach? |
+| [ARCHITECTURE.md](docs/ARCHITECTURE.md) | Why are the bus, secrets and webhooks shaped like this? |
+| [SCENARIO_SPEC.md](docs/SCENARIO_SPEC.md) | What exactly does a scenario note mean? |
+| [SCENARIO_AUDIT.md](docs/SCENARIO_AUDIT.md) | Why is the scenario language shaped like that? |
+| [ROADMAP.md](docs/ROADMAP.md) | What should be built next? |
 | this file | Which document do I want? |
 
 Per-module detail — payload shapes, what a `write_request` refuses, each
@@ -255,7 +254,7 @@ The Core does not need a new orchestration architecture every time another integ
 
 ## One executable, isolated processes
 
-The project has moved toward a single `DTC` executable as the distribution surface.
+The project has moved toward a single `nexuscore` executable as the distribution surface.
 
 The important distinction is:
 
@@ -265,7 +264,7 @@ The Core can launch modules from the same executable while retaining the process
 
 The module processes still communicate through gRPC and do not become part of Core's internal dependency graph.
 
-The one-binary direction simplifies distribution and deployment while preserving the isolation boundary. The project documentation records this as a completed architectural change: the binary can serve the dashboard, execute modules through `DTC module <id>`, and use the configuration file alongside environment-variable overrides.
+The one-binary direction simplifies distribution and deployment while preserving the isolation boundary. The project documentation records this as a completed architectural change: the binary can serve the dashboard, execute modules through `nexuscore module <id>`, and use the configuration file alongside environment-variable overrides.
 
 ---
 
@@ -639,9 +638,9 @@ Core configures and observes the required replication state, while PostgreSQL pe
 The system uses publications such as:
 
 ```text
-DTC_sync_global
-DTC_sync_all
-DTC_sync_module_<id>
+nexuscore_sync_global
+nexuscore_sync_all
+nexuscore_sync_module_<id>
 ```
 
 Synchronization is deliberately:
@@ -659,7 +658,7 @@ Secrets are explicitly outside synchronization.
 Before enabling synchronization, every participating node needs:
 
 - PostgreSQL;
-- `DTC_DATABASE_URL`;
+- `NEXUSCORE_DATABASE_URL`;
 - a non-`client-only` role;
 - migration `0006_module_records_sync.sql`;
 - PostgreSQL `wal_level = logical`.
@@ -675,7 +674,7 @@ Security is treated as part of the architecture rather than as an external deplo
 Administrative HTTP routes require:
 
 ```http
-Authorization: Bearer <DTC_ADMIN_TOKEN>
+Authorization: Bearer <NEXUSCORE_ADMIN_TOKEN>
 ```
 
 The token comparison is constant-time.
@@ -695,7 +694,7 @@ This allows basic liveness checks without exposing the administrative API.
 Webhooks are verified using:
 
 ```text
-HMAC-SHA256(raw request body, DTC_WEBHOOK_SECRET)
+HMAC-SHA256(raw request body, NEXUSCORE_WEBHOOK_SECRET)
 ```
 
 The supplied signature is compared using a timing-safe comparison.
@@ -703,7 +702,7 @@ The supplied signature is compared using a timing-safe comparison.
 The request header is:
 
 ```http
-X-DTC-Signature: <signature>
+X-NexusCore-Signature: <signature>
 ```
 
 Webhook bodies are size-limited.
@@ -750,7 +749,7 @@ It determines:
 ```text
 module.<id>.*       event namespace
 <id>.*              secret namespace
-DTC_*...      instance configuration
+NEXUSCORE_*...      instance configuration
 ```
 
 This makes it possible to run multiple instances of the same module using one executable.
@@ -798,7 +797,7 @@ The API provides the control and observability surface.
 
 The dashboard is a separate web application built with Vite/React and communicates with Core through HTTP/SSE. The architecture is deliberately module-agnostic: the dashboard knows about Core, not the implementation details of Discord, Telegram, AI, or filesystem watchers.
 
-The current roadmap also moves the dashboard toward being served directly by the `DTC` executable, eliminating the need for a separate development-server origin in the deployed architecture.
+The dashboard is also served directly by the `nexuscore` executable — the built assets are embedded in `core/internal/dashboard` — so a deployment needs no separate development-server origin. Vite is a development convenience, not a runtime dependency.
 
 ---
 
@@ -834,18 +833,18 @@ If it fails before configuration, treat that as a project/build problem rather t
 
 ## Build
 
-The current distribution model is the `DTC` executable.
+The current distribution model is the `nexuscore` executable.
 
 Build it from the repository root according to the current command layout:
 
 ```bash
-go build -o DTC ./core/cmd/DTC
+go build -o nexuscore ./core/cmd/nexuscore
 ```
 
 On Windows:
 
 ```powershell
-go build -o DTC.exe .\core\cmd\DTC
+go build -o nexuscore.exe .\core\cmd\nexuscore
 ```
 
 The executable can run Core and invoke modules through the module subcommand mechanism.
@@ -853,13 +852,13 @@ The executable can run Core and invoke modules through the module subcommand mec
 For example:
 
 ```bash
-./DTC
+./nexuscore
 ```
 
 and:
 
 ```bash
-./DTC module <module-id>
+./nexuscore module obsidian
 ```
 
 The module process remains isolated even though it uses the same executable.
@@ -871,16 +870,16 @@ The module process remains isolated even though it uses the same executable.
 Two values are mandatory:
 
 ```text
-DTC_ADMIN_TOKEN
-DTC_WEBHOOK_SECRET
+NEXUSCORE_ADMIN_TOKEN
+NEXUSCORE_WEBHOOK_SECRET
 ```
 
 Generate real values rather than using examples:
 
 ```bash
-export DTC_ADMIN_TOKEN="$(openssl rand -hex 32)"
-export DTC_WEBHOOK_SECRET="$(openssl rand -hex 32)"
-export DTC_LISTEN_ADDR="127.0.0.1:8080"
+export NEXUSCORE_ADMIN_TOKEN="$(openssl rand -hex 32)"
+export NEXUSCORE_WEBHOOK_SECRET="$(openssl rand -hex 32)"
+export NEXUSCORE_LISTEN_ADDR="127.0.0.1:8080"
 ```
 
 For a local installation, binding to:
@@ -912,14 +911,14 @@ docker compose -f deploy/docker-compose.dev.yml up -d
 Then configure the database:
 
 ```bash
-./DTC setup \
-  -database-url "postgres://DTC:DTC-dev@127.0.0.1:5432/DTC?sslmode=disable"
+./nexuscore setup \
+  -database-url "postgres://nexuscore:nexuscore-dev@127.0.0.1:5432/nexuscore?sslmode=disable"
 ```
 
 The setup command can inspect the environment with:
 
 ```bash
-./DTC setup -check
+./nexuscore setup -check
 ```
 
 The setup process can generate credentials, apply the project's setup schema, and create the local configuration while preserving values that already exist.
@@ -949,44 +948,46 @@ Secrets remain outside the ordinary configuration model.
 Common settings include:
 
 ```text
-DTC_ADMIN_TOKEN
-DTC_WEBHOOK_SECRET
-DTC_LISTEN_ADDR
-DTC_CORS_ORIGINS
-DTC_DATABASE_URL
+NEXUSCORE_ADMIN_TOKEN
+NEXUSCORE_WEBHOOK_SECRET
+NEXUSCORE_LISTEN_ADDR
+NEXUSCORE_CORS_ORIGINS
+NEXUSCORE_DATABASE_URL
 
-DTC_MODULES
+NEXUSCORE_MODULES
 
-DTC_RULES_ENABLED
-DTC_RULES_RELOAD_INTERVAL
+NEXUSCORE_RULES_ENABLED
+NEXUSCORE_RULES_RELOAD_INTERVAL
 
-DTC_SCHEDULER_ENABLED
-DTC_SCHEDULER_RELOAD_INTERVAL
-DTC_SCHEDULER_TIMEZONE
+NEXUSCORE_SCHEDULER_ENABLED
+NEXUSCORE_SCHEDULER_RELOAD_INTERVAL
+NEXUSCORE_SCHEDULER_TIMEZONE
 
-DTC_WORKFLOWS_ENABLED
-DTC_WORKFLOWS_RELOAD_INTERVAL
-DTC_WORKFLOWS_MAX_CONCURRENT_RUNS
+NEXUSCORE_WORKFLOWS_ENABLED
+NEXUSCORE_WORKFLOWS_RELOAD_INTERVAL
+NEXUSCORE_WORKFLOWS_MAX_CONCURRENT_RUNS
 
-DTC_ROLE
-DTC_PEERS
-DTC_SYNC_ENABLED
+NEXUSCORE_ROLE
+NEXUSCORE_PEERS
+NEXUSCORE_SYNC_ENABLED
 ```
 
 Module-specific non-secret configuration follows:
 
 ```text
-DTC_<MODULE_ID>_<SETTING>
+NEXUSCORE_<MODULE_ID>_<SETTING>
 ```
 
 Module launch configuration follows:
 
 ```text
-DTC_MODULE_<NAME>_COMMAND
-DTC_MODULE_<NAME>_ADDR
+NEXUSCORE_MODULE_<NAME>_COMMAND
+NEXUSCORE_MODULE_<NAME>_ADDR
 ```
 
-`_COMMAND` means Core launches the module.
+Neither is needed for a module that ships in this binary: naming it in `NEXUSCORE_MODULES` is enough, and Core spawns itself as `nexuscore module <id>`.
+
+`_COMMAND` means Core launches something else — a module built outside this repository, or this binary running a *different* module under an instance id (`./nexuscore module telegram`).
 
 `_ADDR` means Core connects to a module that is already running.
 
@@ -1045,7 +1046,7 @@ The module watches the configured folder.
 Configuration:
 
 ```text
-DTC_OBSIDIAN_VAULT_PATH
+NEXUSCORE_OBSIDIAN_VAULT_PATH
 ```
 
 Events include:
@@ -1071,7 +1072,7 @@ This means it can observe files saved by Notepad++ without requiring a Notepad++
 Configuration:
 
 ```text
-DTC_NOTEPADPP_FOLDER_PATH
+NEXUSCORE_NOTEPADPP_FOLDER_PATH
 ```
 
 Events include:
@@ -1095,8 +1096,8 @@ It can therefore be configured against a compatible remote provider or local ser
 Typical configuration:
 
 ```text
-DTC_AI_BASE_URL
-DTC_AI_MODEL
+NEXUSCORE_AI_BASE_URL
+NEXUSCORE_AI_MODEL
 ```
 
 The credential is stored in Core:
@@ -1171,7 +1172,7 @@ The same pattern works for other modules.
 A running Core can be inspected with four basic requests:
 
 ```bash
-TOKEN=$DTC_ADMIN_TOKEN
+TOKEN=$NEXUSCORE_ADMIN_TOKEN
 U=http://localhost:8080
 
 curl -s $U/healthz
@@ -1279,7 +1280,7 @@ For normal operation, prefer graceful shutdown.
 
 On Linux:
 
-```bash
+```text
 kill -TERM <core-pid>
 ```
 
@@ -1484,7 +1485,7 @@ The repository is organized around the architectural boundaries rather than arou
 .
 ├── core/
 │   ├── cmd/
-│   │   ├── DTC/
+│   │   ├── nexuscore/
 │   │   └── *check/
 │   └── internal/
 │       ├── api/
@@ -1507,7 +1508,7 @@ The repository is organized around the architectural boundaries rather than arou
 │   ├── ai/
 │   ├── obsidian/
 │   ├── notepadpp/
-│   └── echo/
+│   └── ping/
 │
 ├── proto/
 │   └── module.proto
@@ -1540,34 +1541,6 @@ The repository is organized around the architectural boundaries rather than arou
 The exact source tree may evolve, but the architectural rule is stable:
 
 > Core owns system-wide behaviour; modules own integrations; `proto` owns the inter-process contract; deployment owns infrastructure; documentation explains one question at a time.
-
----
-
-# Documentation map
-
-The README is the starting point, not the entire manual.
-
-| Document | Purpose |
-|---|---|
-| [`SETUP.md`](docs/SETUP.md) | Install and configure DTC |
-| [`OPERATIONS.md`](docs/OPERATIONS.md) | Run, inspect, restart, upgrade and operate the system |
-| [`ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Understand the architectural decisions and why the system is shaped this way |
-| [`TESTING.md`](docs/TESTING.md) | Understand the automated verification suite |
-| [`MANUAL_TESTS.md`](docs/MANUAL_TESTS.md) | Verify behaviour that automation cannot reach |
-| [`KNOWN_BUGS.md`](docs/KNOWN_BUGS.md) | Current defects and known limitations |
-| [`FIXED_BUGS.md`](docs/FIXED_BUGS.md) | Closed defects and regression guarantees |
-| [`FIXING.md`](docs/FIXING.md) | Procedure for fixing defects completely |
-| [`SCENARIO_SPEC.md`](docs/SCENARIO_SPEC.md) | Scenario language contract |
-| [`SCENARIO_AUDIT.md`](docs/SCENARIO_AUDIT.md) | Reasoning behind the scenario design |
-| [`ROADMAP.md`](docs/ROADMAP.md) | Planned work and architectural direction |
-
-Per-module details remain with the module itself:
-
-```text
-modules/<name>/README.md
-```
-
-The objective is to avoid duplicating implementation-specific documentation in the repository front page.
 
 ---
 
@@ -1673,7 +1646,7 @@ It is the automation layer that allows those systems to participate in the same 
 
 ## License
 
-See [`LICENSE`](LICENSE).
+No licence file is in the repository yet; until one is added, no licence is granted.
 
 ## To Do for me or anybody
 

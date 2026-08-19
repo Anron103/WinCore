@@ -1,4 +1,4 @@
-// Command telegram is NexusCore's Telegram module: an out-of-process module
+// Package telegram is NexusCore's Telegram module: an out-of-process module
 // that connects to Telegram as a bot, publishes inbound messages onto Core's
 // event bus, and sends outbound messages when asked to over that same bus.
 //
@@ -16,6 +16,11 @@
 // Updates arrive by long polling (getUpdates), not by webhook, so running this
 // module needs no public HTTPS endpoint. See README.md for the event payload
 // shapes and how to run it.
+//
+// It is a library, not a command: Core imports it and runs it by spawning
+// itself as `nexuscore module telegram`. `go build -o telegram nexuscore/modules/telegram`
+// exits 0 and writes a Go archive, which is not something you can run —
+// docs/FIXED_BUGS.md KB-63.
 package telegram
 
 import (

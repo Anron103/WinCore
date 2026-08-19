@@ -18,7 +18,7 @@
 > by number. They are the numbers the citations use, not a claim about the
 > original document's structure.
 
-> **Where everything lives:** [README.md](README.md) has the index of all ten
+> **Where everything lives:** [README.md](../README.md) has the index of all twelve
 > documents. It is the only copy — a nav table repeated in every file drifts,
 > and these five had already stopped listing `FIXING.md`, `FIXED_BUGS.md` and
 > `MANUAL_TESTS.md`.

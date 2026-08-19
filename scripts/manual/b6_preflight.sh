@@ -300,18 +300,13 @@ elif [ "$fail" -eq 0 ]; then
 Next, from the repository root:
 
   mkdir -p bin
-  for m in notepadpp obsidian discord telegram; do go build -o "bin/$m" "./modules/$m"; done
-  go build -o bin/nexuscore ./core/cmd/nexuscore
+  go build -o bin/nexuscore ./core/cmd/nexuscore   # one binary; the modules are in it
 
   NEXUSCORE_ADMIN_TOKEN=…  NEXUSCORE_WEBHOOK_SECRET=…  NEXUSCORE_SECRETS_KEY=… \
   NEXUSCORE_DATABASE_URL="$NEXUSCORE_DATABASE_URL" \
   NEXUSCORE_RULES_ENABLED=1 \
   NEXUSCORE_SCENARIO_ENABLED=1 \
   NEXUSCORE_MODULES=notepadpp,obsidian,discord,telegram \
-  NEXUSCORE_MODULE_NOTEPADPP_COMMAND=./bin/notepadpp \
-  NEXUSCORE_MODULE_OBSIDIAN_COMMAND=./bin/obsidian \
-  NEXUSCORE_MODULE_DISCORD_COMMAND=./bin/discord \
-  NEXUSCORE_MODULE_TELEGRAM_COMMAND=./bin/telegram \
   ./bin/nexuscore
 
 Then the two transfer rules (docs/ORDER_OF_WORK.md B1), the note from

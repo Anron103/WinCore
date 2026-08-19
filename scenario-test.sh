@@ -69,6 +69,18 @@ for v in $(env | sed -n 's/^\(NEXUSCORE_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"
 # Loopback only, so a real proxy still serves the external calls that need it.
 export no_proxy='127.0.0.1,localhost' NO_PROXY='127.0.0.1,localhost'
 
+# Git Bash rewrites an environment value that looks like a POSIX path before a
+# native Windows binary sees it, and a base64 key beginning with "/" looks like
+# one. `openssl rand -base64 32` produces that about one key in sixty-four, and
+# the Core it is handed to then reports
+# `NEXUSCORE_SECRETS_KEY is not valid base64` over a key this script generated
+# correctly — a run that fails on nothing, roughly one run in ten, and never the
+# same step twice. Excluding the one variable is deliberate: every *other*
+# NEXUSCORE_ value below really is a POSIX path that must be converted, and
+# turning conversion off wholesale (MSYS_NO_PATHCONV=1) breaks all of them.
+# Harmless everywhere else — MSYS2 is the only thing that reads it.
+export MSYS2_ENV_CONV_EXCL='NEXUSCORE_SECRETS_KEY'
+
 WORK="$(mktemp -d)"
 BIN="$WORK/bin"; mkdir -p "$BIN"
 CORE_PID=""

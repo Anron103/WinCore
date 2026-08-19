@@ -28,11 +28,11 @@
 #   powershell -ExecutionPolicy Bypass -File .\scripts\manual\windows_test.ps1
 #
 # EXPECTED OUTPUT
-#   PASS  build: nexuscore and ping built for windows/amd64
+#   PASS  build: nexuscore built for windows/amd64 (every module is in it)
 #   PASS  start: ping module is running as a child process
 #   PASS  graceful: Stop left no ping process behind
 #   PASS  ungraceful: taskkill /F on Core killed the module too (job object held)
-#   PASS  port: the module's port was released
+#   PASS  port: Core's own port was released
 #   == windows_test: 5 passed, 0 failed ==
 #
 #   Check 4 is the one that matters. If it FAILS, the job object is not being
@@ -45,7 +45,8 @@
 #   Closing the console window and ending the task from Task Manager are the
 #   two other ungraceful exits. Both go through the same job-object mechanism as
 #   taskkill /F, so this covers the mechanism, not every route into it. If you
-#   have five spare minutes, do them by hand and confirm no ping.exe survives.
+#   have five spare minutes, do them by hand and confirm no `nexuscore module ping`
+#   process survives.
 
 $ErrorActionPreference = 'Continue'
 $script:pass = 0
@@ -60,14 +61,27 @@ $bin = Join-Path $env:TEMP "nexuscore-wintest-$PID"
 New-Item -ItemType Directory -Force -Path $bin | Out-Null
 
 Write-Host "== 1. build =="
-$buildOk = $true
-foreach ($t in @(@('nexuscore.exe','nexuscore/core/cmd/nexuscore'), @('ping.exe','nexuscore/modules/ping'))) {
-    $out = go build -o (Join-Path $bin $t[0]) $t[1] 2>&1
-    if ($LASTEXITCODE -ne 0) { $buildOk = $false; Bad "build $($t[1])" ($out | Select-Object -First 2) }
+# One binary. `go build -o ping.exe nexuscore/modules/ping` used to be here and
+# is now a trap: since the one-binary change the module packages are libraries,
+# so that command exits 0, writes a Go *archive* named ping.exe, and Core
+# refuses to spawn it with "This version of %1 is not compatible with the
+# version of Windows you're running" — which reads as a broken host, not a
+# broken build. Core spawns itself as `nexuscore module ping` instead.
+$exe = Join-Path $bin 'nexuscore.exe'
+$out = go build -o $exe nexuscore/core/cmd/nexuscore 2>&1
+if ($LASTEXITCODE -ne 0) {
+    Bad 'build nexuscore/core/cmd/nexuscore' ($out | Select-Object -First 2)
+    Write-Host '== cannot continue =='; exit $script:fail
 }
-if ($buildOk) { Ok 'build: nexuscore and ping built for windows/amd64' } else { Write-Host '== cannot continue =='; exit $script:fail }
+Ok 'build: nexuscore built for windows/amd64 (every module is in it)'
 
-function Ping-Procs { Get-Process -Name 'ping' -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$bin*" } }
+# The module process is this same executable running `module ping`, so the
+# process name no longer distinguishes it — the command line does. Filtering on
+# $bin as well keeps a Core from another window out of the answer.
+function Ping-Procs {
+    Get-CimInstance Win32_Process -Filter "Name='nexuscore.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -and $_.CommandLine -like "*$bin*" -and $_.CommandLine -like '*module ping*' }
+}
 
 # --- graceful half -----------------------------------------------------------
 Write-Host ''
@@ -84,9 +98,8 @@ $env:NEXUSCORE_WEBHOOK_SECRET   = 'wintest-secret'
 $env:NEXUSCORE_LISTEN_ADDR      = '127.0.0.1:8241'
 $env:NEXUSCORE_ADMIN_TOKEN      = 'wintest-token'
 $env:NEXUSCORE_MODULES          = 'ping'
-$env:NEXUSCORE_MODULE_PING_COMMAND = (Join-Path $bin 'ping.exe')
 
-$core = Start-Process -FilePath (Join-Path $bin 'nexuscore.exe') -PassThru -WindowStyle Hidden
+$core = Start-Process -FilePath $exe -PassThru -WindowStyle Hidden
 Start-Sleep -Seconds 4
 try {
     Invoke-RestMethod -Uri 'http://127.0.0.1:8241/api/v1/modules/ping/start' -Method Post `
@@ -112,7 +125,7 @@ Start-Sleep -Seconds 2
 Write-Host ''
 Write-Host '== 4-5. ungraceful kill (the job object) =='
 $env:NEXUSCORE_LISTEN_ADDR = '127.0.0.1:8242'
-$core2 = Start-Process -FilePath (Join-Path $bin 'nexuscore.exe') -PassThru -WindowStyle Hidden
+$core2 = Start-Process -FilePath $exe -PassThru -WindowStyle Hidden
 Start-Sleep -Seconds 4
 try {
     Invoke-RestMethod -Uri 'http://127.0.0.1:8242/api/v1/modules/ping/start' -Method Post `
@@ -132,13 +145,13 @@ if (-not (Ping-Procs)) {
     } else {
         Bad 'ungraceful: the module SURVIVED Core being force-killed' `
             'KB-7 is open on Windows. The job object was not created or not assigned — see attachToJob in reap_windows.go, whose failure is deliberately non-fatal and only logged.'
-        Ping-Procs | Stop-Process -Force -ErrorAction SilentlyContinue
+        Ping-Procs | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     }
 }
 
 $held = Get-NetTCPConnection -LocalPort 8242 -State Listen -ErrorAction SilentlyContinue
-if (-not $held) { Ok 'port: the module port was released' }
-else { Bad 'port: something is still listening on 8242' 'an orphan is holding it; the next Core start will fail to bind' }
+if (-not $held) { Ok "port: Core's own port was released" }
+else { Bad 'port: something is still listening on 8242' 'Core did not die, or an orphan is holding it; the next start will fail to bind' }
 
 Stop-Process -Id $core2.Id -Force -ErrorAction SilentlyContinue
 Remove-Item -Recurse -Force $bin -ErrorAction SilentlyContinue

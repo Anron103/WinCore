@@ -1,4 +1,4 @@
-// Command notepadpp is NexusCore's Notepad++ module: an out-of-process module
+// Package notepadpp is NexusCore's Notepad++ module: an out-of-process module
 // that watches a configured folder of files edited in Notepad++ and publishes
 // every change inside it onto Core's event bus, and writes files into that
 // folder in response to requests published on the same bus.
@@ -31,6 +31,11 @@
 //	NEXUSCORE_NOTEPADPP_FOLDER_PATH   path to the folder to watch (required)
 //
 // See README.md for the event payload shapes and how to run it.
+//
+// It is a library, not a command: Core imports it and runs it by spawning
+// itself as `nexuscore module notepadpp`. `go build -o notepadpp nexuscore/modules/notepadpp`
+// exits 0 and writes a Go archive, which is not something you can run —
+// docs/FIXED_BUGS.md KB-63.
 package notepadpp
 
 import (

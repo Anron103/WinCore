@@ -9,7 +9,7 @@ the five traps and the known-defect table — now lives in `KNOWN_BUGS.md`, one
 entry per problem with its reproduction and its real fix. Where a procedure
 below depends on one of them, it says which.
 
-> **Where everything lives:** [README.md](README.md) has the index of all ten
+> **Where everything lives:** [README.md](../README.md) has the index of all twelve
 > documents. It is the only copy — a nav table repeated in every file drifts,
 > and these five had already stopped listing `FIXING.md`, `FIXED_BUGS.md` and
 > `MANUAL_TESTS.md`.
@@ -513,20 +513,22 @@ the module yourself, or point Core at that address. The check harnesses
 
 ## 6. Changing it: upgrade, replace, roll back
 
-### Rebuild and hot-swap one module binary
+### Rebuild and hot-swap one module
 
-The supported path, and the reason modules are separate processes:
+The supported path, and the reason modules are separate processes. A module
+lives in the Core binary now, so the file you replace is that binary — Core
+re-resolves its own path on every spawn, so the next `start` runs the new one:
 
 ```bash
-go build -o bin/obsidian ./modules/obsidian     # build the new one first
+go build -o bin/nexuscore ./core/cmd/nexuscore   # build the new one first
 curl -X POST -H "Authorization: Bearer $TOKEN" $U/api/v1/modules/obsidian/stop
 # confirm it really stopped before starting again — see KNOWN_BUGS.md KB-4
 curl -s -H "Authorization: Bearer $TOKEN" $U/api/v1/modules
 curl -X POST -H "Authorization: Bearer $TOKEN" $U/api/v1/modules/obsidian/start
 ```
 
-`stop` kills the process; `start` spawns the binary at the configured path
-again, so replacing the file between the two is the swap. **Verify the status
+`stop` kills the process; `start` spawns the binary again, so replacing the
+file between the two is the swap. **Verify the status
 between the two calls** — if `stop` did not take, `start` wedges it
 (`KNOWN_BUGS.md` **KB-4**).
 
@@ -540,12 +542,13 @@ Configuration, not code (`main.go` has needed no edit since Plan D):
 
 ```bash
 export NEXUSCORE_MODULES=obsidian,ai
-export NEXUSCORE_MODULE_AI_COMMAND=./bin/ai
 export NEXUSCORE_AI_BASE_URL=... NEXUSCORE_AI_MODEL=...
 ```
 
-Per-module settings follow `NEXUSCORE_<MODULE_ID>_<SETTING>`; Core's own
-registration variables are `NEXUSCORE_MODULE_<NAME>_COMMAND` / `_ADDR`. Store
+Naming it in `NEXUSCORE_MODULES` is enough: the module is in the binary and
+Core spawns itself to run it. Per-module settings follow
+`NEXUSCORE_<MODULE_ID>_<SETTING>`; `NEXUSCORE_MODULE_<NAME>_COMMAND` / `_ADDR`
+are only for a module that is *not* in this binary. Store
 credentials first (`PUT /api/v1/secrets/<module>.<name>`) — a module that starts
 without its secret is a `failed` module.
 
@@ -582,7 +585,7 @@ the code compiles there.)
 ./autotest.sh
 ```
 
-21 steps, exit 0 only if all pass; `TESTING.md` §0 says what each proves and
+22 steps, exit 0 only if all pass; `TESTING.md` §0 says what each proves and
 which need optional credentials. It is the single gate — run it after every
 change above.
 

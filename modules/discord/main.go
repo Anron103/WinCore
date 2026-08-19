@@ -1,4 +1,4 @@
-// Command discord is NexusCore's Discord module: an out-of-process module
+// Package discord is NexusCore's Discord module: an out-of-process module
 // that connects to Discord as a bot, publishes inbound messages onto Core's
 // event bus, and posts outbound messages when asked to over that same bus.
 //
@@ -14,6 +14,11 @@
 // backend under "discord.bot_token".
 //
 // See README.md for the event payload shapes and how to run it.
+//
+// It is a library, not a command: Core imports it and runs it by spawning
+// itself as `nexuscore module discord`. `go build -o discord nexuscore/modules/discord`
+// exits 0 and writes a Go archive, which is not something you can run —
+// docs/FIXED_BUGS.md KB-63.
 package discord
 
 import (

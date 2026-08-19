@@ -390,3 +390,32 @@ func TestSaveLeavesNoTempFiles(t *testing.T) {
 		}
 	}
 }
+
+// TestMangledKeyNamesTheShellThatMangledIt covers the one invalid key that is
+// not the operator's mistake: Git Bash rewrites an environment value beginning
+// with "/" into a Windows path before a native binary reads it, and one base64
+// key in sixty-four begins with "/". The error used to say only "not valid
+// base64" about a key that was generated correctly.
+func TestMangledKeyNamesTheShellThatMangledIt(t *testing.T) {
+	for _, tc := range []struct {
+		name, key string
+		wantHint  bool
+	}{
+		{"converted to a git-root path", `C:/Program Files/Git/YCCYc5quXOVl0cCgVwghge0H2s5C5ISwO5DiH5f4U=`, true},
+		{"converted to a drive path", `A:/b/YCCYc5quXOVl0cCgVwghge0H2s5C5ISwO5DiH5f4U=`, true},
+		{"converted to a UNC path", `\\host\share\YCCYc5quXOVl0cCgVwghge0H2s5C5ISwO5DiH5f4U=`, true},
+		{"ordinary typo, no shell involved", "not base64 at all!", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(EnvSecretsKey, tc.key)
+			_, err := newFileStoreFromEnv(filepath.Join(t.TempDir(), "secrets.enc"))
+			if err == nil {
+				t.Fatal("an unusable key was accepted")
+			}
+			got := strings.Contains(err.Error(), "MSYS2_ENV_CONV_EXCL")
+			if got != tc.wantHint {
+				t.Fatalf("hint present = %v, want %v: %v", got, tc.wantHint, err)
+			}
+		})
+	}
+}

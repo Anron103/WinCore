@@ -10,14 +10,15 @@
 #   3. go build     — host + cross-compile for linux and windows
 #   4. go test      — unit + integration tests (store, rules, grpcmodule, proxy
 #                     loop, Plan C CORS preflight for admin routes)
-#   5. grpc e2e     — build ping, run pingcheck (real cross-process gRPC loop)
-#   6. discord e2e  — build discord, run discordcheck (Plan D module contract)
-#   7. telegram e2e — build telegram, run telegramcheck (Plan E module contract)
-#   8. ai e2e       — build ai, run aicheck (Plan F module contract + the full
+#   5. grpc e2e     — run pingcheck against the Core binary (real cross-process
+#                     gRPC loop; the module is `nexuscore module ping`)
+#   6. discord e2e  — run discordcheck (Plan D module contract)
+#   7. telegram e2e — run telegramcheck (Plan E module contract)
+#   8. ai e2e       — run aicheck (Plan F module contract + the full
 #                     completion_request -> completion_result loop, offline)
-#   9. obsidian e2e — build obsidian, run obsidiancheck (Plan G module contract +
+#   9. obsidian e2e — run obsidiancheck (Plan G module contract +
 #                     the full watch/write loop against a real folder, offline)
-#  10. notepadpp e2e— build notepadpp, run notepadppcheck (Plan H module contract
+#  10. notepadpp e2e— run notepadppcheck (Plan H module contract
 #                     + the full watch/write loop against a real folder, offline)
 #  11. rules e2e   — run rulescheck (Plan I rule engine: matching, actions,
 #                     reload, chain bound, and Publish never blocking)
@@ -27,11 +28,11 @@
 #  13. tasks e2e   — run taskcheck (Plan K task manager: a module opening and
 #                     advancing a task over the real gRPC contract, task
 #                     scoping, and a silent module being unaffected)
-#  14. cluster e2e — build nexuscore, run clustercheck (Plan L cluster manager:
+#  14. cluster e2e — run clustercheck (Plan L cluster manager:
 #                     role and peers from configuration, a bad role refused at
 #                     boot, the Manager read-only, and a started Core dialling
 #                     none of its configured peers)
-#  15. sync e2e    — build nexuscore, run synccheck (Plan M sync manager: the
+#  15. sync e2e    — run synccheck (Plan M sync manager: the
 #                     replication decision, three configurations that must be
 #                     refused at boot, and — given two databases — what actually
 #                     crosses between two live nodes and what does not)
@@ -44,6 +45,10 @@
 #                     defect stays fixed, every open one is still real)
 #  18. http smoke   — smoke-test.sh (admin API + CORS preflight), if curl + openssl
 #  19. web dash     — Plan C dashboard: npm unit tests + production build, if npm
+#  20. scenarios    — scenario-test.sh: the system as a whole, 42 checks
+#  21. one binary   — onecheck: the shipping configuration, end to end
+#  22. win reaping  — windows_test.ps1: KB-7's job object, on Windows with
+#                     powershell; skips everywhere else
 #
 # Optional: set NEXUSCORE_DATABASE_URL (with every file in deploy/migrations
 # applied — 0001_init.sql through 0007_workflows.sql) to also run the pgstore
@@ -677,6 +682,36 @@ else
   bad "onecheck build"; sed 's/^/      /' "$OUT"
 fi
 rm -rf "$BINDIR"
+
+echo
+
+step "22. windows process reaping (windows_test.ps1)"
+# KB-7's Windows half: the job object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+# that takes a spawned module down with a force-killed Core. Nothing else here
+# can see it — Windows has no SIGTERM, so `taskkill /F`, closing the console and
+# ending the task from Task Manager are the *normal* ways Core dies there, and
+# they are exactly the paths no Go code runs on.
+#
+# It was a manual script for as long as the suite ran on Linux, and it went
+# stale unnoticed: it built `ping.exe` from a package that had become a library,
+# so it failed at its second check and proved nothing for however long that was
+# (KB-63). Running it here is what stops that happening twice.
+#
+# Skips off Windows, and skips without powershell, like steps 18 and 19 skip
+# without curl and npm.
+if [ "$(go env GOOS)" != "windows" ]; then
+  echo "SKIP  windows_test.ps1 (GOOS=$(go env GOOS); the job object needs a Windows host)"
+elif ! command -v powershell >/dev/null 2>&1; then
+  echo "SKIP  windows_test.ps1 (powershell is not on PATH)"
+elif [ ! -f ./scripts/manual/windows_test.ps1 ]; then
+  echo "SKIP  windows_test.ps1 (not present)"
+else
+  if powershell -ExecutionPolicy Bypass -File ./scripts/manual/windows_test.ps1 >"$OUT" 2>&1; then
+    ok "windows_test.ps1"; grep -E '^(PASS|==)' "$OUT" | sed 's/^/      /'
+  else
+    bad "windows_test.ps1"; sed 's/^/      /' "$OUT"
+  fi
+fi
 
 echo "========================================"
 echo "  TOTAL: $pass passed, $fail failed"

@@ -1,4 +1,4 @@
-// Command ai is NexusCore's AI module: an out-of-process module that answers
+// Package ai is NexusCore's AI module: an out-of-process module that answers
 // completion requests published on Core's event bus by calling an external AI
 // API over HTTP, and publishes each answer back onto that same bus.
 //
@@ -18,6 +18,11 @@
 // Neither is a secret. The one credential this module needs, the API key, is
 // deliberately not here: it is read at Start from Core's secrets backend under
 // "ai.api_key". See README.md for the event payload shapes and how to run it.
+//
+// It is a library, not a command: Core imports it and runs it by spawning
+// itself as `nexuscore module ai`. `go build -o ai nexuscore/modules/ai`
+// exits 0 and writes a Go archive, which is not something you can run —
+// docs/FIXED_BUGS.md KB-63.
 package ai
 
 import (

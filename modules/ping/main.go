@@ -1,4 +1,4 @@
-// Command ping is a minimal out-of-process NexusCore module. It exists only
+// Package ping is a minimal out-of-process NexusCore module. It exists only
 // to exercise the module contract: it serves ModuleService, and on Start it
 // dials back into CoreService and publishes exactly one event, then returns.
 //
@@ -6,6 +6,11 @@
 // address to serve ModuleService on, and the address to reach CoreService —
 // exactly as grpcmodule spawns it. The module imports only the generated
 // stubs from nexuscore/proto; it never touches core/internal/*.
+//
+// It is a library, not a command: Core imports it and runs it by spawning
+// itself as `nexuscore module ping`. `go build -o ping nexuscore/modules/ping`
+// exits 0 and writes a Go archive, which is not something you can run —
+// docs/FIXED_BUGS.md KB-63.
 package ping
 
 import (

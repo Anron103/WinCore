@@ -46,7 +46,7 @@ const noModules = "none"
 
 // loadModules reads the module list from the environment:
 //
-//	NEXUSCORE_MODULES                    comma-separated ids, default "echo"
+//	NEXUSCORE_MODULES                    comma-separated ids, default none (KB-5)
 //	NEXUSCORE_MODULE_<NAME>_COMMAND      binary + args for an out-of-process module
 //	NEXUSCORE_MODULE_<NAME>_ADDR         where that module serves ModuleService
 //
@@ -55,10 +55,10 @@ const noModules = "none"
 // NEXUSCORE_MODULE_DISCORD_COMMAND.
 //
 // For example, running Core with the built-in echo module plus the
-// out-of-process Discord module:
+// out-of-process Discord module (bundled, so the command is this binary):
 //
 //	NEXUSCORE_MODULES=echo,discord
-//	NEXUSCORE_MODULE_DISCORD_COMMAND=./bin/discord
+//	NEXUSCORE_MODULE_DISCORD_COMMAND=./bin/nexuscore module discord
 func loadModules() ([]ModuleSpec, error) {
 	// LookupEnv, not getEnv: an explicitly empty NEXUSCORE_MODULES means "no
 	// modules" and must not fall back to the default. It used to, which is why

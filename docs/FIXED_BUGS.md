@@ -1,9 +1,8 @@
 # FIXED_BUGS — defects that are closed, and why they stay closed
 
-Nineteen entries: fourteen split out of `KNOWN_BUGS.md`, plus KB-35, KB-36,
-KB-45, KB-47 and KB-48, all found and closed during verification sweeps after the split. Split out so that
-file could answer *what is broken now* without a dozen closed cases in front
-of it.
+Twenty-six entries: fourteen split out of `KNOWN_BUGS.md`, and twelve found and
+closed during verification sweeps after the split. Split out so that file could
+answer *what is broken now* without two dozen closed cases in front of it.
 
 **Do not delete these.** Each one is load-bearing in three ways:
 
@@ -41,6 +40,13 @@ and then its `defectcheck` case goes with it, in the same change.
 | [KB-45](#kb-45) | A module's identity was compiled in, so one template could not serve two instances | **FIXED** | `identity_test.go` ×5, `scenario-test.sh` ×4 |
 | [KB-47](#kb-47) | A workflow test's own noise evicted the event it was waiting for | **FIXED** | `-count=20`: 7/20 fail before, 0/20 after |
 | [KB-48](#kb-48) | `scenario-test.sh` compared a Windows pid against bash's job number | **FIXED** | step 20 prints the pid it matched |
+| [KB-49](#kb-49) | A write request with no `content` field wrote an empty file over your data | **FIXED** | `defectcheck`, `scenario-test.sh` step 9 |
+| [KB-50](#kb-50) | A module's settings were compiled in, so two instances shared one folder | **FIXED** | `defectcheck`, `modulekit` tests, `scenario-test.sh` step 11 |
+| [KB-51](#kb-51) | A lock naming a recycled pid refused every future boot | **FIXED** | `defectcheck`, `instance` tests ×2 |
+| [KB-52](#kb-52) | Running the test suite wrote into the developer's real credential store | **FIXED** | `defectcheck`, `scenario-test.sh` step 2 |
+| [KB-63](#kb-63) | Every document told you to build module binaries that no longer exist | **FIXED** | `defectcheck`, `windows_test.ps1` 5/5 — Windows 11, 2026-08-19 |
+| [KB-64](#kb-64) | Git Bash rewrote the secrets key, and Core blamed the operator | **FIXED** | `secrets` tests ×4, `scenario-test.sh` 42/42 |
+| [KB-65](#kb-65) | Two documents were deleted with fifty-three references still pointing at them | **FIXED** | `defectcheck` ×5 |
 
 Bodies are verbatim from the register; nothing was rewritten in the move.
 
@@ -1567,3 +1573,222 @@ destroy a real store on the run where the redirect is what broke.
 **Verified by** `defectcheck` (KB-52), and by `scenario-test.sh` asserting its
 credentials landed in the run's own working directory. Verified by unwiring the
 path again and watching both the check fail and the developer's store reappear.
+
+---
+
+## KB-63
+### Every document told you to build module binaries that no longer exist
+
+**Status: FIXED.** Six documents and two scripts corrected; `defectcheck` KB-63
+now fails on the command itself, in every runnable document and every script.
+
+**Symptom.** You follow [SETUP.md](SETUP.md) §2 to the letter, start Core, and
+it starts **no modules at all**. Each one is `failed`, and the reason names your
+operating system rather than anything you did:
+
+```text
+module "notepadpp" failed to start: spawn module: fork/exec bin/notepadpp:
+This version of %1 is not compatible with the version of Windows you're running.
+```
+
+On Linux the same thing reads `exec format error`. Neither says which of the
+two commands you pasted was wrong, and the file it names is right there, the
+right size, freshly built, with the executable bit set.
+
+**Reproduce.**
+
+```bash
+go build -o /tmp/obsidian nexuscore/modules/obsidian   # exits 0
+head -c 8 /tmp/obsidian                                # !<arch>
+```
+
+**Why.** The one-binary change made every module a **library**: Core imports
+`nexuscore/modules/<id>`, and runs one by spawning *itself* as
+`nexuscore module <id>`. `go build -o <file> <library package>` is not an error
+— it compiles the package and writes the **Go archive** under the name you
+asked for. Exit status 0, plausible size, unrunnable file.
+
+Nothing in the tree noticed. `go build` succeeds, so step 3 of `autotest.sh` is
+green; `bash -n` parses the line, so KB-58's check is green; the harnesses had
+all been migrated to `-core` and stopped exercising the documented path. The
+instructions were the only copy of the old model left, and they were the copy
+an operator uses.
+
+**The fix.** The documents build one binary and name modules in
+`NEXUSCORE_MODULES`; `NEXUSCORE_MODULE_<NAME>_COMMAND` is now documented as what
+it has become — the way to reach a module built *outside* this repository, and
+the way to point an *instance* id at the module it runs
+(`./bin/nexuscore module telegram`). `scripts/manual/windows_test.ps1` built
+`ping.exe` this way and had been failing at check 2 ever since; it builds Core
+and matches on the spawned command line instead.
+
+**Why it works.** It removes the step rather than correcting it. There is no
+module binary to get wrong, no per-module `_COMMAND` to keep in step with the
+module list, and the path an operator follows is now the path `onecheck` proves
+on every run.
+
+**Why it was not done sooner.** The one-binary change was verified by adding
+`onecheck` — which starts the shipping configuration and needs none of this —
+rather than by re-reading what the old configuration told people to do. A new
+check that passes is not evidence about the instructions it replaced.
+
+**Where the fix fails, and the mitigation.** `defectcheck` reads command blocks
+and shell scripts; a module built by a Makefile, a CI file or a README outside
+`runnableDocs` is not covered. *Mitigation:* the check names the class in its
+failure text, and the trap only exists for `nexuscore/modules/*`, which is a
+closed set this repository owns.
+
+**Refuse.** Adding a `main.go` to each module package to make the old commands
+work again. That is six binaries to ship and six more to keep in step, to
+restore instructions nobody needs — the one-binary change was made to delete
+exactly that.
+
+**Verified by** `defectcheck` (KB-63), negatively as well as positively — the
+check was run against a document with the bad command restored, and it named
+the file and the line. `scripts/manual/windows_test.ps1` passes 5/5 on Windows
+11 for the first time since the change (2026-08-19).
+
+---
+
+## KB-64
+### Git Bash rewrote the secrets key, and Core blamed the operator
+
+**Status: FIXED.** The harnesses exclude the one variable; Core's error now
+names the cause.
+
+**Symptom.** About one run in ten, `scenario-test.sh` fails its whole secrets
+section — two `500`s storing a credential, `failed to list secrets`, and *"no
+secrets file in this run's working directory"* — and the Core log says:
+
+```text
+secrets: NEXUSCORE_SECRETS_KEY is not valid base64: illegal base64 data at input byte 1
+```
+
+about a key the script generated correctly, one line earlier, with the exact
+command every document recommends. The next run passes. Nothing changed.
+
+**Reproduce.** On Windows, in Git Bash, against any native binary:
+
+```bash
+NEXUSCORE_SECRETS_KEY='/abcd/efgh' printenv NEXUSCORE_SECRETS_KEY
+# C:/Program Files/Git/abcd/efgh
+```
+
+**Why.** MSYS2 — which Git Bash is — converts an environment value that looks
+like a POSIX path into a Windows one before handing it to a native executable.
+`openssl rand -base64 32` produces a key whose first character is `/` **one time
+in sixty-four**, and such a key looks exactly like an absolute path. What Core
+receives is `C:/Program Files/Git/<the rest of the key>`, or `X:/<rest>` when
+the second character happens to be a `/` as well. The original is not
+recoverable from it.
+
+This is why it presented as flakiness rather than as a defect: five Cores per
+`scenario-test.sh` run, each with its own key, is a one-in-thirteen chance of a
+red suite on a tree that is fine — and a different step each time.
+
+**The fix.** Two halves, neither sufficient alone:
+
+- Every harness that generates a key exports
+  `MSYS2_ENV_CONV_EXCL='NEXUSCORE_SECRETS_KEY'`. **One variable, not all of
+  them:** the same harnesses pass `NEXUSCORE_OBSIDIAN_VAULT_PATH` and half a
+  dozen other POSIX paths that MSYS2 must go on converting, so
+  `MSYS_NO_PATHCONV=1` would trade this failure for six worse ones.
+- `secrets.newFileStoreFromEnv` recognises a value that is a Windows path and
+  says so, with the variable to set. An operator who exports a key by hand is
+  not covered by the first half and gets an error that can be acted on.
+
+**Why it works.** The exclusion is read by the MSYS2 runtime in the shell, which
+is the only place the original value still exists. The detection is on the
+*shape of the value* rather than on `GOOS`, so a key mangled on a Windows
+workstation and pasted into a Linux deployment's settings is diagnosed in the
+place it fails.
+
+**Why it was not done sooner.** One run in ten, on one platform, in a different
+step each time, with a correct-looking generator command in view. It was read as
+a slow machine or a stray Core three times before anyone printed the value.
+
+**Where the fix fails, and the mitigation.** A key that is mangled into
+something *still valid base64* would decode to the wrong bytes and produce
+"decrypt failed" against an existing store instead. No conversion MSYS2
+performs has that shape — every one of them inserts a `:` or a `\` — but it is
+the case the hint cannot catch. *Mitigation:* the decrypt error already names
+`NEXUSCORE_SECRETS_KEY` as the suspect.
+
+**Refuse.** Regenerating the key until it does not start with `/`, in the
+harness or in `nexuscore setup`. It makes this instance of the bug rare rather
+than absent, leaves every hand-exported key exposed, and teaches nobody what
+happened.
+
+**Verified by** `secrets` package tests (`TestMangledKeyNamesTheShellThatMangledIt`,
+four cases including one ordinary typo that must *not* get the hint), and by
+`scenario-test.sh` 42/42 — the run that found it was 38/42.
+
+---
+
+## KB-65
+### Two documents were deleted with fifty-three references still pointing at them
+
+**Status: FIXED.** `docs/MANUAL_TESTS.md` restored; the index moved to the root
+`README.md` and `defectcheck` reads it there; every link on the front page is
+now asserted to resolve.
+
+**Symptom.** `./autotest.sh` step 17 fails five checks, all with the same shape:
+
+```text
+KB-56 FIXED FAIL  every rule and workflow body in the docs is one the API accepts
+             read docs/MANUAL_TESTS.md: The system cannot find the file specified.
+KB-30 FIXED FAIL  every document in docs/ has a row in README.md saying what it answers
+             read docs/README.md: The system cannot find the file specified.
+```
+
+Five green fixes reported as regressions, which is precisely the failure
+[KB-35](#kb-35) exists to prevent, arriving by a route KB-35's guard does not
+cover: the repository root *was* found, and the files inside it were gone.
+
+**Reproduce.** `git show e6fca74 --stat` — the commit that wrote the new root
+`README.md` also deleted `docs/README.md` (108 lines) and `docs/MANUAL_TESTS.md`
+(2 326 lines), while 53 references to the second one stayed where they were, in
+eleven documents, fifteen Go files and three shell scripts.
+
+**Why.** `docs/README.md` was **moved** — its table is the one now at the top of
+the root `README.md` — and `MANUAL_TESTS.md` was deleted with it, in a commit
+whose subject is "Debloated and cleaner". The row naming `MANUAL_TESTS.md` was
+copied into the new index along with the other eleven, so the front page went on
+advertising a document that was no longer there. The twelve rows moved up one
+directory unchanged as well, so every link in the index pointed at a sibling of
+`README.md` that has never existed.
+
+**The fix.** `MANUAL_TESTS.md` restored from the commit before the deletion —
+`TESTING.md` defines the suite's coverage gap as *"exactly the size of
+MANUAL_TESTS.md"*, so the file is load-bearing for a claim the register makes.
+`defectcheck`'s `activeDocs` names the root `README.md` as the index, and
+`checkDocsIndexed` asserts the link as the whole `docs/NAME.md` path rather than
+the bare filename — a basename test passes on exactly the breakage that
+happened. The second index table further down the same file, which listed eleven
+of the twelve, is deleted.
+
+**Why it works.** The register's list and the filesystem are checked against each
+other in both directions, as before, and now the *link text* is checked too. A
+document cannot be deleted while the index names it, cannot be added without a
+row, and a row cannot name a path that is not there.
+
+**Why it was not done sooner.** The check was there and was correct about the
+rule it enforced. It read `docs/README.md`, so deleting `docs/README.md` did not
+make it fail — it made it unable to run, and an unrunnable check reports the
+same word as a broken one.
+
+**Where the fix fails, and the mitigation.** The sweep covers the thirteen
+documents in `activeDocs` — and widening it from `README.md` alone to all of
+them immediately found four more, in `ARCHITECTURE.md`, `OPERATIONS.md`,
+`ROADMAP.md` and `SETUP.md`, each still pointing at the index in its old place.
+A link inside a Go file's comment, a module `README.md` or a shell script is
+still invisible. *Mitigation:* those cite `docs/KNOWN_BUGS.md KB-N` by number
+rather than by link, and the index forwards every number.
+
+**Refuse.** Deleting the 53 references instead. It is the larger change, it
+throws away nine manual procedures no script can reach, and it would leave
+`TESTING.md` defining its own coverage gap by the size of a file that is not
+there.
+
+**Verified by** `defectcheck` (KB-30 ×3 and KB-56, KB-58 — the five that failed,
+green again at 37/37).

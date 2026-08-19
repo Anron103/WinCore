@@ -10,7 +10,7 @@ still has a regression check in `core/cmd/defectcheck`, and each still carries
 the reasoning a future change needs in order not to undo it. They moved so that
 this file answers one question only: *what is broken right now.*
 
-**The index below stays complete.** All 62 entries are listed, fixed and live
+**The index below stays complete.** All 65 entries are listed, fixed and live
 alike, and the last column says which file holds the body. Source comments
 across the tree cite `docs/KNOWN_BUGS.md KB-N`; every one of those still lands
 here and is forwarded from this table, so nothing was orphaned by the split.
@@ -45,7 +45,7 @@ non-fix next to it:
 
 Ordered by how much they block the system doing what it was built for.
 
-## Index — all 61, fixed and live
+## Index — all 65, fixed and live
 
 | Ref | What | Status | Verified by | Body |
 | --- | --- | --- | --- | --- |
@@ -64,7 +64,7 @@ Ordered by how much they block the system doing what it was built for.
 | [KB-13](FIXED_BUGS.md#kb-13) | An in-process module's `Start` context died with the response | **FIXED** | `defectcheck` | FIXED_BUGS |
 | [KB-14](FIXED_BUGS.md#kb-14) | Startup was serial and preceded the listener | **FIXED** | measured live: 13 ms vs 15 s | FIXED_BUGS |
 | [KB-15](#kb-15) | Nothing restarts a module that failed or died | **OPEN** | not checked — not built | here |
-| [KB-16](#kb-16) | `pgstore` does not run its own migrations | **PARTLY FIXED** — `nexuscore setup` applies them; never yet run against a live server | `nexuscore/deploy/migrations` ×2, `TestMigrateRefusesAnEmptyFS` ×2 — 2026-08-10; the live half is unrun | here |
+| [KB-16](#kb-16) | `pgstore` does not run its own migrations | **FIXED** | `nexuscore/deploy/migrations` ×2, `TestMigrateRefusesAnEmptyFS` ×2 — 2026-08-10; manual: `nexuscore setup` against an empty postgres:16, twice — Windows 11, 2026-08-19 | here |
 | [KB-17](#kb-17) | Losing `NEXUSCORE_SECRETS_KEY` is unrecoverable | **BY DESIGN** | n/a | here |
 | [KB-18](FIXED_BUGS.md#kb-18) | Module ids were unvalidated | **FIXED** | `defectcheck` | FIXED_BUGS |
 | [KB-19](FIXED_BUGS.md#kb-19) | `store.Store` carried two unrelated responsibilities | **FIXED** | compiles; no behaviour to check | FIXED_BUGS |
@@ -111,18 +111,20 @@ Ordered by how much they block the system doing what it was built for.
 | [KB-60](#kb-60) | A unit test asserting "nothing is set" read the operator's own exported variable, and §6's teardown left two more behind | **FIXED** | `go test` with the variables exported, before and after; manual: `./autotest.sh` after §9 — Windows, 2026-08-08 | here |
 | [KB-61](#kb-61) | §9.5 ran in a window that had none of its variables, so it wrote to the filesystem root; and §9 never said a folder census is opt-in | **FIXED** | `defectcheck`, and the census chain replayed with the setting off and on — 2026-08-09 | here |
 | [KB-62](#kb-62) | A stale `NEXUSCORE_DATABASE_URL` made the `pgstore` tests and `onecheck` report an absent database as a defect in the code | **FIXED** | `defectcheck` ×2, the suite run with the variable unset / unreachable / unresolvable / answering-but-not-PostgreSQL — 2026-08-10 | here |
+| [KB-63](FIXED_BUGS.md#kb-63) | Every document told you to build module binaries that no longer exist | **FIXED** | `defectcheck`, `windows_test.ps1` 5/5 — Windows 11, 2026-08-19 | FIXED_BUGS |
+| [KB-64](FIXED_BUGS.md#kb-64) | Git Bash rewrote the secrets key, and Core blamed the operator | **FIXED** | `secrets` tests ×4, `scenario-test.sh` 42/42 — Windows 11, 2026-08-19 | FIXED_BUGS |
+| [KB-65](FIXED_BUGS.md#kb-65) | Two documents were deleted with fifty-three references still pointing at them | **FIXED** | `defectcheck` ×5 | FIXED_BUGS |
 
 ## The live worklist
 
-Thirty entries below. If you are picking work up, these are the only ones
-with anything left to do:
+Thirty-nine entries have their body in this file; eighteen of those still have
+something left to do. If you are picking work up, these are the only ones:
 
 | Blocks a real use | Ref |
 | --- | --- |
 | A module that dies stays dead, and a dropped subscription is never re-established | [KB-10](#kb-10), [KB-15](#kb-15) |
 | Money can be spent without a ceiling that knows about money | [KB-28](#kb-28), [KB-33](#kb-33) |
 | A workflow run can report success that did not happen | [KB-34](#kb-34) |
-| Postgres cannot be brought up or upgraded without hand-applied migrations | [KB-16](#kb-16) |
 | Two watchers on one folder, and renames that arrive as two events | [KB-9](#kb-9), [KB-22](#kb-22) |
 | The bus still drops past the buffer, and `?limit=` still lies below zero | [KB-8](#kb-8), [KB-31](#kb-31) |
 | A deleted note goes on answering as if it were still there | [KB-53](#kb-53) |
@@ -180,12 +182,16 @@ way tests do not simulate.
 
 **Where the fix fails, and the mitigation.**
 
-- **The Windows job object is unverified.** It compiles under
-  `GOOS=windows`; no Windows host was available. *Mitigation:* if
+- **The Windows job object needs a Windows host to mean anything.** It
+  compiles under `GOOS=windows` and nothing else can observe it. Verified on
+  Windows 11 on 2026-08-02 and again on 2026-08-19 — `taskkill /F` on Core took
+  the spawned module with it, and Core's own port was released. The 2026-08-19
+  run also found that `windows_test.ps1` had been failing at check 2 since the
+  one-binary change and proving nothing ([KB-63](FIXED_BUGS.md#kb-63)), so the
+  gap between the two dates is unverified. *Mitigation:* if
   `AssignProcessToJobObject` fails at runtime the module still starts and a
-  warning names it — a lost guarantee, not a broken module. **Verify this
-  before relying on it:** start Core with a module, kill Core from Task
-  Manager, check the module is gone.
+  warning names it — a lost guarantee, not a broken module. Re-run
+  `scripts/manual/windows_test.ps1` after anything that touches spawning.
 - **A module attached by `_ADDR` rather than spawned is not covered at all.**
   Core did not start it and does not own it. *Mitigation:* correct behaviour;
   whoever started it owns stopping it.
@@ -551,18 +557,17 @@ restarting is safe.
 ## KB-16
 ### `pgstore` does not run its own migrations
 
-**Status: PARTLY FIXED — the runner is built and unverified against a real
-server.** `nexuscore setup` applies the schema; `pgstore.Migrate` is the code.
-What is closed and what is not, precisely:
+**Status: FIXED.** `nexuscore setup` applies the schema; `pgstore.Migrate` is
+the code; and the half that had never run has now run. What each half rests on:
 
 | Half | State |
 | --- | --- |
 | The binary carries its own schema | **Closed.** `deploy/migrations` is a Go package embedding its own `*.sql`, so a deployed binary needs nothing unpacked beside it. Held by `nexuscore/deploy/migrations`' tests and by `TestMigrateRefusesAnEmptyFS` |
 | Ordering, one transaction per file, idempotency | **Closed by construction and checked.** Filename order; `applyOne` commits or rolls back one file; every file is measurably re-runnable, asserted by `TestMigrationsStayIdempotent` |
-| The SQL actually applying to a live PostgreSQL | **Open.** Nothing in this sandbox has a database ([FIXING.md](FIXING.md) §0.4), so no statement here has ever reached a server |
+| The SQL actually applying to a live PostgreSQL | **Closed.** `nexuscore setup -database-url` run against an empty `postgres:16` database on 2026-08-19: `migrations   7 applied, 0001_init.sql through 0007_workflows.sql`, and the seven tables present afterwards. Run a second time it reported the same seven applied, said `nexuscore.json already had everything; nothing was changed`, and left the generated admin token and webhook secret byte-identical. `scripts/manual/pg_test.sh` 13/13 and the `pgstore` integration tests then ran against the same server rather than skipping |
 
-**The one command that closes the rest**, from the repository root on a machine
-with Docker:
+**The command that closed it**, from the repository root on a machine with
+Docker — re-run it after any change to `deploy/migrations`:
 
 ```bash
 docker compose -f deploy/docker-compose.dev.yml up -d

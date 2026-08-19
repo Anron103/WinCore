@@ -8,7 +8,7 @@ Read [§0](#0-what-actually-works-today) first. Two of the six modules have a
 half that **cannot be reached from a running system today**, and knowing that
 before you start saves an afternoon of thinking you configured it wrong.
 
-> **Where everything lives:** [README.md](README.md) has the index of all ten
+> **Where everything lives:** [README.md](../README.md) has the index of all twelve
 > documents. It is the only copy — a nav table repeated in every file drifts,
 > and these five had already stopped listing `FIXING.md`, `FIXED_BUGS.md` and
 > `MANUAL_TESTS.md`.
@@ -114,7 +114,7 @@ pass. `KNOWN_BUGS.md` **KB-9**.
 
 ```bash
 go version          # go1.22 or newer
-./autotest.sh       # 21 steps; do this before configuring anything
+./autotest.sh       # 22 steps; do this before configuring anything
 ```
 
 **On the database, stated plainly, because the rest of this file used to imply
@@ -154,34 +154,35 @@ there means the problem is not your configuration.
 
 ---
 
-## 2. Build the binaries
+## 2. Build the binary
 
-Core and every out-of-process module are separate programs. Build them all into
-`bin/`, which is already in `.gitignore`:
+There is one. Every module ships inside it:
 
 ```bash
 mkdir -p bin
 go build -o bin/nexuscore ./core/cmd/nexuscore
-go build -o bin/discord   ./modules/discord
-go build -o bin/telegram  ./modules/telegram
-go build -o bin/ai        ./modules/ai
-go build -o bin/obsidian  ./modules/obsidian
-go build -o bin/notepadpp ./modules/notepadpp
 ```
 
-On Windows, add `.exe` to every output name — Go's spawner needs the real
-filename:
+On Windows, add `.exe` — Go's spawner needs the real filename:
 
 ```powershell
 go build -o bin\nexuscore.exe .\core\cmd\nexuscore
-go build -o bin\notepadpp.exe .\modules\notepadpp
-# …and the rest
 ```
 
-> **Build one package at a time with `-o`.** `go build ./modules/notepadpp`
-> without `-o` drops a binary named `notepadpp` in your current directory.
-> The repo root has been cleaned of these more than once; `git status` after
-> a build is the cheap way to notice.
+**One executable is still one process per module.** Core spawns *itself* as
+`nexuscore module <id>` for each entry in `NEXUSCORE_MODULES`, so the process
+boundary, the Windows job object that reaps a module with Core (KB-7) and the
+folder claim that stops two watchers sharing a folder (KB-9) are all unchanged.
+You never name a module binary.
+
+> **Do not `go build ./modules/<name>`.** Those packages stopped being commands
+> when the one binary arrived: they are libraries now, and
+> `go build -o bin/discord ./modules/discord` **exits 0 and writes a Go
+> archive** under that name. Core then fails to spawn it with *"This version of
+> %1 is not compatible with the version of Windows you're running"* on Windows,
+> or `exec format error` elsewhere — an error naming nothing you can act on.
+> `NEXUSCORE_MODULE_<NAME>_COMMAND` still exists, and is now only for a module
+> built outside this repository.
 
 ---
 
@@ -393,6 +394,20 @@ if it works.
 export NEXUSCORE_SECRETS_KEY="$(openssl rand -base64 32)"
 ```
 
+**In Git Bash on Windows, export this first, once per window:**
+
+```bash
+export MSYS2_ENV_CONV_EXCL='NEXUSCORE_SECRETS_KEY'
+```
+
+MSYS2 rewrites an environment value that looks like a POSIX path into a Windows
+one before a native binary reads it, and about one base64 key in sixty-four
+begins with `/`, which looks exactly like one. Without the line above, such a
+key reaches Core as `C:/Program Files/Git/…` and Core reports it as *not valid
+base64* — about a key you generated correctly. Exclude only this variable: the
+other `NEXUSCORE_*` paths you export **need** converting.
+[KB-64](FIXED_BUGS.md#kb-64).
+
 Confirm which one you got after starting Core — `secrets_backend` in
 `GET /api/v1/config` reports `keyring`, `file` or `unavailable`:
 
@@ -480,7 +495,6 @@ so this needs a restart — there is no "add a module to a running Core":
 
 ```bash
 export NEXUSCORE_MODULES="discord"
-export NEXUSCORE_MODULE_DISCORD_COMMAND=./bin/discord
 ./bin/nexuscore
 ```
 
@@ -526,8 +540,6 @@ curl -X PUT "$U/api/v1/secrets/telegram.bot_token" \
 
 ```bash
 export NEXUSCORE_MODULES="discord,telegram"
-export NEXUSCORE_MODULE_DISCORD_COMMAND=./bin/discord
-export NEXUSCORE_MODULE_TELEGRAM_COMMAND=./bin/telegram
 ./bin/nexuscore
 ```
 
@@ -548,7 +560,6 @@ There is nothing to install and nothing to configure inside Obsidian. A vault
 
 ```bash
 export NEXUSCORE_MODULES="obsidian"
-export NEXUSCORE_MODULE_OBSIDIAN_COMMAND=./bin/obsidian
 export NEXUSCORE_OBSIDIAN_VAULT_PATH="$HOME/Obsidian/MyVault"
 ./bin/nexuscore
 ```
@@ -617,7 +628,6 @@ curl -X PUT "$U/api/v1/secrets/ai.api_key" \
   -H "$AUTH" -H 'Content-Type: application/json' -d "{\"value\":\"${KEY:?nothing was typed}\"}"
 
 export NEXUSCORE_MODULES="ai"
-export NEXUSCORE_MODULE_AI_COMMAND=./bin/ai
 export NEXUSCORE_AI_BASE_URL="https://api.openai.com/v1"
 export NEXUSCORE_AI_MODEL="gpt-4o-mini"
 ./bin/nexuscore
@@ -684,10 +694,6 @@ export NEXUSCORE_LISTEN_ADDR="127.0.0.1:8080"
 export NEXUSCORE_CORS_ORIGINS="http://localhost:5173"
 
 export NEXUSCORE_MODULES="discord,telegram,ai,obsidian"
-export NEXUSCORE_MODULE_DISCORD_COMMAND=./bin/discord
-export NEXUSCORE_MODULE_TELEGRAM_COMMAND=./bin/telegram
-export NEXUSCORE_MODULE_AI_COMMAND=./bin/ai
-export NEXUSCORE_MODULE_OBSIDIAN_COMMAND=./bin/obsidian
 
 export NEXUSCORE_AI_BASE_URL="https://api.openai.com/v1"
 export NEXUSCORE_AI_MODEL="gpt-4o-mini"
@@ -730,13 +736,18 @@ module's event namespace (`module.<id>.`), its secret namespace (`<id>.`) and
 part of its environment variable names, so choosing it is choosing all three.
 Lowercase letters, digits and hyphens; it must start with a letter.
 
-**13.1 Name the instances and point each at the same binary:**
+**13.1 Name the instances and point each at the same module:**
 
 ```bash
 export NEXUSCORE_MODULES="tg-alerts,tg-support"
-export NEXUSCORE_MODULE_TG_ALERTS_COMMAND=./bin/telegram
-export NEXUSCORE_MODULE_TG_SUPPORT_COMMAND=./bin/telegram
+export NEXUSCORE_MODULE_TG_ALERTS_COMMAND="./bin/nexuscore module telegram"
+export NEXUSCORE_MODULE_TG_SUPPORT_COMMAND="./bin/nexuscore module telegram"
 ```
+
+An instance id is not a module in the binary, so this is the one case that still
+needs `_COMMAND`: it says which module the instance runs, and Core supplies the
+identity. The value is split on spaces, so `nexuscore module telegram` is a
+command like any other.
 
 The variable name is the id upper-cased with every character outside `[A-Z0-9]`
 replaced by `_`, so `tg-alerts` reads `NEXUSCORE_MODULE_TG_ALERTS_COMMAND`.

@@ -1,4 +1,4 @@
-// Command obsidian is NexusCore's Obsidian module: an out-of-process module
+// Package obsidian is NexusCore's Obsidian module: an out-of-process module
 // that watches an Obsidian vault folder and publishes every change inside it
 // onto Core's event bus, and writes notes into that vault in response to
 // requests published on the same bus.
@@ -20,6 +20,11 @@
 //	NEXUSCORE_OBSIDIAN_VAULT_PATH   path to the vault folder to watch (required)
 //
 // See README.md for the event payload shapes and how to run it.
+//
+// It is a library, not a command: Core imports it and runs it by spawning
+// itself as `nexuscore module obsidian`. `go build -o obsidian nexuscore/modules/obsidian`
+// exits 0 and writes a Go archive, which is not something you can run —
+// docs/FIXED_BUGS.md KB-63.
 package obsidian
 
 import (

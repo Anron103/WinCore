@@ -106,7 +106,7 @@ func main() {
 		{"KB-12", "OPEN", "the webhook route still requires the admin token", checkWebhookNeedsToken},
 		{"KB-29", "FIXED", "autotest.sh gives each run its own output file", checkAutotestOutputPerRun},
 		{"KB-30", "FIXED", "the rules API exists, so no active document may say otherwise", checkRulesAPIDocumented},
-		{"KB-30", "FIXED", "every document in docs/ has a row in README.md saying what it answers", checkDocsIndexed},
+		{"KB-30", "FIXED", "every document has a row in README.md, and every link in one resolves", checkDocsIndexed},
 		{"KB-30", "FIXED", "the suite counts the documents quote are the counts the suites produce", checkQuotedCountsAreCurrent},
 		{"KB-30", "FIXED", "pgstore.Open touches no table, so a missing one is not a boot failure", checkOpenTouchesNoTable},
 		{"KB-31", "OPEN", "a non-positive ?limit= silently becomes 100, not 'no limit'", checkLimitSilentlyDefaults},
@@ -118,6 +118,7 @@ func main() {
 		{"KB-52", "FIXED", "the secrets file's location is configuration, not machine-wide only", checkSecretsPathConfigurable},
 		{"KB-62", "FIXED", "an unreachable database is 'not checked'; one that answers and fails is a finding", checkUnreachableIsDialOnly},
 		{"KB-62", "FIXED", "onecheck starts its Core with no ambient NEXUSCORE_ setting", checkOnecheckEnvHermetic},
+		{"KB-63", "FIXED", "no documented command builds a module package as if it were a binary", checkNoDocumentBuildsAModule},
 	}
 	totalChecks = len(checks)
 
@@ -931,60 +932,98 @@ func checkDocumentedBodiesAccepted() error {
 // register, and their fenced blocks are evidence — a three-line excerpt of a
 // harness, a transcript with the middle elided. Those are supposed not to run.
 var runnableDocs = []string{
+	"README.md",
 	"docs/MANUAL_TESTS.md", "docs/SETUP.md", "docs/OPERATIONS.md",
 	"docs/TESTING.md", "docs/ORDER_OF_WORK.md", "docs/FIXING.md",
 }
 
-// activeDocs is every document in docs/ that is maintained. docs/history/ is
-// deliberately absent: it holds records, it is gitignored, and nothing in the
-// tree may cite it.
+// activeDocs is every document that is maintained: the root README.md, which
+// holds the index, plus everything in docs/. docs/history/ is deliberately
+// absent: it holds records, it is gitignored, and nothing in the tree may cite
+// it.
 //
-// This list is the register's copy of docs/README.md's table, and
-// checkDocsIndexed asserts the two agree — which is what stops a document
-// being added without a stated purpose, or deleted while something still
-// points at it.
+// This list is the register's copy of README.md's table, and checkDocsIndexed
+// asserts the two agree — which is what stops a document being added without a
+// stated purpose, or deleted while something still points at it. The index used
+// to live in docs/README.md; it moved to the root README and the two files that
+// move deleted took five checks with them, which is why the paths here are
+// written out rather than derived from a directory.
 var activeDocs = []string{
-	"docs/README.md", "docs/ORDER_OF_WORK.md", "docs/SETUP.md",
+	"README.md", "docs/ORDER_OF_WORK.md", "docs/SETUP.md",
 	"docs/OPERATIONS.md", "docs/FIXING.md", "docs/KNOWN_BUGS.md",
 	"docs/FIXED_BUGS.md", "docs/TESTING.md", "docs/MANUAL_TESTS.md",
 	"docs/ARCHITECTURE.md", "docs/SCENARIO_SPEC.md", "docs/SCENARIO_AUDIT.md",
 	"docs/ROADMAP.md",
 }
 
-// checkDocsIndexed holds docs/README.md's "one question each" rule to the
+// checkDocsIndexed holds README.md's "one question each" rule to the
 // filesystem, in both directions.
 //
 // Documents pile up because adding one costs nothing and nothing ever notices.
 // The index was already wrong when this was written — it said "Eleven
 // documents" over a directory holding fourteen, two of which nothing linked to.
 // A count in prose cannot be checked; a table that must match `ls` can.
+//
+// The link is asserted as the whole `docs/NAME.md` path, not just the name: the
+// index moved up a directory with its rows unchanged, so every one of its
+// twelve links pointed at a sibling that is not there. A check on the basename
+// alone passes on exactly that.
 func checkDocsIndexed() error {
-	readme, err := os.ReadFile(repoFile("docs/README.md"))
+	readme, err := os.ReadFile(repoFile("README.md"))
 	if err != nil {
 		return fmt.Errorf("read README.md: %w", err)
 	}
+	known := map[string]bool{}
 	for _, doc := range activeDocs {
-		name := path.Base(doc)
-		if name != "README.md" && !strings.Contains(string(readme), "("+name+")") {
-			return fmt.Errorf("docs/README.md does not link %s: every active document needs a row saying which question it answers", name)
+		if doc == "README.md" {
+			continue
 		}
+		if !strings.Contains(string(readme), "("+doc+")") {
+			return fmt.Errorf("README.md does not link (%s): every active document needs a row saying which question it answers, and the link has to resolve from the repository root", doc)
+		}
+		known[path.Base(doc)] = true
 	}
 
 	onDisk, err := filepath.Glob(repoFile("docs/*.md"))
 	if err != nil {
 		return fmt.Errorf("list docs: %w", err)
 	}
-	known := map[string]bool{}
-	for _, doc := range activeDocs {
-		known[path.Base(doc)] = true
-	}
 	for _, p := range onDisk {
 		if name := filepath.Base(p); !known[name] {
 			return fmt.Errorf("docs/%s is not in README.md's table: give it a row, or move it to docs/history/", name)
 		}
 	}
+
+	// And every relative link in every maintained document resolves. The table
+	// above is only the rows this register knows the names of; the file that
+	// broke was broken in both directions at once — rows pointing at a sibling
+	// that had moved into docs/, and a row for a document that had been
+	// deleted. Four *other* documents were pointing at the index in its old
+	// place at the same time, which the register had no row for either. A link
+	// nobody clicks in a document nobody re-reads is how a repository stops
+	// describing itself.
+	for _, doc := range activeDocs {
+		body, err := os.ReadFile(repoFile(doc))
+		if err != nil {
+			return fmt.Errorf("read %s: %w", doc, err)
+		}
+		// Relative, so it resolves against the document's own directory.
+		dir := path.Dir(doc)
+		for _, m := range relativeLinkRE.FindAllStringSubmatch(string(body), -1) {
+			target := m[1]
+			if _, err := os.Stat(repoFile(path.Join(dir, target))); err != nil {
+				return fmt.Errorf("%s links (%s), which is not in the repository from there: "+
+					"a link that does not resolve is how a document outlives the file it describes", doc, target)
+			}
+		}
+	}
 	return nil
 }
+
+// relativeLinkRE finds a Markdown link to a path inside the repository: not
+// http(s), not a "#anchor", and not a `<name>` placeholder standing in for a
+// real one. Anything left has to be a file that exists.
+var relativeLinkRE = regexp.MustCompile(`\]\(([^)#:<>*` + "`" + ` ]+\.[A-Za-z0-9]+)\)`)
 
 // totalChecks is len(checks), published so that a check can assert the number
 // the documents quote is the number this binary prints. Set in main() before
@@ -1174,6 +1213,80 @@ func checkDocumentedCommandsAreRunnable() error {
 	if blocks < 20 {
 		return fmt.Errorf("only %d command blocks were found across %d documents; the extraction has "+
 			"stopped matching and this check is no longer checking anything", blocks, len(runnableDocs))
+	}
+	return nil
+}
+
+// ------------------------------------------------------------------ KB-63
+
+// buildsAModuleRE finds a command that builds one of the module packages.
+//
+// Both spellings, because the documents used both: the workspace path
+// `nexuscore/modules/discord` and the relative `./modules/discord`.
+var buildsAModuleRE = regexp.MustCompile(`go build[^\n]*(?:nexuscore/|\./|"|\s)modules/[a-z][a-z0-9]*`)
+
+// checkNoDocumentBuildsAModule: `go build -o bin/discord ./modules/discord`
+// **exits 0** and writes a Go archive under that name, because the module
+// packages stopped being commands when the one binary arrived — Core imports
+// them and spawns itself as `nexuscore module <id>`.
+//
+// Nothing catches it. `go build` succeeds, the file is there and is the right
+// size, `bash -n` (KB-58) parses the line, and the failure arrives much later
+// as a spawn error naming the operating system: *"This version of %1 is not
+// compatible with the version of Windows you're running"*, or `exec format
+// error`. Six documents and two scripts still said to do it, so following
+// SETUP.md end to end produced a Core that started zero modules.
+//
+// The oracle is the command, not the package list: a module that becomes a
+// command again would be a deliberate change, and this check would then be
+// correctly failing rather than quietly wrong. Prose is exempt — SETUP.md's own
+// warning quotes the bad command, and a check that cannot tell an instruction
+// from a warning about it forces the warning out.
+func checkNoDocumentBuildsAModule() error {
+	sources := append([]string{}, runnableDocs...)
+	scripts, err := filepath.Glob(repoFile("scripts/manual/*.sh"))
+	if err != nil {
+		return fmt.Errorf("list scripts: %w", err)
+	}
+	for _, p := range scripts {
+		sources = append(sources, "scripts/manual/"+filepath.Base(p))
+	}
+	sources = append(sources, "autotest.sh", "scenario-test.sh", "smoke-test.sh")
+
+	for _, src := range sources {
+		body, err := os.ReadFile(repoFile(src))
+		if err != nil {
+			return fmt.Errorf("read %s: %w", src, err)
+		}
+		text := string(body)
+		// A .md is instruction only inside a fence; a .sh is instruction
+		// everywhere except its comments.
+		var lines []string
+		var offset int
+		if strings.HasSuffix(src, ".md") {
+			for _, b := range bashBlocks(text) {
+				lines = append(lines, strings.Split(b.body, "\n")...)
+			}
+			offset = -1 // line numbers are per-block; name the file instead
+		} else {
+			lines = strings.Split(text, "\n")
+			offset = 1
+		}
+		for i, line := range lines {
+			code := stripComment(line)
+			if !buildsAModuleRE.MatchString(code) {
+				continue
+			}
+			where := src
+			if offset > 0 {
+				where = fmt.Sprintf("%s:%d", src, i+offset)
+			}
+			return fmt.Errorf("%s builds a module package as a binary:\n             %s\n"+
+				"             That exits 0 and writes a Go archive: nexuscore/modules/* are libraries, and\n"+
+				"             Core runs one by spawning itself as `nexuscore module <id>`. Build\n"+
+				"             ./core/cmd/nexuscore and name the module in NEXUSCORE_MODULES instead",
+				where, strings.TrimSpace(line))
+		}
 	}
 	return nil
 }
