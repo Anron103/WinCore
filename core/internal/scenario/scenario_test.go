@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -651,4 +653,107 @@ func waitUntil(t *testing.T, cond func() bool, what string) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for %s", what)
+}
+
+// ---------------------------------------------------------------- BUG-02
+
+// Scenarios() ranged a map, so what it returned — and with it dispatch order
+// and GET /api/v1/scenarios — was a different order on every call. Checked 200
+// times because the failure is random: one call proves nothing either way.
+func TestScenariosAreReturnedInOneStableOrder(t *testing.T) {
+	e, _, _ := newTestEngine(t)
+	var want []string
+	for _, n := range []string{"h", "c", "a", "g", "b", "f", "d", "e"} {
+		sc, err := Parse("note-"+n, "notepadpp:"+n+".txt", "input \"foo\"\noutput \"bar\"")
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.Load(sc)
+		want = append(want, sc.Source)
+	}
+	slices.Sort(want)
+
+	for i := range 200 {
+		var got []string
+		for _, sc := range e.Scenarios() {
+			got = append(got, sc.Source)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("call %d returned %v, want %v", i, got, want)
+		}
+	}
+}
+
+// The reply path returned from onMessage rather than from the reply loop, so
+// every scenario dispatched after the one that replied lost its captures —
+// silently, and only when more than one scenario was loaded. Nothing in this
+// file loaded two until now.
+//
+// Twenty messages rather than one for the reason above: before the fix the
+// order was map order, so a single message captured about half the time.
+func TestAScenarioSortedAfterTheReplyStillCaptures(t *testing.T) {
+	e, bus, st := newTestEngine(t)
+	for _, sc := range []struct{ name, src, body string }{
+		{"a-reply", "notepadpp:a.txt", "input \"foo\"\noutput \"bar\""},
+		{"z-capture", "notepadpp:z.txt", "require \"foo\"\nstore \"seen\""},
+	} {
+		parsed, err := Parse(sc.name, sc.src, sc.body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.Load(parsed)
+	}
+
+	const messages = 20 // under DefaultMaxRepliesPerMinute, so no reply is refused
+	for i := range messages {
+		bus.Publish(context.Background(), eventbus.Event{
+			ID: strconv.Itoa(i), Topic: "module.discord.message_received", Source: "discord",
+			Payload: []byte(`{"channel_id":"1","content":"foo","author_bot":false}`),
+		})
+	}
+
+	var recs []store.Record
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		recs, _ = st.ListRecords(context.Background(), ModuleID, RecordTypePrefix+"seen", messages+1)
+		if len(recs) >= messages {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(recs) != messages {
+		t.Fatalf("captures = %d, want %d: a scenario sorting after the one that replied lost them",
+			len(recs), messages)
+	}
+}
+
+// The other half of "first match wins": which reply that is must not depend on
+// map order either. The earlier source answers, every time.
+func TestTheEarlierSourceIsTheOneThatReplies(t *testing.T) {
+	for i := range 20 {
+		e, bus, _ := newTestEngine(t)
+		for _, sc := range []struct{ name, src, out string }{
+			{"a-note", "notepadpp:a.txt", "from-a"},
+			{"b-note", "notepadpp:b.txt", "from-b"},
+		} {
+			parsed, err := Parse(sc.name, sc.src, "input \"foo\"\noutput \""+sc.out+"\"")
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.Load(parsed)
+		}
+		sub := bus.Subscribe("module.discord.send_request")
+		bus.Publish(context.Background(), eventbus.Event{
+			ID: "1", Topic: "module.discord.message_received", Source: "discord",
+			Payload: []byte(`{"channel_id":"1","content":"foo","author_bot":false}`),
+		})
+		evt, ok := waitFor(t, sub, "module.discord.send_request")
+		bus.Unsubscribe(sub)
+		if !ok {
+			t.Fatalf("run %d: no reply was published", i)
+		}
+		if !strings.Contains(string(evt.Payload), "from-a") {
+			t.Fatalf("run %d: %s replied, want the earlier source", i, evt.Payload)
+		}
+	}
 }

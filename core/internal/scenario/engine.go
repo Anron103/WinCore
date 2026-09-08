@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -202,7 +203,13 @@ func (e *Engine) Remove(name string) int {
 	return removed
 }
 
-// Scenarios returns what is loaded, for an admin surface and for tests.
+// Scenarios returns what is loaded, in source order, for an admin surface and
+// for tests.
+//
+// The sort is not cosmetic. This is also dispatch order in onMessage, and
+// ranging the map gave a different one on every message: SCENARIO_SPEC.md §2.1
+// promises "first match wins", which needs an order the note author can see.
+// Source is that order — it is the note's path, which is what they wrote.
 func (e *Engine) Scenarios() []Scenario {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -210,6 +217,7 @@ func (e *Engine) Scenarios() []Scenario {
 	for _, sc := range e.scenarios {
 		out = append(out, sc)
 	}
+	slices.SortFunc(out, func(a, b Scenario) int { return strings.Compare(a.Source, b.Source) })
 	return out
 }
 
@@ -384,6 +392,7 @@ func (e *Engine) onMessage(ctx context.Context, evt eventbus.Event) {
 	haystack := strings.ToLower(content)
 	moduleID := topicModuleID(evt.Topic)
 
+	replied := false
 	for _, sc := range e.Scenarios() {
 		// Captures first and all of them: a message can be filed under several
 		// keys, and storing is not exclusive with replying.
@@ -396,12 +405,21 @@ func (e *Engine) onMessage(ctx context.Context, evt eventbus.Event) {
 		// First reply wins. Answering one message twice is never what anyone
 		// meant, and "every match" makes note order significant in a way the
 		// author cannot see.
+		//
+		// A flag, not a return: returning here left the whole handler, so every
+		// scenario after the one that replied lost its captures — and which
+		// scenarios those were changed on every message, because dispatch order
+		// was map order. Replying is exclusive; capturing was never meant to be.
+		if replied {
+			continue
+		}
 		for _, r := range sc.Replies {
 			if !strings.Contains(haystack, strings.ToLower(r.Input)) {
 				continue
 			}
 			e.reply(ctx, sc, r, moduleID, evt)
-			return
+			replied = true
+			break
 		}
 	}
 }
