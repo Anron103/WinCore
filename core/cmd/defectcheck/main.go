@@ -935,38 +935,49 @@ var runnableDocs = []string{
 	"docs/TESTING.md", "docs/ORDER_OF_WORK.md", "docs/FIXING.md",
 }
 
-// activeDocs is every document in docs/ that is maintained. docs/history/ is
-// deliberately absent: it holds records, it is gitignored, and nothing in the
-// tree may cite it.
+// indexDoc is the document carrying the "one question each" table. It used to
+// be docs/README.md; the index moved to the repository root, and the table came
+// with it — links included, which is why they resolve from docs/ and not from
+// where they now sit unless they carry the prefix.
+const indexDoc = "README.md"
+
+// activeDocs is every document in docs/ that is maintained, plus the index
+// itself. docs/history/ is deliberately absent: it holds records, it is
+// gitignored, and nothing in the tree may cite it.
 //
-// This list is the register's copy of docs/README.md's table, and
-// checkDocsIndexed asserts the two agree — which is what stops a document
-// being added without a stated purpose, or deleted while something still
-// points at it.
+// This list is the register's copy of the index's table, and checkDocsIndexed
+// asserts the two agree — which is what stops a document being added without a
+// stated purpose, or deleted while something still points at it.
 var activeDocs = []string{
-	"docs/README.md", "docs/ORDER_OF_WORK.md", "docs/SETUP.md",
+	indexDoc, "docs/ORDER_OF_WORK.md", "docs/SETUP.md",
 	"docs/OPERATIONS.md", "docs/FIXING.md", "docs/KNOWN_BUGS.md",
 	"docs/FIXED_BUGS.md", "docs/TESTING.md", "docs/MANUAL_TESTS.md",
 	"docs/ARCHITECTURE.md", "docs/SCENARIO_SPEC.md", "docs/SCENARIO_AUDIT.md",
 	"docs/ROADMAP.md",
 }
 
-// checkDocsIndexed holds docs/README.md's "one question each" rule to the
+// checkDocsIndexed holds the index's "one question each" rule to the
 // filesystem, in both directions.
 //
 // Documents pile up because adding one costs nothing and nothing ever notices.
 // The index was already wrong when this was written — it said "Eleven
 // documents" over a directory holding fourteen, two of which nothing linked to.
 // A count in prose cannot be checked; a table that must match `ls` can.
+//
+// The link is checked with its "docs/" prefix, not just by name: the table sits
+// at the repository root now, so a bare (SETUP.md) is a row that reads correctly
+// and goes nowhere — which is exactly how twelve of these rotted at once.
 func checkDocsIndexed() error {
-	readme, err := os.ReadFile(repoFile("docs/README.md"))
+	readme, err := os.ReadFile(repoFile(indexDoc))
 	if err != nil {
-		return fmt.Errorf("read README.md: %w", err)
+		return fmt.Errorf("read %s: %w", indexDoc, err)
 	}
 	for _, doc := range activeDocs {
-		name := path.Base(doc)
-		if name != "README.md" && !strings.Contains(string(readme), "("+name+")") {
-			return fmt.Errorf("docs/README.md does not link %s: every active document needs a row saying which question it answers", name)
+		if doc == indexDoc {
+			continue
+		}
+		if !strings.Contains(string(readme), "("+doc+")") {
+			return fmt.Errorf("%s does not link %s: every active document needs a row saying which question it answers, and the link has to resolve from the root", indexDoc, doc)
 		}
 	}
 
@@ -976,11 +987,13 @@ func checkDocsIndexed() error {
 	}
 	known := map[string]bool{}
 	for _, doc := range activeDocs {
-		known[path.Base(doc)] = true
+		if doc != indexDoc { // the index is not in docs/, so it must not excuse a file that is
+			known[path.Base(doc)] = true
+		}
 	}
 	for _, p := range onDisk {
 		if name := filepath.Base(p); !known[name] {
-			return fmt.Errorf("docs/%s is not in README.md's table: give it a row, or move it to docs/history/", name)
+			return fmt.Errorf("docs/%s is not in %s's table: give it a row, or move it to docs/history/", name, indexDoc)
 		}
 	}
 	return nil

@@ -31,18 +31,18 @@ document answers in one line, it does not belong here.
 
 | Read | To answer |
 | --- | --- |
-| **[ORDER_OF_WORK.md](ORDER_OF_WORK.md)** | What do I do next, and which steps need me present? |
-| [SETUP.md](SETUP.md) | How do I get it running and connect a module? |
-| [OPERATIONS.md](OPERATIONS.md) | It is running — how do I restart, upgrade, roll back or inspect it? |
-| [FIXING.md](FIXING.md) | How do I fix something without leaving it half-fixed? |
-| [KNOWN_BUGS.md](KNOWN_BUGS.md) | What is broken now? |
-| [FIXED_BUGS.md](FIXED_BUGS.md) | Has something that was fixed come back? |
-| [TESTING.md](TESTING.md) | What does the automated suite run, and what does it miss? |
-| [MANUAL_TESTS.md](MANUAL_TESTS.md) | How do I check the nine things no script can reach? |
-| [ARCHITECTURE.md](ARCHITECTURE.md) | Why are the bus, secrets and webhooks shaped like this? |
-| [SCENARIO_SPEC.md](SCENARIO_SPEC.md) | What exactly does a scenario note mean? |
-| [SCENARIO_AUDIT.md](SCENARIO_AUDIT.md) | Why is the scenario language shaped like that? |
-| [ROADMAP.md](ROADMAP.md) | What should be built next? |
+| **[ORDER_OF_WORK.md](docs/ORDER_OF_WORK.md)** | What do I do next, and which steps need me present? |
+| [SETUP.md](docs/SETUP.md) | How do I get it running and connect a module? |
+| [OPERATIONS.md](docs/OPERATIONS.md) | It is running — how do I restart, upgrade, roll back or inspect it? |
+| [FIXING.md](docs/FIXING.md) | How do I fix something without leaving it half-fixed? |
+| [KNOWN_BUGS.md](docs/KNOWN_BUGS.md) | What is broken now? |
+| [FIXED_BUGS.md](docs/FIXED_BUGS.md) | Has something that was fixed come back? |
+| [TESTING.md](docs/TESTING.md) | What does the automated suite run, and what does it miss? |
+| [MANUAL_TESTS.md](docs/MANUAL_TESTS.md) | How do I check the nine things no script can reach? |
+| [ARCHITECTURE.md](docs/ARCHITECTURE.md) | Why are the bus, secrets and webhooks shaped like this? |
+| [SCENARIO_SPEC.md](docs/SCENARIO_SPEC.md) | What exactly does a scenario note mean? |
+| [SCENARIO_AUDIT.md](docs/SCENARIO_AUDIT.md) | Why is the scenario language shaped like that? |
+| [ROADMAP.md](docs/ROADMAP.md) | What should be built next? |
 | this file | Which document do I want? |
 
 Per-module detail — payload shapes, what a `write_request` refuses, each
