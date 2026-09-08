@@ -38,6 +38,32 @@ cluster manager scaffolding), `PLAN_M_MERGE.md` (the Sync Manager) and
 [`history/`](history/). The lineage file's live-defect table is
 not repeated here — it is `KNOWN_BUGS.md`.
 
+## Plan A – Plan N
+
+A plan letter is load-bearing vocabulary: it is how the code comments, the
+check harnesses, the shell suites and these documents all refer to a body of
+work — 358 times across the tree. Half of the letters had no defining heading
+anywhere, so a reader who hit "Plan H" in a comment had nowhere to resolve it.
+This table is that place. The part column is where the plan's design notes live
+in this file; Plan A predates the parts and has none.
+
+| Plan | What it added | Design notes |
+| --- | --- | --- |
+| A | Core admin essentials — the admin HTTP surface and storage | — |
+| B | gRPC module contract + `grpcmodule.Proxy` | Part 1 |
+| C | Web admin dashboard | Part 2 |
+| D | Discord module | Part 1 |
+| E | Telegram module | Part 1 |
+| F | AI module | Part 1 |
+| G | Obsidian module | Part 1 |
+| H | Notepad++ module | Part 1 |
+| I | Rule engine | Part 3 |
+| J | Scheduler | Part 4 |
+| K | Task manager | Part 5 |
+| L | Cluster manager scaffolding | Part 6 |
+| M | Sync manager | Part 7 |
+| N | Workflow engine | Part 8 |
+
 > **Read `KNOWN_BUGS.md` first if you want the worklist.** That file is
 > executable — `core/cmd/defectcheck` provokes every entry and asserts it still
 > behaves as written, so it cannot rot. This file is the *reasoning* behind what
