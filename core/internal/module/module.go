@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"nexuscore/core/internal/enginekit"
@@ -156,9 +157,11 @@ type Manager struct {
 	entries map[string]*entry
 	order   []string // registration order, so List() output is stable
 
-	pollOnce sync.Once
-	pollStop chan struct{}
-	pollDone chan struct{}
+	pollOnce     sync.Once
+	pollStopOnce sync.Once
+	polling      atomic.Bool
+	pollStop     chan struct{}
+	pollDone     chan struct{}
 }
 
 // NewManager creates a Manager that hands deps to every module it starts.
@@ -479,6 +482,10 @@ func (m *Manager) StartHealthPolling(ctx context.Context, interval time.Duration
 		interval = DefaultHealthInterval
 	}
 	m.pollOnce.Do(func() {
+		// Set before the goroutine, not inside it: StopHealthPolling reads this
+		// to decide whether there is anything to wait for, and a Stop that
+		// arrives after Do has committed must wait rather than walk away.
+		m.polling.Store(true)
 		go func() {
 			defer close(m.pollDone)
 			t := time.NewTicker(interval)
@@ -498,14 +505,22 @@ func (m *Manager) StartHealthPolling(ctx context.Context, interval time.Duration
 }
 
 // StopHealthPolling ends the poll loop started by StartHealthPolling and waits
-// for it to exit. Safe to call when polling was never started.
+// for it to exit. Safe to call when polling was never started, and safe to call
+// from several goroutines — both of which the comment claimed before the code
+// did.
 func (m *Manager) StopHealthPolling() {
-	select {
-	case <-m.pollStop:
-		return // already stopped
-	default:
+	if !m.polling.Load() {
+		// Polling was never started, so there is no goroutine to signal and
+		// nothing to wait for. This used to close the channel anyway and then
+		// wait out healthTimeout + 1s — six seconds on every early exit path in
+		// main.go, including the "HTTP port already taken" one, where Core
+		// appeared wedged while reporting a bind error.
+		return
 	}
-	close(m.pollStop)
+	// A sync.Once, not select-then-close: the check and the close were two
+	// steps, so two concurrent callers could both find the channel open and
+	// both close it, which panics.
+	m.pollStopOnce.Do(func() { close(m.pollStop) })
 	select {
 	case <-m.pollDone:
 	case <-time.After(healthTimeout + time.Second):

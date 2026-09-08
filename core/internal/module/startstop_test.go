@@ -2,6 +2,7 @@ package module
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 )
@@ -101,4 +102,35 @@ func TestAStartThatFinishesAfterStopAllIsNotReportedRunning(t *testing.T) {
 		t.Fatalf("status = %q after StopAll stopped it mid-start; "+
 			"a module reported running that StopAll will now skip is a process left behind", got)
 	}
+}
+
+// StopHealthPolling is deferred on every exit path in main.go, and polling
+// starts later — and not at all when HealthInterval < 0. Its doc comment
+// promised it was "safe to call when polling was never started"; what it
+// actually did was close a channel nothing was reading and then wait out
+// healthTimeout + 1s. Every early return paid six seconds, including the "HTTP
+// port already taken" exit, where Core looked wedged while reporting a bind
+// error.
+func TestStopHealthPollingReturnsAtOnceWhenPollingNeverStarted(t *testing.T) {
+	mgr := NewManager(Deps{})
+	start := time.Now()
+	mgr.StopHealthPolling()
+	if d := time.Since(start); d > 250*time.Millisecond {
+		t.Fatalf("StopHealthPolling took %s with no poll loop running", d)
+	}
+}
+
+// The select/default-then-close was check-then-act: two callers could both see
+// the channel open and both close it, which panics. A panic here takes the
+// process out, so this test fails by crashing — which is the honest report.
+func TestStopHealthPollingIsSafeFromSeveralGoroutines(t *testing.T) {
+	mgr := NewManager(Deps{})
+	mgr.StartHealthPolling(context.Background(), 10*time.Millisecond)
+
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Add(1)
+		go func() { defer wg.Done(); mgr.StopHealthPolling() }()
+	}
+	wg.Wait()
 }
