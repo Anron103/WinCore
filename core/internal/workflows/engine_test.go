@@ -867,3 +867,66 @@ func TestUnreadableResultPayloadIsTreatedAsSuccess(t *testing.T) {
 	h.publish("webhook.github", []byte(`{}`))
 	h.awaitRun(RunDone)
 }
+
+// Close cancels a step's wait but it did not stop the step loop. runStep's
+// select on runCtx ends a waiting step and reports it as a failure — the right
+// answer for that step — and shouldRun then ran every remaining OnFailure and
+// Always step, publishing a request event for each, up to MaxSteps. For the
+// canonical "tell someone what happened" final step that is a Discord or
+// Telegram send fired on every Core shutdown, unconfirmable, while the run is
+// recorded failed.
+func TestShutdownStopsDispatchingRatherThanOnlyEndingWaits(t *testing.T) {
+	h := newHarness(t)
+	if _, err := h.store.CreateWorkflow(context.Background(), Workflow{
+		Trigger: "webhook.*",
+		Steps: []Step{
+			// Nothing answers this one, so the run is parked in its wait when
+			// Close arrives.
+			{
+				ModuleID: "ai", Action: "completion",
+				ResultTopic: "module.ai.completion_result", Timeout: 30 * time.Second,
+			},
+			{ModuleID: "telegram", Action: "send", Condition: Always},
+			{ModuleID: "discord", Action: "send", Condition: OnFailure},
+		},
+		Enabled: true,
+	}); err != nil {
+		t.Fatalf("create workflow: %v", err)
+	}
+	h.start(Config{})
+	h.publish("webhook.github", []byte(`{}`))
+	h.awaitTopic("module.ai.completion_request", 1) // the run is now waiting
+
+	h.engine.Close() // waits for in-flight runs, so nothing is still deciding
+
+	// The recorder goroutine lags the bus, so settle against a sentinel
+	// published after Close. A subscription channel is ordered, so once the
+	// sentinel is recorded, everything the engine published before Close
+	// returned is recorded too — which is what makes asserting an *absence*
+	// here mean something.
+	h.publish("test.settled", nil)
+	settled := false
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		h.mu.Lock()
+		for _, evt := range h.seen {
+			if evt.Topic == "test.settled" {
+				settled = true
+			}
+		}
+		h.mu.Unlock()
+		if settled {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if !settled {
+		t.Fatal("the sentinel never arrived; the recorder is not keeping up and this proves nothing")
+	}
+
+	for _, topic := range []string{"module.telegram.send_request", "module.discord.send_request"} {
+		if got := h.matching(topic); len(got) != 0 {
+			t.Errorf("shutdown dispatched %d event(s) on %q — a message sent on every Core shutdown",
+				len(got), topic)
+		}
+	}
+}

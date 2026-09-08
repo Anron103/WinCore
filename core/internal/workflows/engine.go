@@ -412,6 +412,23 @@ func (e *Engine) execute(w Workflow, run Run, trigger eventbus.Event) {
 	)
 
 	for i, step := range w.Steps {
+		if e.runCtx.Err() != nil {
+			// Shutdown stops the run, not only the wait inside it. runStep's
+			// select on runCtx ends a waiting step and reports it as a failure,
+			// which is the right answer for that step and the wrong one for
+			// this loop: shouldRun then ran every remaining Always and
+			// OnFailure step, publishing a request event for each, up to
+			// MaxSteps. For the canonical "tell someone what happened" final
+			// step that is a Discord or Telegram send fired on every Core
+			// shutdown — unconfirmable, because nothing is left to wait for the
+			// result — while the run is recorded failed.
+			if !anyFailed {
+				firstErr = fmt.Sprintf("step %d (%s): the Core is shutting down; "+
+					"this step and the ones after it were not dispatched", i+1, stepLabel(step, i))
+			}
+			anyFailed = true
+			break
+		}
 		if !shouldRun(step.Condition, prevOK) {
 			e.logger.Debug("workflows: step skipped by its condition",
 				"workflow", w.ID, "run", run.ID, "step", i+1, "name", step.Name,
