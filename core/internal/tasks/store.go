@@ -33,19 +33,9 @@ type Filter struct {
 	Limit int
 }
 
-// Store is this package's own persistence, one small interface for one
-// concern. It is deliberately *not* an extension of store.Store, and not a
-// fourth use of rules.Store or scheduler.Store: those carry unrelated
-// responsibilities, and a backend that wants one should not be forced to grow
-// the others before it compiles. rules.Store is the worked example this copies
-// and scheduler.Store is the confirmation it composes (docs/KNOWN_BUGS.md
-// KB-19); this is the third.
-//
-// The methods are *Task(s) rather than the bare Create/Update/Get/List this
-// package would otherwise use, for the reason the other two record: the
-// concrete types satisfy several of these interfaces at once, so on
-// memstore.Store a bare List would sit beside ListEvents, ListRecords,
-// ListRules and ListSchedules and read as a riddle.
+// Store is this package's own persistence: one small interface for one concern,
+// with *Task(s) method names. rules/store.go states the argument for both
+// (docs/KNOWN_BUGS.md KB-19); this is that shape applied a third time.
 type Store interface {
 	// CreateTask validates t, assigns ID, CreatedAt and UpdatedAt, and returns
 	// the stored task.

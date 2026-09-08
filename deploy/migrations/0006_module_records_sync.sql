@@ -1,22 +1,11 @@
--- 0006_module_records_sync.sql — the two columns 0002_module_records.sql
--- deliberately left out, plus the replica identity the Sync Manager's row
--- filters need. Plan M (core/internal/sync, docs/ARCHITECTURE.md §7). Run after
--- 0005_tasks.sql; docker compose applies this only when it creates the database
--- for the first time (see the note at the foot of this file), so on any database
--- that already exists, run it by hand:
+-- 0006_module_records_sync.sql — the columns and the replica identity the Sync
+-- Manager (core/internal/sync) needs on module_records. Run after
+-- 0005_tasks.sql:
 --
 --   psql -d "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0006_module_records_sync.sql
 --
--- It must be applied on **every node that participates in sync, publisher and
--- subscriber alike**. Logical replication matches by column name, so a
--- subscriber missing sync_scope does not fail at boot — it fails in its apply
--- worker, which is a background process whose errors only reach the Postgres log.
--- A Core started with NEXUSCORE_SYNC_ENABLED against a database without this
--- migration refuses to start, naming the file, precisely so that failure cannot
--- be the one that finds it for you.
---
--- Core does not run migrations itself, as with the five before it.
---
+-- By hand, for 0003's reason.
+
 -- Shape notes:
 --   * sync_scope is TEXT with a CHECK rather than a Postgres ENUM, for the
 --     reason tasks.status is (0005): the three values are a closed set in Go
@@ -76,6 +65,7 @@ ALTER TABLE module_records
 -- columns are along for the ride, which is exactly what is wanted.
 --
 -- All three columns are NOT NULL, which REPLICA IDENTITY USING INDEX requires.
+
 CREATE UNIQUE INDEX IF NOT EXISTS module_records_sync_identity_idx
     ON module_records (id, module_id, sync_scope);
 
@@ -175,9 +165,3 @@ ALTER TABLE module_records
 -- and a restart. deploy/docker-compose.dev.yml sets it; a hand-built server
 -- does not have it by default, and Core says so at startup rather than leaving
 -- CREATE PUBLICATION to succeed against a server that will never stream.
-
--- On "docker compose applies this only when it creates the database for the
--- first time": the image runs /docker-entrypoint-initdb.d only when its data
--- directory is empty, and compose keeps the data in a named volume that
--- survives `docker compose down`. See the foot of 0002_module_records.sql, and
--- docs/KNOWN_BUGS.md KB-32 for the upgrade command.

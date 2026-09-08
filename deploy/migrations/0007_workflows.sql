@@ -1,17 +1,11 @@
 -- 0007_workflows.sql — the workflows and workflow_runs tables backing
--- workflows.Store (core/internal/workflows), Plan N's multi-step orchestrator.
--- Run after 0006_module_records_sync.sql; docker compose applies this only when
--- it creates the database for the first time (see the note at the foot of this
--- file), so on any database that already exists, run it by hand:
+-- workflows.Store (core/internal/workflows). Run after
+-- 0006_module_records_sync.sql:
 --
 --   psql -d "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0007_workflows.sql
 --
--- Core does not run migrations itself, as with the six before it. A Core
--- started with NEXUSCORE_WORKFLOWS_ENABLED against a database without these
--- tables fails its first workflow load rather than creating them behind your
--- back — the same deal 0004_schedules.sql offers, and the reason the switch
--- defaults to off.
---
+-- By hand, for 0003's reason.
+
 -- Shape notes:
 --   * steps is JSONB, and this is the one real schema decision here. The
 --     alternative is a workflow_steps table with a position column, which is
@@ -71,6 +65,7 @@ CREATE TABLE IF NOT EXISTS workflows (
 -- switch them back on). So the read path's ORDER BY is the only index worth
 -- having, exactly as for schedules: a workflows table is configuration — a
 -- handful of rows, not millions.
+
 CREATE INDEX IF NOT EXISTS workflows_created_at_idx ON workflows (created_at);
 
 CREATE TABLE IF NOT EXISTS workflow_runs (
@@ -90,6 +85,7 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
 -- read shape. updated_at rather than created_at because a run changes after it
 -- is written (that is what distinguishes it from an event), and "what has been
 -- happening" is answered by when a row last moved.
+
 CREATE INDEX IF NOT EXISTS workflow_runs_updated_at_idx ON workflow_runs (updated_at DESC);
 CREATE INDEX IF NOT EXISTS workflow_runs_workflow_status_idx ON workflow_runs (workflow_id, status);
 
@@ -99,10 +95,5 @@ CREATE INDEX IF NOT EXISTS workflow_runs_workflow_status_idx ON workflow_runs (w
 -- the in-flight rows, which on a healthy Core is a handful and after a crash is
 -- however many were interrupted) and it is what makes the boot-time sweep cheap
 -- on a table holding a year of history.
-CREATE INDEX IF NOT EXISTS workflow_runs_running_idx ON workflow_runs (id) WHERE status = 'running';
 
--- On "docker compose applies this only when it creates the database for the
--- first time": the image runs /docker-entrypoint-initdb.d only when its data
--- directory is empty, and compose keeps the data in a named volume that
--- survives `docker compose down`. See the foot of 0002_module_records.sql, and
--- docs/KNOWN_BUGS.md KB-32 for the upgrade command.
+CREATE INDEX IF NOT EXISTS workflow_runs_running_idx ON workflow_runs (id) WHERE status = 'running';

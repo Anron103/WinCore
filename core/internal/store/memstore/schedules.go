@@ -11,13 +11,9 @@ import (
 
 var _ scheduler.Store = (*Store)(nil) // compile-time check: Store satisfies the Scheduler's own store
 
-// Schedules live in the same Store as events, records and rules, and are lost
-// on restart with everything else. As with rules that is a sharper trade-off
-// than it is for events — a schedule is configuration rather than history, and
-// a Core that forgets its nightly summary on every deploy has forgotten the
-// point of having one. It is still the memstore bargain rather than a
-// scheduler-specific one: an operator who wants schedules to survive a restart
-// wants pgstore, which is what NEXUSCORE_DATABASE_URL selects.
+// Schedules are configuration, so rules.go's bargain applies to them
+// unchanged — with one sharper edge: a Core that forgets its nightly summary on
+// every deploy has forgotten the point of having one.
 
 // CreateSchedule validates s, assigns an id and timestamps, and stores it.
 func (s *Store) CreateSchedule(_ context.Context, sc scheduler.Schedule) (scheduler.Schedule, error) {

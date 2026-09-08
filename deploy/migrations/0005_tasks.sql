@@ -1,19 +1,10 @@
--- 0005_tasks.sql — the tasks table backing tasks.Store
--- (core/internal/tasks), Plan K's record of async work in progress. Run after
--- 0004_schedules.sql; docker compose applies this only when it creates the
--- database for the first time (see the note at the foot of this file), so on any
--- database that already exists, run it by hand:
+-- 0005_tasks.sql — the tasks table backing tasks.Store (core/internal/tasks).
+-- Run after 0004_schedules.sql:
 --
 --   psql -d "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0005_tasks.sql
 --
--- Core does not run migrations itself, as with the four before it. Unlike
--- 0004, though, a Core started against a database missing this table still
--- boots and serves: there is no NEXUSCORE_TASKS_ENABLED to fail at startup,
--- because nothing loads tasks at boot. The failure surfaces on the first
--- CoreService.ReportTaskStatus a module makes, as an Internal error naming the
--- missing relation, and only for that module. That is a deliberate difference
--- and it is the reason task reporting needs no operator switch.
---
+-- By hand, for 0003's reason.
+
 -- Shape notes:
 --   * status is a TEXT with a CHECK rather than a Postgres ENUM. The four
 --     values are a closed set in Go (tasks.Status) and Go is what validates
@@ -49,11 +40,6 @@ CREATE TABLE IF NOT EXISTS tasks (
 -- because a task changes after it is written — that is what distinguishes it
 -- from an event — and "what has been happening" is answered by when a row last
 -- moved, not by when it appeared.
+
 CREATE INDEX IF NOT EXISTS tasks_updated_at_idx ON tasks (updated_at DESC);
 CREATE INDEX IF NOT EXISTS tasks_module_status_idx ON tasks (module_id, status);
-
--- On "docker compose applies this only when it creates the database for the
--- first time": the image runs /docker-entrypoint-initdb.d only when its data
--- directory is empty, and compose keeps the data in a named volume that
--- survives `docker compose down`. See the foot of 0002_module_records.sql, and
--- docs/KNOWN_BUGS.md KB-32 for the upgrade command.

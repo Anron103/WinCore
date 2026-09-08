@@ -15,20 +15,12 @@ var ErrNotFound = errors.New("workflows: not found")
 // Definitions is the configuration half of this package's persistence: the
 // workflows themselves. It is a handful of rows an operator writes.
 //
-// Splitting it from Runs rather than declaring nine methods in one interface is
-// the shape store.go argues for and docs/KNOWN_BUGS.md KB-19 asks for: "the
-// next responsibility is a *new interface*, not a fifth method every backend has
-// to grow in lockstep". Parts I, J and K each added one interface for one
-// concern; this part is the first to add a concern that is genuinely two —
-// configuration that is read whole and rarely written, and history that is
-// written constantly and read at the recent end — so it is the first to compose
-// rather than to list.
-//
-// The methods are *Workflow(s) and *Run(s) rather than the bare
-// Create/List/Update/Delete for the reason the other three packages record: the
-// concrete backends satisfy several of these interfaces at once, so on
-// memstore.Store a bare List would sit beside ListEvents, ListRecords,
-// ListRules, ListSchedules and ListTasks and read as a riddle.
+// Splitting it from Runs is what is new here. rules/store.go states why a new
+// concern gets a new interface and why the methods are named *Workflow(s)
+// (docs/KNOWN_BUGS.md KB-19); what this part adds is a concern that is
+// genuinely two — configuration read whole and rarely written, history written
+// constantly and read at the recent end — so it is the first to compose rather
+// than to list.
 type Definitions interface {
 	// CreateWorkflow validates and persists w, assigning ID, CreatedAt and
 	// UpdatedAt, and returns the stored workflow.

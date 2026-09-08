@@ -11,10 +11,9 @@ import (
 
 var _ workflows.Store = (*Store)(nil) // compile-time check: Store satisfies the workflow engine's own store
 
-// Workflows and their runs live in the same Store as events, records, rules,
-// schedules and tasks, and are lost on restart with everything else. The two
-// halves land on opposite sides of that bargain, which is worth saying out loud
-// because they are in one file:
+// Workflows and their runs are the one type whose two halves land on opposite
+// sides of rules.go's bargain, which is worth saying out loud because they sit
+// in one file:
 //
 //   - A workflow is configuration, like a rule. Losing it means the automation
 //     is gone, and the answer is the same one rules got: an operator who wants

@@ -11,15 +11,12 @@ import (
 
 var _ tasks.Store = (*Store)(nil) // compile-time check: Store satisfies the task store
 
-// Tasks live in the same Store as events, records, rules and schedules, and are
-// lost on restart with everything else. Here the trade-off lands differently
-// again: a lost rule means automation stops and a lost schedule means a Core
-// that can never fire, but a lost *task* is a job that was in flight when the
-// process died and whose record of being in flight died with it. That is the
-// one case where forgetting is arguably right — nothing is going to finish that
-// job either — and it is the reason memstore needs no restart recovery here.
-// What it does mean is that "which jobs were running when we crashed" is a
-// question only pgstore can answer, which is exactly when it is asked.
+// Tasks are the one place rules.go's bargain lands in memstore's favour: a lost
+// task is a job that was in flight when the process died and whose record died
+// with it, and nothing was going to finish that job either. Forgetting is
+// arguably right, which is why there is no restart recovery here. What it costs
+// is that "which jobs were running when we crashed" is a question only pgstore
+// can answer — and that is exactly when it gets asked.
 
 // CreateTask validates t, assigns an id and timestamps, and stores it.
 func (s *Store) CreateTask(_ context.Context, t tasks.Task) (tasks.Task, error) {

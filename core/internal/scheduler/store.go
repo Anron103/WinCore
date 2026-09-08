@@ -11,17 +11,9 @@ import (
 // active — the same contract rules.ErrNotFound and secrets.ErrNotFound have.
 var ErrNotFound = errors.New("scheduler: schedule not found")
 
-// Store is this package's own persistence, one small interface for one
-// concern. It is deliberately *not* an extension of store.Store, and not a
-// second use of rules.Store: those carry unrelated responsibilities, and a
-// backend that wants one should not be forced to grow the others before it
-// compiles. rules.Store is the worked example this copies
-// (docs/KNOWN_BUGS.md KB-19), down to the naming.
-//
-// The methods are *Schedule(s) rather than the bare Create/List/Update/Delete
-// this package would otherwise use because the concrete types satisfy several
-// of these interfaces at once: on memstore.Store a bare List would sit next to
-// ListEvents, ListRecords and ListRules and read as a riddle.
+// Store is this package's own persistence: one small interface for one concern,
+// with *Schedule(s) method names. rules/store.go states the argument for both
+// (docs/KNOWN_BUGS.md KB-19); this is that shape applied again.
 type Store interface {
 	// CreateSchedule validates and persists s, assigning ID, CreatedAt and
 	// UpdatedAt, and returns the stored schedule.

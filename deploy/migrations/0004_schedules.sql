@@ -1,16 +1,10 @@
 -- 0004_schedules.sql — the schedules table backing scheduler.Store
--- (core/internal/scheduler), Plan J's time-based trigger. Run after
--- 0003_rules.sql; docker compose applies this only when it creates the
--- database for the first time (see the note at the foot of this file), so on any
--- database that already exists, run it by hand:
+-- (core/internal/scheduler). Run after 0003_rules.sql:
 --
 --   psql -d "$NEXUSCORE_DATABASE_URL" -f deploy/migrations/0004_schedules.sql
 --
--- Note that Core does not run migrations itself — adding this table is an
--- operator step, like the three before it, and a Core started with
--- NEXUSCORE_SCHEDULER_ENABLED against a database without it will fail its
--- first schedule load rather than create the table behind your back.
---
+-- By hand, for 0003's reason.
+
 -- Shape notes:
 --   * name is UNIQUE, which none of the other configuration tables are. It has
 --     to be: the name *is* the event topic ("scheduler.<name>.fired"), so two
@@ -43,10 +37,5 @@ CREATE TABLE IF NOT EXISTS schedules (
 -- read path's ORDER BY — the UNIQUE constraint on name already provides the
 -- other one anybody would want. A schedules table is configuration: a handful
 -- of rows, not millions.
-CREATE INDEX IF NOT EXISTS schedules_created_at_idx ON schedules (created_at);
 
--- On "docker compose applies this only when it creates the database for the
--- first time": the image runs /docker-entrypoint-initdb.d only when its data
--- directory is empty, and compose keeps the data in a named volume that
--- survives `docker compose down`. See the foot of 0002_module_records.sql, and
--- docs/KNOWN_BUGS.md KB-32 for the upgrade command.
+CREATE INDEX IF NOT EXISTS schedules_created_at_idx ON schedules (created_at);
