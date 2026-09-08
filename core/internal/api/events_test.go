@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 
 	"nexuscore/core/internal/eventbus"
@@ -66,5 +67,23 @@ func TestANonPositiveLimitStillMeansTheDefault(t *testing.T) {
 	}
 	if len(got) != 100 {
 		t.Errorf("?limit=0 returned %d events, want the default 100", len(got))
+	}
+}
+
+// BUG-16: the webhook route read its body through io.LimitReader where every
+// other route uses http.MaxBytesReader. LimitReader truncates silently, so an
+// oversized body was verified against a partial payload — the HMAC did not
+// match, and the caller got 401 "invalid or missing signature" for a request
+// whose signature was fine. A confusing answer to a question nobody asked.
+func TestAnOversizedWebhookBodyIsReportedAsTooLarge(t *testing.T) {
+	srv := New(eventbus.New(8), memstore.New(), module.NewManager(module.Deps{}),
+		secrets.Unavailable(errors.New("api test: no secrets")),
+		Config{WebhookSecret: "shhh"}, quietLogger())
+
+	body := strings.Repeat("x", maxWebhookBodyBytes+1024)
+	got, code := doJSON(srv.Handler(), http.MethodPost, "/api/v1/webhooks/github", body)
+	if code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("code = %d, want %d — the body was truncated and blamed on the signature: %s",
+			code, http.StatusRequestEntityTooLarge, got)
 	}
 }

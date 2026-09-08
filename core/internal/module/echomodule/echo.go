@@ -116,6 +116,13 @@ func (m *Module) handle(ctx context.Context, evt eventbus.Event, logger *slog.Lo
 }
 
 func (m *Module) Stop(ctx context.Context) error {
+	if m.done == nil {
+		// Never started, so there is no loop to wait for. Receiving from a nil
+		// channel blocks forever, so without this a Stop that precedes Start
+		// waits out the caller's context. Unreachable through Manager, which
+		// guards on `started` — a latent edge, and one line.
+		return nil
+	}
 	if m.cancel != nil {
 		m.cancel()
 	}

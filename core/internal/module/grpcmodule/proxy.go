@@ -274,15 +274,30 @@ func (p *Proxy) HealthCheck(ctx context.Context) (bool, error) {
 // Stop calls the module's Stop RPC, then tears down the process and Core's
 // CoreService server. Part of module.Module.
 func (p *Proxy) Stop(ctx context.Context) error {
+	// The client is taken under the lock and the RPC is made without it.
+	// Holding p.mu across the call put HealthCheck — which takes the same lock
+	// to read one pointer — behind a module that is taking its time to stop, so
+	// CheckHealth's 5s context could not bound a health check queued behind a
+	// stop: a context cannot reach a goroutine blocked on a mutex.
+	//
+	// Clearing p.client here is what makes the narrower lock correct rather than
+	// merely shorter: a HealthCheck that arrives during the teardown answers
+	// "not started", which is true, instead of calling a connection that is
+	// being closed underneath it.
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	client := p.client
+	p.client = nil
+	p.mu.Unlock()
 
 	var stopErr error
-	if p.client != nil {
-		if _, err := p.client.Stop(ctx, &modulev1.StopRequest{}); err != nil {
+	if client != nil {
+		if _, err := client.Stop(ctx, &modulev1.StopRequest{}); err != nil {
 			stopErr = fmt.Errorf("grpcmodule %q: stop module: %w", p.cfg.Name, err)
 		}
 	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.teardown(ctx)
 	return stopErr
 }

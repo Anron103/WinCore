@@ -4,6 +4,8 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"time"
@@ -47,8 +49,19 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxWebhookBodyBytes))
+	// MaxBytesReader, not LimitReader: LimitReader truncates silently, so an
+	// oversized body was verified against a partial payload, the HMAC did not
+	// match, and the caller got 401 "invalid or missing signature" for a
+	// request whose signature was fine. Every other route on this server uses
+	// MaxBytesReader; this one is the reason to say why.
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxWebhookBodyBytes))
 	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			s.writeError(w, http.StatusRequestEntityTooLarge,
+				fmt.Sprintf("request body is too large: the limit is %d bytes", tooLarge.Limit))
+			return
+		}
 		s.writeError(w, http.StatusBadRequest, "failed to read request body")
 		return
 	}
