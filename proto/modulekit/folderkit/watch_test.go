@@ -1,7 +1,6 @@
-package obsidian
+package folderkit
 
 import (
-	"nexuscore/proto/modulekit/folderkit"
 	"os"
 	"path/filepath"
 	"testing"
@@ -14,41 +13,41 @@ import (
 // filesystem notification API is the whole point of this file, so it is
 // exercised rather than faked; what is faked is time, so nothing here waits on
 // a debounce interval it could simply pass.
-func newTestWatcher(t *testing.T) (*vaultWatcher, *folderkit.Dir) {
+func newWatchTest(t *testing.T) (*Watcher, *Dir) {
 	t.Helper()
 	v := testDir(t)
-	vw, err := newVaultWatcher(v)
+	vw, err := NewWatcher(v, "foldercheck")
 	if err != nil {
 		t.Skipf("cannot watch a folder here (%v); the OS notification API is unavailable", err)
 	}
-	t.Cleanup(func() { _ = vw.close() })
+	t.Cleanup(func() { _ = vw.Close() })
 	return vw, v
 }
 
 // settle pumps whatever the OS has to say for a short while, then flushes
 // everything regardless of its quiet period by asking for what is due far in
 // the future.
-func settle(t *testing.T, vw *vaultWatcher) []noteChange {
+func settle(t *testing.T, vw *Watcher) []Changed {
 	t.Helper()
 	deadline := time.After(600 * time.Millisecond)
 	for {
 		select {
-		case evt, ok := <-vw.w.Events:
+		case evt, ok := <-vw.Events():
 			if !ok {
 				t.Fatal("the watcher closed unexpectedly")
 			}
-			vw.handle(evt, time.Now())
-		case err, ok := <-vw.w.Errors:
+			vw.Handle(evt, time.Now())
+		case err, ok := <-vw.Errors():
 			if ok {
 				t.Logf("watcher error: %v", err)
 			}
 		case <-deadline:
-			return vw.due(time.Now().Add(time.Hour))
+			return vw.Due(time.Now().Add(time.Hour))
 		}
 	}
 }
 
-func write(t *testing.T, v *folderkit.Dir, rel, content string) {
+func writeUnder(t *testing.T, v *Dir, rel, content string) {
 	t.Helper()
 	p := filepath.Join(v.Root(), filepath.FromSlash(rel))
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
@@ -62,22 +61,22 @@ func write(t *testing.T, v *folderkit.Dir, rel, content string) {
 // The whole outbound half in one pass: a note appearing, changing and going
 // away are each one change, with the path relative to the vault root.
 func TestWatcherReportsTheLifeOfANote(t *testing.T) {
-	vw, v := newTestWatcher(t)
+	vw, v := newWatchTest(t)
 
-	write(t, v, "note.md", "first")
-	if got := settle(t, vw); len(got) != 1 || got[0].Path != "note.md" || got[0].Op != opCreated {
+	writeUnder(t, v, "note.md", "first")
+	if got := settle(t, vw); len(got) != 1 || got[0].Path != "note.md" || got[0].Op != OpCreated {
 		t.Fatalf("after create: %+v, want one created note.md", got)
 	}
 
-	write(t, v, "note.md", "second")
-	if got := settle(t, vw); len(got) != 1 || got[0].Path != "note.md" || got[0].Op != opModified {
+	writeUnder(t, v, "note.md", "second")
+	if got := settle(t, vw); len(got) != 1 || got[0].Path != "note.md" || got[0].Op != OpModified {
 		t.Fatalf("after write: %+v, want one modified note.md", got)
 	}
 
 	if err := os.Remove(filepath.Join(v.Root(), "note.md")); err != nil {
 		t.Fatal(err)
 	}
-	if got := settle(t, vw); len(got) != 1 || got[0].Path != "note.md" || got[0].Op != opDeleted {
+	if got := settle(t, vw); len(got) != 1 || got[0].Path != "note.md" || got[0].Op != OpDeleted {
 		t.Fatalf("after remove: %+v, want one deleted note.md", got)
 	}
 }
@@ -85,7 +84,7 @@ func TestWatcherReportsTheLifeOfANote(t *testing.T) {
 // fsnotify watches one directory at a time. A vault is a tree, and folders
 // appear in it while the module is running.
 func TestWatcherFollowsNewFolders(t *testing.T) {
-	vw, v := newTestWatcher(t)
+	vw, v := newWatchTest(t)
 
 	if err := os.MkdirAll(filepath.Join(v.Root(), "projects", "alpha"), 0o755); err != nil {
 		t.Fatal(err)
@@ -95,7 +94,7 @@ func TestWatcherFollowsNewFolders(t *testing.T) {
 		t.Fatalf("creating folders published %+v, want nothing", got)
 	}
 
-	write(t, v, "projects/alpha/plan.md", "deep")
+	writeUnder(t, v, "projects/alpha/plan.md", "deep")
 	got := settle(t, vw)
 	if len(got) != 1 || got[0].Path != "projects/alpha/plan.md" {
 		t.Fatalf("after a write two levels down: %+v, want projects/alpha/plan.md", got)
@@ -105,11 +104,11 @@ func TestWatcherFollowsNewFolders(t *testing.T) {
 // Hidden entries are Obsidian's own machine state — and this module's temp
 // files, which is why they are named with a leading dot.
 func TestWatcherIgnoresHiddenEntries(t *testing.T) {
-	vw, v := newTestWatcher(t)
+	vw, v := newWatchTest(t)
 
-	write(t, v, ".obsidian/workspace.json", `{"x":1}`)
-	write(t, v, ".hidden.md", "x")
-	write(t, v, "visible.md", "x")
+	writeUnder(t, v, ".obsidian/workspace.json", `{"x":1}`)
+	writeUnder(t, v, ".hidden.md", "x")
+	writeUnder(t, v, "visible.md", "x")
 
 	got := settle(t, vw)
 	if len(got) != 1 || got[0].Path != "visible.md" {
@@ -120,9 +119,9 @@ func TestWatcherIgnoresHiddenEntries(t *testing.T) {
 // An atomic write — this module's own, and what several editors do — arrives
 // as a rename over the target. The temp file must not show up as a note.
 func TestWatcherSeesAnAtomicWriteAsOneChangeToTheTarget(t *testing.T) {
-	vw, v := newTestWatcher(t)
+	vw, v := newWatchTest(t)
 
-	if _, err := v.Write("atomic.md", "written atomically", tempPrefix, tempSuffix); err != nil {
+	if _, err := v.Write("atomic.md", "written atomically", testSpec.TempPrefix, testSpec.TempSuffix); err != nil {
 		t.Fatal(err)
 	}
 	got := settle(t, vw)
@@ -135,35 +134,35 @@ func TestWatcherSeesAnAtomicWriteAsOneChangeToTheTarget(t *testing.T) {
 // against one path from becoming a burst on a bus that buffers 64 events per
 // subscriber.
 func TestWatcherCoalescesABurstIntoOneChange(t *testing.T) {
-	vw, v := newTestWatcher(t)
+	vw, v := newWatchTest(t)
 
 	for i := 0; i < 20; i++ {
-		write(t, v, "busy.md", "revision")
+		writeUnder(t, v, "busy.md", "revision")
 	}
 	got := settle(t, vw)
 	if len(got) != 1 || got[0].Path != "busy.md" {
 		t.Fatalf("20 writes produced %+v, want one change", got)
 	}
 	// Written the instant it appeared: that is a creation, not a modification.
-	if got[0].Op != opCreated {
-		t.Errorf("op = %q, want %q", got[0].Op, opCreated)
+	if got[0].Op != OpCreated {
+		t.Errorf("op = %q, want %q", got[0].Op, OpCreated)
 	}
 }
 
 // due is the quiet-period rule itself, checked without the filesystem: nothing
 // is reported until the path has been quiet, and nothing waits forever.
 func TestDueHonoursTheQuietPeriodAndItsLimit(t *testing.T) {
-	vw, _ := newTestWatcher(t)
+	vw, _ := newWatchTest(t)
 	start := time.Now()
 
-	vw.pending["a.md"] = &pendingChange{op: opModified, first: start, ready: start.Add(debounceInterval)}
-	if got := vw.due(start.Add(debounceInterval / 2)); len(got) != 0 {
+	vw.pending["a.md"] = &pendingChange{op: OpModified, first: start, ready: start.Add(debounceInterval)}
+	if got := vw.Due(start.Add(debounceInterval / 2)); len(got) != 0 {
 		t.Fatalf("due inside the quiet period = %+v, want nothing", got)
 	}
-	if got := vw.due(start.Add(debounceInterval)); len(got) != 1 || got[0].Path != "a.md" {
+	if got := vw.Due(start.Add(debounceInterval)); len(got) != 1 || got[0].Path != "a.md" {
 		t.Fatalf("due at the end of the quiet period = %+v, want a.md", got)
 	}
-	if got := vw.due(start.Add(time.Hour)); len(got) != 0 {
+	if got := vw.Due(start.Add(time.Hour)); len(got) != 0 {
 		t.Errorf("a change was reported twice: %+v", got)
 	}
 
@@ -172,27 +171,15 @@ func TestDueHonoursTheQuietPeriodAndItsLimit(t *testing.T) {
 	// maxDebounce, or the change would never be reported at all: 300 events
 	// spread over three seconds would otherwise keep pushing it out.
 	for i := 0; i < 300; i++ {
-		vw.handle(fakeEvent(vw, "b.md"), start.Add(time.Duration(i)*10*time.Millisecond))
+		vw.Handle(fakeEvent(vw, "b.md"), start.Add(time.Duration(i)*10*time.Millisecond))
 	}
-	if got := vw.due(start.Add(maxDebounce)); len(got) != 1 || got[0].Path != "b.md" {
+	if got := vw.Due(start.Add(maxDebounce)); len(got) != 1 || got[0].Path != "b.md" {
 		t.Errorf("due at maxDebounce = %+v, want b.md reported anyway", got)
 	}
 }
 
-// fakeEvent is a filesystem event for a path in the vault, built by hand so a
+// fakeEvent is a filesystem event for a path in the folder, built by hand so a
 // timing rule can be tested without waiting on a real editor.
-func fakeEvent(vw *vaultWatcher, rel string) fsnotify.Event {
-	return fsnotify.Event{Name: filepath.Join(vw.v.Root(), filepath.FromSlash(rel)), Op: fsnotify.Write}
-}
-
-// testDir opens a throwaway folder for the watch tests. It replaces the
-// per-module helper that lived in folder_test.go before that file's contents
-// moved to proto/modulekit/folderkit (KB-20).
-func testDir(t *testing.T) *folderkit.Dir {
-	t.Helper()
-	d, err := folderkit.Open(t.TempDir(), "NEXUSCORE_TEST_PATH", nouns)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return d
+func fakeEvent(vw *Watcher, rel string) fsnotify.Event {
+	return fsnotify.Event{Name: filepath.Join(vw.dir.Root(), filepath.FromSlash(rel)), Op: fsnotify.Write}
 }

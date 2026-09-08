@@ -5,9 +5,11 @@
 //
 // It talks to Core only through the gRPC contract in proto/module.proto: it
 // serves ModuleService (Start/Stop/HealthCheck) and calls CoreService
-// (SubscribeEvents, PublishEvent). It imports only the generated stubs from
-// nexuscore/proto — never core/internal/* — plus fsnotify, which is what makes
-// it work on Windows and Linux from the same code.
+// (SubscribeEvents, PublishEvent). It imports only nexuscore/proto — the
+// generated stubs and folderkit, which carries the watcher and the whole server
+// lifecycle both folder modules share — and never core/internal/*. fsnotify
+// arrives with folderkit, and is what makes it work on Windows and Linux from
+// the same code.
 //
 // It reads no secret at all: an Obsidian vault is a folder on disk, and its
 // path is configuration, not a credential. It is the first NexusCore module

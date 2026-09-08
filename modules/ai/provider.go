@@ -76,7 +76,7 @@ const maxErrorBody = 512
 func loadProviderConfig(getenv func(string) string) (providerConfig, error) {
 	// Per *instance*, not per binary: two AI instances are two providers, and
 	// before this they read one pair of variables and were the same provider
-	// twice. See modules/notepadpp/folder.go.
+	// twice. See folderkit's Server.openDir.
 	baseURL, envBaseURL := modulekit.SettingFrom(getenv, moduleID, defaultModuleID, settingBaseURL)
 	model, envModel := modulekit.SettingFrom(getenv, moduleID, defaultModuleID, settingModel)
 	cfg := providerConfig{

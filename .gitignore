@@ -71,3 +71,5 @@ web/vite.config.js.timestamp-*
 # never showed in a grep — a second, contradictory source of truth in the
 # directory third-party module authors read.
 .fuse_hidden*
+baseline.txt
+after-*.txt

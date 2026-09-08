@@ -5,9 +5,11 @@
 //
 // It talks to Core only through the gRPC contract in proto/module.proto: it
 // serves ModuleService (Start/Stop/HealthCheck) and calls CoreService
-// (SubscribeEvents, PublishEvent). It imports only the generated stubs from
-// nexuscore/proto — never core/internal/* — plus fsnotify, which is what turns
-// ReadDirectoryChangesW into a channel of events.
+// (SubscribeEvents, PublishEvent). It imports only nexuscore/proto — the
+// generated stubs and folderkit, which carries the watcher and the whole server
+// lifecycle both folder modules share — and never core/internal/*. fsnotify
+// arrives with folderkit, and is what turns ReadDirectoryChangesW into a
+// channel of events.
 //
 // Windows is the target. Notepad++ only runs natively on Windows, so unlike
 // the Obsidian module this one has no Linux counterpart and none is expected:

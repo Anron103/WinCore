@@ -1,10 +1,9 @@
-package obsidian
+package folderkit
 
 import (
 	"context"
 	"encoding/json"
 	"io"
-	"nexuscore/proto/modulekit/folderkit"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +15,29 @@ import (
 	modulev1 "nexuscore/proto/gen/go/modulev1"
 )
 
+// The Server's tests. They were byte-identical in modules/obsidian and
+// modules/notepadpp apart from the nouns, because the two modules were one
+// module typed twice; this is the one copy, run against a spec that is neither
+// of theirs.
+
+// testSpec is a folder module that exists only here, so these tests assert the
+// shared lifecycle rather than either real module's vocabulary.
+var testSpec = Spec{
+	DefaultID:   "foldertest",
+	Nouns:       testNouns,
+	PathSetting: "folder_path",
+	ChangedVerb: "file_changed",
+	TempPrefix:  ".nexuscore-foldertest-",
+	TempSuffix:  ".tmp",
+}
+
+// testPathEnv is the variable testSpec's folder path is read from — the
+// historical per-module name, which for a module running under its own id is
+// also the per-instance one.
+const testPathEnv = "NEXUSCORE_FOLDERTEST_FOLDER_PATH"
+
+func newTestServer(coreAddr string) *Server { return NewServer(coreAddr, testSpec) }
+
 // A misconfigured module fails Start before it costs anyone a round trip, and
 // leaves nothing behind — the check is deliberately ahead of dialling Core, so
 // this needs no Core at all.
@@ -25,16 +47,16 @@ func TestStartFailsClearlyWithoutAVault(t *testing.T) {
 		env  map[string]string
 		want string
 	}{
-		{"nothing set", nil, envVaultPath},
-		{"folder does not exist", map[string]string{envVaultPath: filepath.Join(t.TempDir(), "nope")}, "cannot be opened"},
+		{"nothing set", nil, testPathEnv},
+		{"folder does not exist", map[string]string{testPathEnv: filepath.Join(t.TempDir(), "nope")}, "cannot be opened"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := newServer("127.0.0.1:1")
+			s := newTestServer("127.0.0.1:1")
 			s.getenv = envMap(tc.env)
 
 			_, err := s.Start(context.Background(), &modulev1.StartRequest{})
 			if err == nil {
-				t.Fatal("Start succeeded with no usable vault")
+				t.Fatal("Start succeeded with no usable folder")
 			}
 			if !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("error = %q, want it to name %s", err, tc.want)
@@ -51,7 +73,7 @@ func TestStartFailsClearlyWithoutAVault(t *testing.T) {
 }
 
 // HealthCheck reflects whether this module can actually do its job: the watch
-// loop is running *and* the vault is still there. Neither alone is the truth.
+// loop is running *and* the folder is still there. Neither alone is the truth.
 func TestHealthCheckReflectsWatchAndVault(t *testing.T) {
 	root := t.TempDir()
 
@@ -62,17 +84,17 @@ func TestHealthCheckReflectsWatchAndVault(t *testing.T) {
 		want          bool
 	}{
 		{name: "not started", watching: false, has: false, want: false},
-		{name: "vault known but not watching", watching: false, has: true, want: false},
-		{name: "watching a vault that is gone", watching: true, has: true, remove: true, want: false},
-		{name: "watching an existing vault", watching: true, has: true, want: true},
+		{name: "folder known but not watching", watching: false, has: true, want: false},
+		{name: "watching a folder that is gone", watching: true, has: true, remove: true, want: false},
+		{name: "watching an existing folder", watching: true, has: true, want: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := newServer("127.0.0.1:1")
+			s := newTestServer("127.0.0.1:1")
 			s.watching.Store(tc.watching)
 			if tc.has {
 				dir := root
 				if tc.remove {
-					// The vault goes away *after* the module opened it —
+					// The folder goes away *after* the module opened it —
 					// a removable drive unplugged, a share unmounted, someone
 					// deleting it. Open validates, so the handle has to be
 					// taken while it is still there, which is also what
@@ -88,7 +110,7 @@ func TestHealthCheckReflectsWatchAndVault(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				s.vault.Store(d)
+				s.dir.Store(d)
 			}
 			resp, err := s.HealthCheck(context.Background(), &modulev1.HealthCheckRequest{})
 			if err != nil {
@@ -104,7 +126,7 @@ func TestHealthCheckReflectsWatchAndVault(t *testing.T) {
 // Stop on a module that never started must be a clean no-op, not a panic or a
 // nil dereference — Manager calls StopAll unconditionally.
 func TestStopBeforeStartIsSafe(t *testing.T) {
-	s := newServer("127.0.0.1:1")
+	s := newTestServer("127.0.0.1:1")
 	if _, err := s.Stop(context.Background(), &modulev1.StopRequest{}); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
@@ -143,13 +165,13 @@ type fakeCore struct {
 
 	mu        sync.Mutex
 	topics    []string
-	published []changed
+	published []Changed
 }
 
 func (f *fakeCore) PublishEvent(_ context.Context, in *modulev1.PublishEventRequest, _ ...grpc.CallOption) (*modulev1.PublishEventResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	var change changed
+	var change Changed
 	if err := json.Unmarshal(in.GetEvent().GetPayload(), &change); err != nil {
 		return nil, err
 	}
@@ -158,10 +180,10 @@ func (f *fakeCore) PublishEvent(_ context.Context, in *modulev1.PublishEventRequ
 	return &modulev1.PublishEventResponse{Event: in.GetEvent()}, nil
 }
 
-func (f *fakeCore) changes() []changed {
+func (f *fakeCore) changes() []Changed {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]changed(nil), f.published...)
+	return append([]Changed(nil), f.published...)
 }
 
 func (f *fakeCore) publishedTopics() []string {
@@ -179,24 +201,24 @@ func TestPublishChangesPublishesForeignChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	core := &fakeCore{}
-	s := newServer("127.0.0.1:1")
+	s := newTestServer("127.0.0.1:1")
 
-	s.publishChanges(context.Background(), core, v, []noteChange{{Path: "note.md", Op: opModified}})
+	s.publishChanges(context.Background(), core, v, []Changed{{Path: "note.md", Op: OpModified}})
 
 	got := core.changes()
 	if len(got) != 1 {
 		t.Fatalf("published %d change(s), want 1", len(got))
 	}
-	if topics := core.publishedTopics(); topics[0] != topicChanged {
-		t.Errorf("published on %q, want %q", topics[0], topicChanged)
+	if topics := core.publishedTopics(); topics[0] != s.topicChanged {
+		t.Errorf("published on %q, want %q", topics[0], s.topicChanged)
 	}
-	if got[0].Path != "note.md" || got[0].Op != opModified {
+	if got[0].Path != "note.md" || got[0].Op != OpModified {
 		t.Errorf("change = %+v", got[0])
 	}
 	if got[0].Size != int64(len(content)) {
 		t.Errorf("size = %d, want %d", got[0].Size, len(content))
 	}
-	if got[0].Hash != folderkit.HashBytes([]byte(content)) {
+	if got[0].Hash != HashBytes([]byte(content)) {
 		t.Errorf("hash = %q, want the file's fingerprint", got[0].Hash)
 	}
 }
@@ -206,12 +228,12 @@ func TestPublishChangesPublishesForeignChanges(t *testing.T) {
 func TestPublishChangesSuppressesOurOwnWrite(t *testing.T) {
 	v := testDir(t)
 	core := &fakeCore{}
-	s := newServer("127.0.0.1:1")
+	s := newTestServer("127.0.0.1:1")
 
-	if err := s.writeNote(v, writeRequest{Path: "inbox/note.md", Content: "written by us"}); err != nil {
+	if err := s.write(v, WriteRequest{Path: "inbox/note.md", Content: "written by us"}); err != nil {
 		t.Fatalf("writeNote: %v", err)
 	}
-	s.publishChanges(context.Background(), core, v, []noteChange{{Path: "inbox/note.md", Op: opCreated}})
+	s.publishChanges(context.Background(), core, v, []Changed{{Path: "inbox/note.md", Op: OpCreated}})
 
 	if got := core.changes(); len(got) != 0 {
 		t.Fatalf("published %+v for our own write, want nothing", got)
@@ -221,7 +243,7 @@ func TestPublishChangesSuppressesOurOwnWrite(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(v.Root(), "inbox", "note.md"), []byte("edited by the user"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	s.publishChanges(context.Background(), core, v, []noteChange{{Path: "inbox/note.md", Op: opModified}})
+	s.publishChanges(context.Background(), core, v, []Changed{{Path: "inbox/note.md", Op: OpModified}})
 
 	got := core.changes()
 	if len(got) != 1 || got[0].Path != "inbox/note.md" {
@@ -234,13 +256,13 @@ func TestPublishChangesSuppressesOurOwnWrite(t *testing.T) {
 func TestPublishChangesPublishesDeletions(t *testing.T) {
 	v := testDir(t)
 	core := &fakeCore{}
-	s := newServer("127.0.0.1:1")
-	s.guard.Record("gone.md", folderkit.HashBytes([]byte("whatever")))
+	s := newTestServer("127.0.0.1:1")
+	s.guard.Record("gone.md", HashBytes([]byte("whatever")))
 
-	s.publishChanges(context.Background(), core, v, []noteChange{{Path: "gone.md", Op: opDeleted}})
+	s.publishChanges(context.Background(), core, v, []Changed{{Path: "gone.md", Op: OpDeleted}})
 
 	got := core.changes()
-	if len(got) != 1 || got[0].Op != opDeleted {
+	if len(got) != 1 || got[0].Op != OpDeleted {
 		t.Fatalf("changes = %+v, want one deletion", got)
 	}
 	if got[0].Size != 0 || got[0].Hash != "" {
@@ -249,17 +271,17 @@ func TestPublishChangesPublishesDeletions(t *testing.T) {
 }
 
 // Every write request on the subscription is served, and a malformed one is
-// dropped without taking the loop — or the vault — down with it.
+// dropped without taking the loop — or the folder — down with it.
 func TestWatchWriteRequestsWritesAndSurvivesBadRequests(t *testing.T) {
 	v := testDir(t)
-	s := newServer("127.0.0.1:1")
+	s := newTestServer("127.0.0.1:1")
 
 	stream := &fakeStream{events: []*modulev1.Event{
-		{Id: "e1", Topic: topicWriteRequest, Payload: []byte(`not json`)},
-		{Id: "e2", Topic: topicWriteRequest, Payload: []byte(`{"path":"../escape.md","content":"nope"}`)},
-		{Id: "e3", Topic: topicWriteRequest, Payload: []byte(`{"path":"inbox/one.md","content":"first"}`)},
-		{Id: "e4", Topic: topicWriteRequest, Payload: nil},
-		{Id: "e5", Topic: topicWriteRequest, Payload: []byte(`{"path":"inbox/two.md","content":"second"}`)},
+		{Id: "e1", Topic: s.topicWriteRequest, Payload: []byte(`not json`)},
+		{Id: "e2", Topic: s.topicWriteRequest, Payload: []byte(`{"path":"../escape.md","content":"nope"}`)},
+		{Id: "e3", Topic: s.topicWriteRequest, Payload: []byte(`{"path":"inbox/one.md","content":"first"}`)},
+		{Id: "e4", Topic: s.topicWriteRequest, Payload: nil},
+		{Id: "e5", Topic: s.topicWriteRequest, Payload: []byte(`{"path":"inbox/two.md","content":"second"}`)},
 	}}
 
 	s.watchWriteRequests(context.Background(), stream, v)
@@ -273,7 +295,7 @@ func TestWatchWriteRequestsWritesAndSurvivesBadRequests(t *testing.T) {
 		t.Errorf("inbox/two.md = %q", got)
 	}
 	if _, err := os.Stat(filepath.Join(filepath.Dir(v.Root()), "escape.md")); err == nil {
-		t.Fatal("a file was written outside the vault")
+		t.Fatal("a file was written outside the folder")
 	}
 	assertNoTempFiles(t, v.Root())
 }
@@ -282,10 +304,10 @@ func TestWatchWriteRequestsWritesAndSurvivesBadRequests(t *testing.T) {
 // answers note_changed with a write_request runs forever.
 func TestWatchWriteRequestsRecordsTheWriteBeforeMakingIt(t *testing.T) {
 	v := testDir(t)
-	s := newServer("127.0.0.1:1")
+	s := newTestServer("127.0.0.1:1")
 
 	stream := &fakeStream{events: []*modulev1.Event{
-		{Id: "e1", Topic: topicWriteRequest, Payload: []byte(`{"path":"note.md","content":"ours"}`)},
+		{Id: "e1", Topic: s.topicWriteRequest, Payload: []byte(`{"path":"note.md","content":"ours"}`)},
 	}}
 	s.watchWriteRequests(context.Background(), stream, v)
 
@@ -300,9 +322,9 @@ func TestWatchWriteRequestsRecordsTheWriteBeforeMakingIt(t *testing.T) {
 
 // mustDir opens a Dir at an existing path, for a test that has already made the
 // folder and only needs the handle.
-func mustDir(t *testing.T, path string) *folderkit.Dir {
+func mustDir(t *testing.T, path string) *Dir {
 	t.Helper()
-	d, err := folderkit.Open(path, "NEXUSCORE_TEST_PATH", nouns)
+	d, err := Open(path, "NEXUSCORE_TEST_PATH", testNouns)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -334,7 +356,7 @@ func assertNoTempFiles(t *testing.T, root string) {
 		if err != nil {
 			return err
 		}
-		if strings.HasPrefix(filepath.Base(p), tempPrefix) {
+		if strings.HasPrefix(filepath.Base(p), testSpec.TempPrefix) {
 			t.Errorf("a temporary file was left behind: %s", p)
 		}
 		return nil

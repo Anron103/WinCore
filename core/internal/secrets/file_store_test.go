@@ -274,9 +274,9 @@ func TestFilePermissionsAreOwnerOnly(t *testing.T) {
 // unrecoverable, so this is the difference between losing one value and losing
 // the ability to start.
 //
-// modules/notepadpp/folder.go had already worked this out for notes, with the
-// comment "A direct write would truncate the file first, and a crash in that
-// instant would lose it". The secrets file deserved it more than a note did.
+// The folder modules had already worked this out for their files — the write
+// is folderkit's Dir.Write, which "never writes to the target path directly".
+// The secrets file deserved it more than a note did.
 //
 // The test observes the property from outside: readers running concurrently
 // with writers must never see the file in a state that will not parse. With a

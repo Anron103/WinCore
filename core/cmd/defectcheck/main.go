@@ -1926,6 +1926,29 @@ func checkFireAndForgetAlwaysSucceeds() error {
 	return fmt.Errorf("no run finished within the deadline")
 }
 
+// moduleSources returns every .go file in modules/<mod> concatenated. The
+// folder modules are a folderkit.Spec and a constructor now, so a check that
+// asks what a module does *not* declare must ask the directory, not a file
+// name that C1 deleted.
+func moduleSources(mod string) (string, error) {
+	paths, err := filepath.Glob(repoFile("modules/" + mod + "/*.go"))
+	if err != nil {
+		return "", err
+	}
+	if len(paths) == 0 {
+		return "", fmt.Errorf("modules/%s holds no Go source at all", mod)
+	}
+	var b strings.Builder
+	for _, path := range paths {
+		src, err := os.ReadFile(path)
+		if err != nil {
+			return "", fmt.Errorf("read %s: %w", path, err)
+		}
+		b.Write(src)
+	}
+	return b.String(), nil
+}
+
 // checkAbsentContentRefused: KB-49. A write request with no content *field* is
 // refused, so a rule forwarding a change event straight into a write cannot
 // blank a file.
@@ -1936,7 +1959,7 @@ func checkFireAndForgetAlwaysSucceeds() error {
 // parser, and a copy reappearing in a module is the regression. So the check is
 // that neither module declares its own.
 func checkAbsentContentRefused() error {
-	kit := filepath.Join(resolvedRoot, "proto", "modulekit", "folderkit", "parse.go")
+	kit := repoFile("proto/modulekit/folderkit/parse.go")
 	src, err := os.ReadFile(kit)
 	if err != nil {
 		return fmt.Errorf("read %s: %w", kit, err)
@@ -1946,14 +1969,13 @@ func checkAbsentContentRefused() error {
 			"forwarding file_changed into write_request would blank the file, silently", kit)
 	}
 	for _, mod := range []string{"notepadpp", "obsidian"} {
-		p := filepath.Join(resolvedRoot, "modules", mod, "payload.go")
-		b, err := os.ReadFile(p)
+		src, err := moduleSources(mod)
 		if err != nil {
-			return fmt.Errorf("read %s: %w", p, err)
+			return err
 		}
-		if strings.Contains(string(b), "func parseWriteRequest") {
-			return fmt.Errorf("%s declares its own parseWriteRequest again; the shared one in "+
-				"folderkit is what keeps the two modules from drifting (KB-20)", p)
+		if strings.Contains(src, "func parseWriteRequest") {
+			return fmt.Errorf("modules/%s declares its own parseWriteRequest again; the shared one "+
+				"in folderkit is what keeps the two modules from drifting (KB-20)", mod)
 		}
 	}
 	return nil
@@ -1965,26 +1987,34 @@ func checkAbsentContentRefused() error {
 func checkInstanceSettingsAreConfiguration() error {
 	// Read rather than run: defectcheck lives in core's module graph and
 	// proto/modulekit lives in proto's, so this asserts the property at its
-	// source — that the folder modules resolve their settings through
-	// modulekit.SettingFrom and not from a constant of their own.
-	for _, tc := range []struct{ mod, file, constant string }{
-		{"notepadpp", "folder.go", "NEXUSCORE_NOTEPADPP_FOLDER_PATH"},
-		{"obsidian", "vault.go", "NEXUSCORE_OBSIDIAN_VAULT_PATH"},
+	// source. Since C1 that source is one file — folderkit's Server.openDir,
+	// which both folder modules are now a Spec on top of.
+	server := repoFile("proto/modulekit/folderkit/server.go")
+	b, err := os.ReadFile(server)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", server, err)
+	}
+	src := string(b)
+	if !strings.Contains(src, "modulekit.SettingFrom(") || !strings.Contains(src, "s.spec.PathSetting") {
+		return fmt.Errorf("%s no longer resolves the folder path per instance: two instances "+
+			"of one template would read one variable and watch the same folder, publishing "+
+			"every save twice and each seeing the other's writes as external edits", server)
+	}
+	// And neither module may go back to naming its own variable: the historical
+	// constant is the *fallback* SettingFrom derives from the default id, not a
+	// setting a module reads for itself.
+	for _, tc := range []struct{ mod, constant string }{
+		{"notepadpp", "NEXUSCORE_NOTEPADPP_FOLDER_PATH"},
+		{"obsidian", "NEXUSCORE_OBSIDIAN_VAULT_PATH"},
 	} {
-		p := filepath.Join(resolvedRoot, "modules", tc.mod, tc.file)
-		b, err := os.ReadFile(p)
+		src, err := moduleSources(tc.mod)
 		if err != nil {
-			return fmt.Errorf("read %s: %w", p, err)
+			return err
 		}
-		src := string(b)
-		if !strings.Contains(src, "modulekit.SettingFrom(") {
-			return fmt.Errorf("%s no longer resolves its folder path per instance: two instances "+
-				"of one template would read one variable and watch the same folder, publishing "+
-				"every save twice and each seeing the other's writes as external edits", p)
-		}
-		if strings.Contains(src, "getenv("+strconv.Quote(tc.constant)+")") {
-			return fmt.Errorf("%s reads %s directly again; that constant is the *fallback*, not "+
-				"the setting", p, tc.constant)
+		if strings.Contains(src, "getenv("+strconv.Quote(tc.constant)+")") ||
+			strings.Contains(src, "Getenv("+strconv.Quote(tc.constant)+")") {
+			return fmt.Errorf("modules/%s names %s again; that constant is the fallback "+
+				"SettingFrom derives from the default id, not a setting to read", tc.mod, tc.constant)
 		}
 	}
 	return nil

@@ -6,8 +6,14 @@ publishes a `module.notepadpp.file_changed` event whenever anything in it
 changes; publish a `module.notepadpp.write_request` event and it writes the file.
 
 It has its own `go.mod` and its own `main`, and talks to Core **only** through
-the gRPC contract in `proto/module.proto`. It imports `nexuscore/proto`, gRPC
-and `fsnotify` — never `core/internal/*`.
+the gRPC contract in `proto/module.proto`. It imports `nexuscore/proto` — never
+`core/internal/*`; gRPC and `fsnotify` arrive with it.
+
+Almost none of that is in this directory. The watcher, the server lifecycle,
+the payload shapes, the path rules and the atomic write live in
+`proto/modulekit/folderkit`, shared with the Obsidian module — the two
+were one module typed twice, ~1,500 lines carried in both. What is here is a
+`folderkit.Spec`: the module id, the nouns, the settings key and the topic verb.
 
 **Windows is the target.** Notepad++ only runs natively on Windows, so unlike
 the Obsidian module this one has no Linux counterpart and none is expected:
@@ -365,7 +371,7 @@ within those 5 seconds is also suppressed. It is a change that changed nothing.
 ## Tests
 
 ```bash
-go test ./modules/notepadpp/...                          # offline unit tests
+go test ./proto/modulekit/folderkit/...                  # offline unit tests
 go build -o bin/notepadpp ./modules/notepadpp
 go run ./core/cmd/notepadppcheck -notepadpp bin/notepadpp # cross-process, offline
 ```

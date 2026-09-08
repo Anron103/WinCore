@@ -31,9 +31,9 @@ const (
 // difference between re-entering one credential and being unable to start.
 //
 // The same reasoning, and very nearly the same code, is in
-// modules/notepadpp/folder.go's writeFile: "A direct write would truncate the
-// file first, and a crash in that instant would lose it." That was written for
-// notes. The secrets file has a stronger claim to it. (Two copies is what
+// proto/modulekit/folderkit's Dir.Write, which "never writes to the target
+// path directly". That was written for the folder modules' files. The secrets
+// file has a stronger claim to it. (Two copies is what
 // KB-20 is about; they are not merged here because these two packages share no
 // dependency and inventing one to hold six lines would be the worse trade.)
 //
