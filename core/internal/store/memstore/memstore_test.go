@@ -2,6 +2,7 @@ package memstore
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -112,4 +113,73 @@ func ids(evts []eventbus.Event) []string {
 		out[i] = e.ID
 	}
 	return out
+}
+
+// BUG-14: sort.Slice is documented as not stable, and both listings ordered on
+// CreatedAt alone. tasks.go:340 already spells out why that is not enough —
+// "time.Now… resolution on Windows is coarse enough that tasks created in one
+// call share a timestamp to the last digit" — so a burst of events in one clock
+// tick made GET /api/v1/events?limit=N return a different subset on identical
+// consecutive calls, and memstore and pgstore disagreed with each other about
+// which.
+func TestEventListingIsStableWithinOneClockTick(t *testing.T) {
+	st := New()
+	at := time.Now().UTC()
+	for i := range 60 {
+		if err := st.SaveEvent(context.Background(), eventbus.Event{
+			ID: fmt.Sprintf("evt-%02d", i), Topic: "t", Source: "s", CreatedAt: at,
+		}); err != nil {
+			t.Fatalf("save: %v", err)
+		}
+	}
+
+	first, err := st.ListEvents(context.Background(), 10)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	for range 40 {
+		again, err := st.ListEvents(context.Background(), 10)
+		if err != nil {
+			t.Fatalf("list: %v", err)
+		}
+		for i := range first {
+			if again[i].ID != first[i].ID {
+				t.Fatalf("two identical calls returned different pages: %v then %v",
+					ids(first), ids(again))
+			}
+		}
+	}
+	// And the order is the one pgstore's ", id DESC" produces, so the two
+	// backends answer the same question the same way.
+	if first[0].ID != "evt-59" || first[9].ID != "evt-50" {
+		t.Errorf("page = %v, want evt-59 down to evt-50", ids(first))
+	}
+}
+
+// The same for records, which had the same gap.
+func TestRecordListingIsStableWithinOneClockTick(t *testing.T) {
+	st := New()
+	at := time.Now().UTC()
+	for i := range 60 {
+		st.mu.Lock()
+		st.records = append(st.records, store.Record{
+			ID: fmt.Sprintf("rec-%02d", i), ModuleID: "m", RecordType: "t", CreatedAt: at,
+		})
+		st.mu.Unlock()
+	}
+	first, err := st.ListRecords(context.Background(), "m", "t", 10)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	for range 40 {
+		again, _ := st.ListRecords(context.Background(), "m", "t", 10)
+		for i := range first {
+			if again[i].ID != first[i].ID {
+				t.Fatalf("two identical calls returned different pages")
+			}
+		}
+	}
+	if first[0].ID != "rec-59" {
+		t.Errorf("newest record is %q, want rec-59", first[0].ID)
+	}
 }

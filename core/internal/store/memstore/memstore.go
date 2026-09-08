@@ -111,8 +111,17 @@ func (s *Store) ListEvents(_ context.Context, limit int) ([]eventbus.Event, erro
 
 	out := make([]eventbus.Event, len(s.events))
 	copy(out, s.events)
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].CreatedAt.After(out[j].CreatedAt)
+	sort.SliceStable(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		}
+		// The id breaks the tie, descending, which is what pgstore's
+		// ", id DESC" does — so the two backends answer the same question the
+		// same way. sort.Slice is documented as not stable and CreatedAt alone
+		// is not unique: tasks.go says why a burst shares one timestamp to the
+		// last digit, and under that a "newest first" page returned the
+		// *oldest* N, in insertion order, labelled newest.
+		return out[i].ID > out[j].ID
 	})
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
@@ -168,8 +177,11 @@ func (s *Store) ListRecords(_ context.Context, moduleID, recordType string, limi
 		}
 		out = append(out, r)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].CreatedAt.After(out[j].CreatedAt)
+	sort.SliceStable(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		}
+		return out[i].ID > out[j].ID // the event listing's tiebreak, for its reason
 	})
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]

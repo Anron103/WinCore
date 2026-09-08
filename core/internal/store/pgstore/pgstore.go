@@ -124,7 +124,11 @@ func (s *Store) SaveEvent(ctx context.Context, evt eventbus.Event) error {
 // memstore's documented behavior exactly, so main.go can swap one Store
 // implementation for the other with no other code changes.
 func (s *Store) ListEvents(ctx context.Context, limit int) ([]eventbus.Event, error) {
-	query := `SELECT id, topic, source, payload, created_at FROM events ORDER BY created_at DESC`
+	// ", id DESC" is the tiebreak, not decoration: created_at alone is not
+	// unique — a burst of events in one clock tick shares a timestamp to the
+	// last digit — so a LIMIT returned an arbitrary subset, different on
+	// identical consecutive calls and different again from memstore's answer.
+	query := `SELECT id, topic, source, payload, created_at FROM events ORDER BY created_at DESC, id DESC`
 	var args []any
 	if limit > 0 {
 		query += ` LIMIT $1`
@@ -213,7 +217,7 @@ func (s *Store) ListRecords(ctx context.Context, moduleID, recordType string, li
 		query += fmt.Sprintf(" AND record_type = $%d", len(args)+1)
 		args = append(args, recordType)
 	}
-	query += ` ORDER BY created_at DESC`
+	query += ` ORDER BY created_at DESC, id DESC` // the event listing's tiebreak, same reason
 	if limit > 0 {
 		query += fmt.Sprintf(" LIMIT $%d", len(args)+1)
 		args = append(args, limit)
