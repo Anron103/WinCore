@@ -64,3 +64,10 @@ web/vite.config.js.timestamp-*
 
 # Test logs kept by scenario-test.sh for reading after a run.
 /test-logs/
+
+# A FUSE mount leaves these behind when a file is deleted while still open.
+# One was committed: a stale copy of folderkit.go whose ContentFor still
+# created a missing file on append, dot-prefixed so it never compiled and
+# never showed in a grep — a second, contradictory source of truth in the
+# directory third-party module authors read.
+.fuse_hidden*
