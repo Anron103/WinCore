@@ -42,17 +42,13 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"log/slog"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -63,11 +59,10 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
+	"nexuscore/core/cmd/internal/checkkit"
 	"nexuscore/core/internal/eventbus"
 	"nexuscore/core/internal/module"
-	"nexuscore/core/internal/module/grpcmodule"
 	"nexuscore/core/internal/secrets"
-	"nexuscore/core/internal/store/memstore"
 	modulev1 "nexuscore/proto/gen/go/modulev1"
 )
 
@@ -137,7 +132,7 @@ func run(bin string) error {
 // process is up would make a health poll worthless, which is the whole point of
 // the RPC.
 func checkHealthBeforeStart(bin string) error {
-	addr, err := freeAddr()
+	addr, err := checkkit.FreeAddr()
 	if err != nil {
 		return fmt.Errorf("pick module address: %w", err)
 	}
@@ -158,7 +153,7 @@ func checkHealthBeforeStart(bin string) error {
 		_, _ = cmd.Process.Wait()
 	}()
 
-	healthy, err := healthAt(addr, 15*time.Second)
+	healthy, err := checkkit.HealthAt(addr, 15*time.Second)
 	if err != nil {
 		return fmt.Errorf("HealthCheck: %w", err)
 	}
@@ -219,12 +214,12 @@ func checkOneBadConfig(bin, vaultPath, want string) error {
 	if err != nil {
 		return err
 	}
-	defer h.close()
+	defer h.Close()
 
-	if err := h.mgr.StartAll(context.Background()); err == nil {
+	if err := h.Manager.StartAll(context.Background()); err == nil {
 		return errors.New("StartAll succeeded; it should have failed")
 	}
-	info, ok := h.moduleInfo()
+	info, ok := h.ModuleInfo()
 	if !ok {
 		return errors.New("module is not registered with the Manager")
 	}
@@ -238,7 +233,7 @@ func checkOneBadConfig(bin, vaultPath, want string) error {
 		return err
 	}
 	// And Stop after a failed Start is a no-op, not a second failure.
-	if err := h.mgr.StopAll(context.Background()); err != nil {
+	if err := h.Manager.StopAll(context.Background()); err != nil {
 		return fmt.Errorf("StopAll after a failed Start: %w", err)
 	}
 	return nil
@@ -264,9 +259,9 @@ func checkRoundTrip(bin string) error {
 	if err != nil {
 		return err
 	}
-	defer h.close()
+	defer h.Close()
 
-	if err := h.mgr.StartAll(context.Background()); err != nil {
+	if err := h.Manager.StartAll(context.Background()); err != nil {
 		return fmt.Errorf("StartAll with a configured vault: %w", err)
 	}
 	if healthy, err := h.health(); err != nil {
@@ -275,8 +270,8 @@ func checkRoundTrip(bin string) error {
 		return errors.New("HealthCheck reports unhealthy while watching a vault that exists")
 	}
 
-	sub := h.bus.Subscribe(topicNoteChanged)
-	defer h.bus.Unsubscribe(sub)
+	sub := h.Bus.Subscribe(topicNoteChanged)
+	defer h.Bus.Unsubscribe(sub)
 
 	// 1. A change made by anything else — which is the whole outbound half.
 	//    Obsidian is not running here; it does not need to be, because a vault
@@ -389,12 +384,12 @@ func checkRoundTrip(bin string) error {
 	// the process and kills it if it has not gone. A module whose Stop does not
 	// return hangs here, which is the failure this asserts against — the same
 	// way discordcheck, telegramcheck and aicheck assert it.
-	if err := h.mgr.StopAll(context.Background()); err != nil {
+	if err := h.Manager.StopAll(context.Background()); err != nil {
 		return fmt.Errorf("StopAll: %w", err)
 	}
 	// And it never asked Core for a secret: a vault path is configuration, not
 	// a credential, and this module is the first with no credential at all.
-	if n := h.secrets.reads(); n != 0 {
+	if n := h.counting.reads(); n != 0 {
 		return fmt.Errorf("the module read %d secret(s); it has no credential and must read none", n)
 	}
 	fmt.Println("clean-stop:  Stop left no module process behind, and no secret was ever read")
@@ -466,83 +461,24 @@ func decodeChange(evt eventbus.Event) (noteChanged, error) {
 
 // harness is Core's real infrastructure plus one registered Obsidian module.
 type harness struct {
-	bus     *eventbus.Bus
-	store   *memstore.Store
-	secrets *countingSecrets
-	mgr     *module.Manager
-	addr    string
-	tmpDir  string
+	*checkkit.Core
+
+	// counting is the same store Core.Secrets holds, typed so this harness can
+	// read the tally: the assertion is that this module performs no reads at
+	// all.
+	counting *countingSecrets
 }
 
 func newHarness(bin string) (*harness, error) {
-	tmpDir, err := os.MkdirTemp("", "obsidiancheck")
+	var counting *countingSecrets
+	core, err := checkkit.NewCore(bin, moduleID, func(s secrets.Store) secrets.Store {
+		counting = &countingSecrets{Store: s}
+		return counting
+	})
 	if err != nil {
-		return nil, fmt.Errorf("temp dir: %w", err)
-	}
-
-	// A real Core secrets backend, forced to the file store so this needs no
-	// OS keyring — the same choice a headless server makes. This module reads
-	// nothing from it, which is itself asserted at the end of checkRoundTrip;
-	// it is here because Core's Deps has one and the harness stands up Core as
-	// it really is.
-	key := make([]byte, 32)
-	if _, err := rand.Read(key); err != nil {
-		os.RemoveAll(tmpDir)
 		return nil, err
 	}
-	os.Setenv(secrets.EnvSecretsKey, base64.StdEncoding.EncodeToString(key))
-	secretStore, err := secrets.New(context.Background(), secrets.Config{
-		ForceFile: true,
-		FilePath:  filepath.Join(tmpDir, "secrets.enc"),
-	})
-	if err != nil {
-		os.RemoveAll(tmpDir)
-		return nil, fmt.Errorf("secrets backend: %w", err)
-	}
-	counting := &countingSecrets{Store: secretStore}
-
-	bus := eventbus.New(0)
-	st := memstore.New()
-	mgr := module.NewManager(module.Deps{
-		Bus:     bus,
-		Store:   st,
-		Secrets: counting,
-		// Quiet: a failed Start is an expected outcome here, and the module's
-		// own stderr would otherwise be interleaved with results.
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
-
-	addr, err := freeAddr()
-	if err != nil {
-		os.RemoveAll(tmpDir)
-		return nil, fmt.Errorf("pick module address: %w", err)
-	}
-	proxy := grpcmodule.New(grpcmodule.Config{
-		Name:        moduleID,
-		ModuleAddr:  addr,
-		Command:     []string{bin, "module", "obsidian"},
-		DialTimeout: 30 * time.Second,
-	})
-	if err := mgr.Register(proxy); err != nil {
-		os.RemoveAll(tmpDir)
-		return nil, fmt.Errorf("register: %w", err)
-	}
-
-	return &harness{bus: bus, store: st, secrets: counting, mgr: mgr, addr: addr, tmpDir: tmpDir}, nil
-}
-
-func (h *harness) close() {
-	_ = h.mgr.StopAll(context.Background())
-	os.RemoveAll(h.tmpDir)
-}
-
-func (h *harness) moduleInfo() (module.Info, bool) {
-	for _, info := range h.mgr.List() {
-		if info.Name == moduleID {
-			return info, true
-		}
-	}
-	return module.Info{}, false
+	return &harness{Core: core, counting: counting}, nil
 }
 
 // publishWriteRequest drives the module the way any other part of the system
@@ -550,7 +486,7 @@ func (h *harness) moduleInfo() (module.Info, bool) {
 // subscription.
 func (h *harness) publishWriteRequest(path, content string) {
 	payload, _ := json.Marshal(map[string]string{"path": path, "content": content})
-	h.bus.Publish(context.Background(), eventbus.Event{
+	h.Bus.Publish(context.Background(), eventbus.Event{
 		ID:        fmt.Sprintf("obsidiancheck-write-%d", time.Now().UnixNano()),
 		Topic:     topicWriteRequest,
 		Source:    "obsidiancheck",
@@ -603,7 +539,7 @@ func (h *harness) requestWriteAndAwaitFile(path, content, target string) error {
 // Core's PublishEvent does both, and a consumer that reads GET /api/v1/events
 // has to find it there.
 func (h *harness) eventInStore(id string) error {
-	events, err := h.store.ListEvents(context.Background(), 0)
+	events, err := h.Store.ListEvents(context.Background(), 0)
 	if err != nil {
 		return fmt.Errorf("list stored events: %w", err)
 	}
@@ -618,11 +554,11 @@ func (h *harness) eventInStore(id string) error {
 // coreStillWorks confirms a module's failure left Core itself intact: the bus
 // still delivers and the store still records.
 func (h *harness) coreStillWorks() error {
-	sub := h.bus.Subscribe("check.*")
-	defer h.bus.Unsubscribe(sub)
+	sub := h.Bus.Subscribe("check.*")
+	defer h.Bus.Unsubscribe(sub)
 
 	evt := eventbus.Event{ID: "check-1", Topic: "check.alive", Source: "obsidiancheck", CreatedAt: time.Now().UTC()}
-	h.bus.Publish(context.Background(), evt)
+	h.Bus.Publish(context.Background(), evt)
 	select {
 	case got := <-sub.C():
 		if got.ID != evt.ID {
@@ -636,7 +572,7 @@ func (h *harness) coreStillWorks() error {
 
 // health calls the module's own ModuleService.HealthCheck directly, which is the
 // RPC Core exposes no other way to reach from here.
-func (h *harness) health() (bool, error) { return healthAt(h.addr, 5*time.Second) }
+func (h *harness) health() (bool, error) { return checkkit.HealthAt(h.Addr, 5*time.Second) }
 
 // countingSecrets is Core's real secrets store with a tally of reads, so the
 // claim that this module needs no credential is checked rather than asserted.
@@ -651,42 +587,6 @@ func (c *countingSecrets) Get(ctx context.Context, key string) (string, error) {
 }
 
 func (c *countingSecrets) reads() int { return int(c.gets.Load()) }
-
-// healthAt asks a module at addr whether it is healthy, retrying until timeout
-// so it can also be used on a module process that is still coming up.
-func healthAt(addr string, timeout time.Duration) (bool, error) {
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		return false, err
-	}
-	defer conn.Close()
-
-	client := modulev1.NewModuleServiceClient(conn)
-	deadline := time.Now().Add(timeout)
-	for {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		resp, err := client.HealthCheck(ctx, &modulev1.HealthCheckRequest{})
-		cancel()
-		if err == nil {
-			return resp.GetHealthy(), nil
-		}
-		if time.Now().After(deadline) {
-			return false, err
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-}
-
-// freeAddr returns a currently-free 127.0.0.1 address for the module to listen
-// on. Small TOCTOU window, fine for a local proof harness.
-func freeAddr() (string, error) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return "", err
-	}
-	defer l.Close()
-	return l.Addr().String(), nil
-}
 
 // noTempFilesUnder fails if an atomic write left its scratch file behind. One
 // that survived would show up in the vault as a file, and would be synced to

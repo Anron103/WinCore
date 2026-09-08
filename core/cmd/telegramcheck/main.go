@@ -30,29 +30,22 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"log/slog"
-	"net"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
+	"nexuscore/core/cmd/internal/checkkit"
 	"nexuscore/core/internal/eventbus"
 	"nexuscore/core/internal/module"
-	"nexuscore/core/internal/module/grpcmodule"
-	"nexuscore/core/internal/secrets"
-	"nexuscore/core/internal/store/memstore"
 	modulev1 "nexuscore/proto/gen/go/modulev1"
 )
 
@@ -112,7 +105,7 @@ func run(bin string) error {
 // is up would make a health poll worthless, which is the whole point of the
 // RPC.
 func checkHealthBeforeStart(bin string) error {
-	addr, err := freeAddr()
+	addr, err := checkkit.FreeAddr()
 	if err != nil {
 		return fmt.Errorf("pick module address: %w", err)
 	}
@@ -133,7 +126,7 @@ func checkHealthBeforeStart(bin string) error {
 		_, _ = cmd.Process.Wait()
 	}()
 
-	healthy, err := healthAt(addr, 15*time.Second)
+	healthy, err := checkkit.HealthAt(addr, 15*time.Second)
 	if err != nil {
 		return fmt.Errorf("HealthCheck: %w", err)
 	}
@@ -165,16 +158,16 @@ func checkMissingToken(bin string) error {
 	if err != nil {
 		return err
 	}
-	defer h.close()
+	defer h.Close()
 
-	if err := h.mgr.StartAll(context.Background()); err == nil {
+	if err := h.Manager.StartAll(context.Background()); err == nil {
 		return errors.New("StartAll succeeded with no bot token stored; it should have failed")
 	}
 
 	// Manager isolated it: the module is failed — with the module's own message
 	// kept, so an operator is told which secret to set — and Core itself is
 	// fine.
-	info, ok := h.moduleInfo()
+	info, ok := h.ModuleInfo()
 	if !ok {
 		return errors.New("module is not registered with the Manager")
 	}
@@ -190,7 +183,7 @@ func checkMissingToken(bin string) error {
 	fmt.Printf("no-token:    Start failed cleanly, module status=%s\n", info.Status)
 
 	// And Stop after a failed Start is a no-op, not a second failure.
-	if err := h.mgr.StopAll(context.Background()); err != nil {
+	if err := h.Manager.StopAll(context.Background()); err != nil {
 		return fmt.Errorf("StopAll after a failed Start: %w", err)
 	}
 	return nil
@@ -205,18 +198,18 @@ func checkTokenComesFromCore(bin string) error {
 	if err != nil {
 		return err
 	}
-	defer h.close()
+	defer h.Close()
 
-	if err := h.secrets.Set(context.Background(), secretBotToken, dummyToken); err != nil {
+	if err := h.Secrets.Set(context.Background(), secretBotToken, dummyToken); err != nil {
 		return fmt.Errorf("store the test token: %w", err)
 	}
 
-	if err := h.mgr.StartAll(context.Background()); err == nil {
+	if err := h.Manager.StartAll(context.Background()); err == nil {
 		// Astonishing, but it would mean the dummy token authenticated.
-		_ = h.mgr.StopAll(context.Background())
+		_ = h.Manager.StopAll(context.Background())
 		return errors.New("StartAll succeeded with an invalid bot token")
 	}
-	info, ok := h.moduleInfo()
+	info, ok := h.ModuleInfo()
 	if !ok {
 		return errors.New("module is not registered with the Manager")
 	}
@@ -233,7 +226,7 @@ func checkTokenComesFromCore(bin string) error {
 	}
 	fmt.Printf("bogus-token: read %s from Core, then failed at Telegram without leaking it\n", secretBotToken)
 
-	return h.mgr.StopAll(context.Background())
+	return h.Manager.StopAll(context.Background())
 }
 
 // checkLive runs the real thing, and only when asked: a live polling
@@ -250,15 +243,15 @@ func checkLive(bin string) error {
 	if err != nil {
 		return err
 	}
-	defer h.close()
+	defer h.Close()
 
-	if err := h.secrets.Set(context.Background(), secretBotToken, token); err != nil {
+	if err := h.Secrets.Set(context.Background(), secretBotToken, token); err != nil {
 		return fmt.Errorf("store the live token: %w", err)
 	}
-	if err := h.mgr.StartAll(context.Background()); err != nil {
-		return fmt.Errorf("StartAll with a live token: %w", h.startFailure(err))
+	if err := h.Manager.StartAll(context.Background()); err != nil {
+		return fmt.Errorf("StartAll with a live token: %w", h.StartFailure(err))
 	}
-	defer func() { _ = h.mgr.StopAll(context.Background()) }()
+	defer func() { _ = h.Manager.StopAll(context.Background()) }()
 
 	healthy, err := h.health()
 	if err != nil {
@@ -286,7 +279,7 @@ func checkLive(bin string) error {
 	if err != nil {
 		return err
 	}
-	h.bus.Publish(context.Background(), eventbus.Event{
+	h.Bus.Publish(context.Background(), eventbus.Event{
 		ID:        "telegramcheck-send",
 		Topic:     topicSend,
 		Source:    "telegramcheck",
@@ -311,102 +304,25 @@ func checkLive(bin string) error {
 
 // harness is Core's real infrastructure plus one registered Telegram module.
 type harness struct {
-	bus     *eventbus.Bus
-	store   *memstore.Store
-	secrets secrets.Store
-	mgr     *module.Manager
-	addr    string
-	tmpDir  string
+	*checkkit.Core
 }
 
 func newHarness(bin string) (*harness, error) {
-	tmpDir, err := os.MkdirTemp("", "telegramcheck")
+	core, err := checkkit.NewCore(bin, moduleID, nil)
 	if err != nil {
-		return nil, fmt.Errorf("temp dir: %w", err)
-	}
-
-	// A real Core secrets backend, forced to the file store so this needs no
-	// OS keyring — the same choice a headless server makes.
-	key := make([]byte, 32)
-	if _, err := rand.Read(key); err != nil {
-		os.RemoveAll(tmpDir)
 		return nil, err
 	}
-	os.Setenv(secrets.EnvSecretsKey, base64.StdEncoding.EncodeToString(key))
-	secretStore, err := secrets.New(context.Background(), secrets.Config{
-		ForceFile: true,
-		FilePath:  filepath.Join(tmpDir, "secrets.enc"),
-	})
-	if err != nil {
-		os.RemoveAll(tmpDir)
-		return nil, fmt.Errorf("secrets backend: %w", err)
-	}
-
-	bus := eventbus.New(0)
-	st := memstore.New()
-	mgr := module.NewManager(module.Deps{
-		Bus:     bus,
-		Store:   st,
-		Secrets: secretStore,
-		// Quiet: a failed Start is an expected outcome here, and the module's
-		// own stderr would otherwise be interleaved with results.
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
-
-	addr, err := freeAddr()
-	if err != nil {
-		os.RemoveAll(tmpDir)
-		return nil, fmt.Errorf("pick module address: %w", err)
-	}
-	proxy := grpcmodule.New(grpcmodule.Config{
-		Name:        moduleID,
-		ModuleAddr:  addr,
-		Command:     []string{bin, "module", "telegram"},
-		DialTimeout: 30 * time.Second,
-	})
-	if err := mgr.Register(proxy); err != nil {
-		os.RemoveAll(tmpDir)
-		return nil, fmt.Errorf("register: %w", err)
-	}
-
-	return &harness{bus: bus, store: st, secrets: secretStore, mgr: mgr, addr: addr, tmpDir: tmpDir}, nil
-}
-
-func (h *harness) close() {
-	_ = h.mgr.StopAll(context.Background())
-	os.RemoveAll(h.tmpDir)
-}
-
-func (h *harness) moduleInfo() (module.Info, bool) {
-	for _, info := range h.mgr.List() {
-		if info.Name == moduleID {
-			return info, true
-		}
-	}
-	return module.Info{}, false
-}
-
-// startFailure replaces Manager.StartAll's error with the module's own.
-// StartAll reports only which modules failed, which is right for Core — it
-// starts the rest and logs each error — and useless as a harness's entire
-// output. The Manager records the real reason against the module; this reads
-// it back. See the same function in discordcheck.
-func (h *harness) startFailure(err error) error {
-	info, ok := h.moduleInfo()
-	if !ok || info.Error == "" {
-		return err
-	}
-	return fmt.Errorf("%w — the module reported: %s", err, info.Error)
+	return &harness{Core: core}, nil
 }
 
 // coreStillWorks confirms a module's Start failure left Core itself intact: the
 // bus still delivers and the store still records.
 func (h *harness) coreStillWorks() error {
-	sub := h.bus.Subscribe("check.*")
-	defer h.bus.Unsubscribe(sub)
+	sub := h.Bus.Subscribe("check.*")
+	defer h.Bus.Unsubscribe(sub)
 
 	evt := eventbus.Event{ID: "check-1", Topic: "check.alive", Source: "telegramcheck", CreatedAt: time.Now().UTC()}
-	h.bus.Publish(context.Background(), evt)
+	h.Bus.Publish(context.Background(), evt)
 	select {
 	case got := <-sub.C():
 		if got.ID != evt.ID {
@@ -420,40 +336,4 @@ func (h *harness) coreStillWorks() error {
 
 // health calls the module's own ModuleService.HealthCheck directly, which is the
 // RPC Core exposes no other way to reach from here.
-func (h *harness) health() (bool, error) { return healthAt(h.addr, 5*time.Second) }
-
-// healthAt asks a module at addr whether it is healthy, retrying until timeout
-// so it can also be used on a module process that is still coming up.
-func healthAt(addr string, timeout time.Duration) (bool, error) {
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		return false, err
-	}
-	defer conn.Close()
-
-	client := modulev1.NewModuleServiceClient(conn)
-	deadline := time.Now().Add(timeout)
-	for {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		resp, err := client.HealthCheck(ctx, &modulev1.HealthCheckRequest{})
-		cancel()
-		if err == nil {
-			return resp.GetHealthy(), nil
-		}
-		if time.Now().After(deadline) {
-			return false, err
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-}
-
-// freeAddr returns a currently-free 127.0.0.1 address for the module to listen
-// on. Small TOCTOU window, fine for a local proof harness.
-func freeAddr() (string, error) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return "", err
-	}
-	defer l.Close()
-	return l.Addr().String(), nil
-}
+func (h *harness) health() (bool, error) { return checkkit.HealthAt(h.Addr, 5*time.Second) }

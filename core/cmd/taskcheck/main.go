@@ -59,6 +59,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
+	"nexuscore/core/cmd/internal/checkkit"
 	"nexuscore/core/internal/eventbus"
 	"nexuscore/core/internal/module"
 	"nexuscore/core/internal/module/grpcmodule"
@@ -451,12 +452,12 @@ func newHarness(moduleIDs ...string) (*harness, error) {
 	})
 
 	for _, id := range moduleIDs {
-		coreAddr, err := freeAddr()
+		coreAddr, err := checkkit.FreeAddr()
 		if err != nil {
 			h.close()
 			return nil, fmt.Errorf("pick core address: %w", err)
 		}
-		moduleAddr, err := freeAddr()
+		moduleAddr, err := checkkit.FreeAddr()
 		if err != nil {
 			h.close()
 			return nil, fmt.Errorf("pick module address: %w", err)
@@ -566,19 +567,6 @@ func serveFakeModule(addr string) (*fakeModule, error) {
 	modulev1.RegisterModuleServiceServer(srv, mod)
 	go func() { _ = srv.Serve(lis) }()
 	return mod, nil
-}
-
-// freeAddr returns a currently-free 127.0.0.1 address. There is a small window
-// between closing this listener and the real one opening, which is acceptable
-// for a loopback port in a test harness — the same caveat main.go's
-// freeLoopbackAddr carries. docs/KNOWN_BUGS.md KB-20 wants this written once.
-func freeAddr() (string, error) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return "", err
-	}
-	defer l.Close()
-	return l.Addr().String(), nil
 }
 
 // quiet keeps the Manager's and the Proxy's logging out of the check output;

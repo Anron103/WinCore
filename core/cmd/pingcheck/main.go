@@ -16,10 +16,10 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
-	"net"
 	"os"
 	"time"
 
+	"nexuscore/core/cmd/internal/checkkit"
 	"nexuscore/core/internal/eventbus"
 	"nexuscore/core/internal/module"
 	"nexuscore/core/internal/module/grpcmodule"
@@ -61,7 +61,7 @@ func run(pingBin string) error {
 	defer bus.Unsubscribe(sub)
 
 	// Register the out-of-process ping module exactly like any module.
-	moduleAddr, err := freeAddr()
+	moduleAddr, err := checkkit.FreeAddr()
 	if err != nil {
 		return fmt.Errorf("pick module address: %w", err)
 	}
@@ -137,15 +137,4 @@ func checkEvent(e eventbus.Event) error {
 		return errors.New("created_at is zero; Core should assign one")
 	}
 	return nil
-}
-
-// freeAddr returns a currently-free 127.0.0.1 address for the module to listen
-// on. Small TOCTOU window, fine for a local proof harness.
-func freeAddr() (string, error) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return "", err
-	}
-	defer l.Close()
-	return l.Addr().String(), nil
 }
