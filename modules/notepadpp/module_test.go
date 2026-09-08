@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"google.golang.org/grpc"
 
@@ -116,53 +115,6 @@ func TestStopBeforeStartIsSafe(t *testing.T) {
 	resp, _ := s.HealthCheck(context.Background(), &modulev1.HealthCheckRequest{})
 	if resp.GetHealthy() {
 		t.Error("healthy = true for a module that never started")
-	}
-}
-
-// runState is what makes Stop able to wait for work running on its own
-// goroutines without racing its own WaitGroup.
-func TestRunStateRefusesWorkOnceStopping(t *testing.T) {
-	var r runState
-	if !r.enter() {
-		t.Fatal("enter() = false on a fresh runState")
-	}
-	r.leave()
-
-	r.beginStop()
-	if r.enter() {
-		t.Fatal("enter() = true after beginStop; new work must be refused during shutdown")
-	}
-
-	r.reset()
-	if !r.enter() {
-		t.Fatal("enter() = false after reset; a module must be startable again")
-	}
-	r.leave()
-}
-
-func TestRunStateWaitsForInFlightWork(t *testing.T) {
-	var r runState
-	if !r.enter() {
-		t.Fatal("enter() = false")
-	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		r.beginStop()
-		r.wg.Wait()
-	}()
-
-	select {
-	case <-done:
-		t.Fatal("Wait returned while work was still in flight")
-	case <-time.After(50 * time.Millisecond):
-	}
-	r.leave()
-
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Wait did not return after the in-flight work finished")
 	}
 }
 

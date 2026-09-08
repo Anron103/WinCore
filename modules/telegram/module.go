@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -85,7 +84,7 @@ type server struct {
 	conn   *grpc.ClientConn
 	bot    *bot.Bot
 	cancel context.CancelFunc
-	run    runState
+	run    modulekit.RunState
 
 	// polling and reachable are the two halves of "is polling currently
 	// active", which is what HealthCheck reports: the poll loop is running,
@@ -98,42 +97,6 @@ type server struct {
 
 func newServer(coreAddr string) *server {
 	return &server{coreAddr: coreAddr, throttle: newThrottle(perChatInterval)}
-}
-
-// runState tracks the in-flight work Stop has to wait for. Inbound handlers
-// run on the bot library's own goroutines, so a plain WaitGroup would race
-// with Stop's Wait; enter reports false once stopping has begun, which both
-// prevents the Add-after-Wait race and stops new work from starting during
-// shutdown.
-type runState struct {
-	mu       sync.Mutex
-	stopping bool
-	wg       sync.WaitGroup
-}
-
-func (r *runState) enter() bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.stopping {
-		return false
-	}
-	r.wg.Add(1)
-	return true
-}
-
-func (r *runState) leave() { r.wg.Done() }
-
-func (r *runState) beginStop() {
-	r.mu.Lock()
-	r.stopping = true
-	r.mu.Unlock()
-}
-
-// reset re-arms the state for another Start after a Stop.
-func (r *runState) reset() {
-	r.mu.Lock()
-	r.stopping = false
-	r.mu.Unlock()
 }
 
 // Start brings the module up: read the bot token from Core, connect to
@@ -152,7 +115,7 @@ func (s *server) Start(ctx context.Context, _ *modulev1.StartRequest) (_ *module
 	if s.bot != nil {
 		return nil, errors.New("telegram: already started")
 	}
-	s.run.reset()
+	s.run.Reset()
 
 	defer func() {
 		if err != nil {
@@ -169,7 +132,7 @@ func (s *server) Start(ctx context.Context, _ *modulev1.StartRequest) (_ *module
 	core := modulev1.NewCoreServiceClient(conn)
 
 	// 2. The bot token, over the contract, scoped to this module's namespace.
-	token, err := s.botToken(ctx, core)
+	token, err := modulekit.Secret(ctx, core, "telegram", secretBotToken, "the bot token")
 	if err != nil {
 		return nil, err
 	}
@@ -189,7 +152,7 @@ func (s *server) Start(ctx context.Context, _ *modulev1.StartRequest) (_ *module
 		// bot.New calls getMe, so this covers both an invalid token and an
 		// unreachable Telegram. It is returned, not retried.
 		return nil, fmt.Errorf("telegram: connect (is the bot token valid and api.telegram.org reachable?): %w",
-			scrub(err, token))
+			modulekit.Scrub(err, token))
 	}
 	s.bot = b
 
@@ -200,18 +163,18 @@ func (s *server) Start(ctx context.Context, _ *modulev1.StartRequest) (_ *module
 	if err != nil {
 		return nil, fmt.Errorf("telegram: subscribe %s: %w", topicSendRequest, err)
 	}
-	if !s.run.enter() {
+	if !s.run.Enter() {
 		return nil, errors.New("telegram: stopping")
 	}
 	go func() {
-		defer s.run.leave()
+		defer s.run.Leave()
 		s.watchSendRequests(runCtx, stream, b)
 	}()
 
 	// 5. The inbound half: the poll loop. bot.Start blocks until runCtx is
 	//    cancelled, which is exactly what Stop does, so this goroutine is also
 	//    the thing Stop waits for to know polling has ended.
-	if !s.run.enter() {
+	if !s.run.Enter() {
 		return nil, errors.New("telegram: stopping")
 	}
 	// getMe just succeeded, so Telegram is reachable as of now; the poll
@@ -219,7 +182,7 @@ func (s *server) Start(ctx context.Context, _ *modulev1.StartRequest) (_ *module
 	s.reachable.Store(true)
 	s.polling.Store(true)
 	go func() {
-		defer s.run.leave()
+		defer s.run.Leave()
 		defer s.polling.Store(false)
 		b.Start(runCtx)
 	}()
@@ -249,24 +212,9 @@ func (s *server) botOptions(core modulev1.CoreServiceClient, token string) []bot
 		// request URL carries the token in its path — so this module supplies
 		// its own, which scrubs first.
 		bot.WithErrorsHandler(func(err error) {
-			log.Printf("telegram: %v", scrub(err, token))
+			log.Printf("telegram: %v", modulekit.Scrub(err, token))
 		}),
 	}
-}
-
-// botToken reads the bot token from Core. A missing token is a plain,
-// expected misconfiguration, reported as such — and neither branch can leak
-// the value, since only the key name is ever formatted into the error.
-func (s *server) botToken(ctx context.Context, core modulev1.CoreServiceClient) (string, error) {
-	resp, err := core.GetSecret(ctx, &modulev1.GetSecretRequest{Key: secretBotToken})
-	if err != nil {
-		return "", fmt.Errorf("telegram: get secret %q: %w", secretBotToken, err)
-	}
-	if !resp.GetFound() || resp.GetValue() == "" {
-		return "", fmt.Errorf("telegram: secret %q is not set; store the bot token in Core "+
-			"(PUT /api/v1/secrets/%s) before starting this module", secretBotToken, secretBotToken)
-	}
-	return resp.GetValue(), nil
 }
 
 // onUpdate publishes one inbound Telegram message onto Core's bus. It runs on
@@ -284,10 +232,10 @@ func (s *server) onUpdate(b *bot.Bot, update *models.Update, core modulev1.CoreS
 	if b != nil && msg.From != nil && msg.From.ID == b.ID() {
 		return
 	}
-	if !s.run.enter() {
+	if !s.run.Enter() {
 		return
 	}
-	defer s.run.leave()
+	defer s.run.Leave()
 
 	payload, err := json.Marshal(newMessageReceived(msg))
 	if err != nil {
@@ -369,14 +317,14 @@ func (s *server) watchSendRequests(ctx context.Context, stream modulev1.CoreServ
 		case <-ctx.Done():
 			return // Stop is running.
 		}
-		if !s.run.enter() {
+		if !s.run.Enter() {
 			<-slots
 			return
 		}
 		wg.Add(1)
 		go func(req sendRequest, delay time.Duration) {
 			defer wg.Done()
-			defer s.run.leave()
+			defer s.run.Leave()
 			defer func() { <-slots }()
 
 			if err := s.throttle.waitFor(ctx, delay); err != nil {
@@ -407,7 +355,7 @@ func (s *server) Stop(ctx context.Context, _ *modulev1.StopRequest) (*modulev1.S
 // twice. Caller holds s.mu.
 func (s *server) teardownLocked(context.Context) {
 	// Refuse new work first, so nothing can be added while we drain.
-	s.run.beginStop()
+	s.run.BeginStop()
 
 	// Cancelling the run context is the whole of shutting the bot down: it
 	// aborts the in-flight getUpdates request, ends the poll loop and the
@@ -423,7 +371,7 @@ func (s *server) teardownLocked(context.Context) {
 
 	// Only now wait: handlers already in flight are still publishing, and
 	// they need the Core connection to still be open to finish.
-	s.run.wg.Wait()
+	s.run.Wait()
 
 	if s.conn != nil {
 		_ = s.conn.Close()
@@ -437,19 +385,4 @@ func (s *server) teardownLocked(context.Context) {
 // alive.
 func (s *server) HealthCheck(context.Context, *modulev1.HealthCheckRequest) (*modulev1.HealthCheckResponse, error) {
 	return &modulev1.HealthCheckResponse{Healthy: s.polling.Load() && s.reachable.Load()}, nil
-}
-
-// scrub removes the bot token from an error's text. The bot library redacts
-// the token from the request URLs it reports, but the constraint is that the
-// token never appears in a log line or an error message, and the only way to
-// guarantee that for an error built elsewhere is to check.
-func scrub(err error, token string) error {
-	if err == nil || token == "" {
-		return err
-	}
-	msg := err.Error()
-	if !strings.Contains(msg, token) {
-		return err
-	}
-	return errors.New(strings.ReplaceAll(msg, token, "<redacted>"))
 }

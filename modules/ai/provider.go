@@ -246,7 +246,7 @@ func (c *httpCompleter) Complete(ctx context.Context, req completion) (string, e
 		// not a secret — but scrub anyway: the constraint is that the key
 		// cannot appear in an error, and an error built elsewhere is exactly
 		// the case that cannot be reasoned about locally.
-		return "", scrub(err, c.apiKey)
+		return "", modulekit.Scrub(err, c.apiKey)
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBody))
@@ -259,13 +259,13 @@ func (c *httpCompleter) Complete(ctx context.Context, req completion) (string, e
 
 	var decoded chatResponse
 	if err := json.NewDecoder(resp.Body).Decode(&decoded); err != nil {
-		return "", fmt.Errorf("decode response: %w", scrub(err, c.apiKey))
+		return "", fmt.Errorf("decode response: %w", modulekit.Scrub(err, c.apiKey))
 	}
 	// Some providers answer 200 with an error object rather than a status code.
 	if decoded.Error != nil && decoded.Error.Message != "" {
 		return "", &providerError{
 			StatusCode: resp.StatusCode,
-			Message:    truncate(scrubString(decoded.Error.Message, c.apiKey), maxErrorBody),
+			Message:    truncate(modulekit.ScrubString(decoded.Error.Message, c.apiKey), maxErrorBody),
 		}
 	}
 	if len(decoded.Choices) == 0 {
@@ -295,9 +295,9 @@ func errorMessage(body io.Reader, apiKey string) string {
 	}
 	var decoded chatResponse
 	if err := json.Unmarshal(raw, &decoded); err == nil && decoded.Error != nil && decoded.Error.Message != "" {
-		return truncate(scrubString(decoded.Error.Message, apiKey), maxErrorBody)
+		return truncate(modulekit.ScrubString(decoded.Error.Message, apiKey), maxErrorBody)
 	}
-	return truncate(scrubString(strings.TrimSpace(string(raw)), apiKey), maxErrorBody)
+	return truncate(modulekit.ScrubString(strings.TrimSpace(string(raw)), apiKey), maxErrorBody)
 }
 
 // truncate bounds a foreign string, marking that it was cut so a reader does

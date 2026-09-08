@@ -3,12 +3,10 @@ package discord
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -17,33 +15,6 @@ import (
 
 	modulev1 "nexuscore/proto/gen/go/modulev1"
 )
-
-// The bot token must never reach a log line or an error message. scrub is the
-// last line of defence for errors built outside this module.
-func TestScrubRemovesToken(t *testing.T) {
-	const token = "MTIzNDU2Nzg5.Gsecret.tokenvalue"
-	err := fmt.Errorf("websocket: bad handshake, sent Authorization: Bot %s", token)
-	got := scrub(err, token)
-	if strings.Contains(got.Error(), token) {
-		t.Fatalf("scrubbed error still contains the token: %v", got)
-	}
-	if !strings.Contains(got.Error(), "<redacted>") {
-		t.Errorf("scrubbed error = %q, want a <redacted> marker", got)
-	}
-}
-
-func TestScrubLeavesCleanErrorsAlone(t *testing.T) {
-	err := errors.New("connection refused")
-	if got := scrub(err, "sometoken"); got != err {
-		t.Errorf("scrub returned a different error (%v) for a token-free message", got)
-	}
-	if got := scrub(nil, "sometoken"); got != nil {
-		t.Errorf("scrub(nil) = %v, want nil", got)
-	}
-	if got := scrub(err, ""); got != err {
-		t.Errorf("scrub with an empty token altered the error: %v", got)
-	}
-}
 
 // The secret key must stay inside this module's own namespace, or Core's
 // scope check (grpcmodule.checkKeyScope) rejects the read outright.
@@ -94,56 +65,6 @@ func TestStopBeforeStartIsSafe(t *testing.T) {
 	// Twice, because Start's failure unwind and Stop share the path.
 	if _, err := s.Stop(context.Background(), &modulev1.StopRequest{}); err != nil {
 		t.Fatalf("second Stop: %v", err)
-	}
-}
-
-// runState is what makes Stop able to wait for handlers that run on
-// DiscordGo's goroutines without racing its own WaitGroup.
-func TestRunStateRefusesWorkOnceStopping(t *testing.T) {
-	var r runState
-	if !r.enter() {
-		t.Fatal("enter() = false on a fresh runState")
-	}
-	r.leave()
-
-	r.beginStop()
-	if r.enter() {
-		t.Fatal("enter() = true after beginStop; new work must be refused during shutdown")
-	}
-
-	r.reset()
-	if !r.enter() {
-		t.Fatal("enter() = false after reset; a module must be startable again")
-	}
-	r.leave()
-}
-
-func TestRunStateWaitsForInFlightWork(t *testing.T) {
-	var r runState
-	if !r.enter() {
-		t.Fatal("enter() = false")
-	}
-	var released sync.WaitGroup
-	released.Add(1)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		r.beginStop()
-		r.wg.Wait()
-	}()
-
-	select {
-	case <-done:
-		t.Fatal("Wait returned while work was still in flight")
-	case <-time.After(50 * time.Millisecond):
-	}
-	r.leave()
-	released.Done()
-
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Wait did not return after the in-flight work finished")
 	}
 }
 

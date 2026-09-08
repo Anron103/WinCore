@@ -3,11 +3,11 @@ package telegram
 import (
 	"context"
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
+	"nexuscore/proto/modulekit"
 )
 
 // sender is the one piece of the bot library the outbound path needs.
@@ -37,31 +37,9 @@ const (
 // first attempt: a bad chat id or a revoked token will not get better by being
 // repeated.
 func sendWithBackoff(ctx context.Context, s sender, req sendRequest) (*models.Message, error) {
-	var lastErr error
-	for attempt := 1; attempt <= maxSendAttempts; attempt++ {
-		msg, err := s.SendMessage(ctx, req.sendParams())
-		if err == nil {
-			return msg, nil
-		}
-		wait, ok := retryAfter(err)
-		if !ok {
-			return nil, err
-		}
-		lastErr = err
-		if wait > maxRetryAfterWait {
-			return nil, fmt.Errorf("rate limited for %s, longer than the %s this module will wait: %w",
-				wait, maxRetryAfterWait, err)
-		}
-		if attempt == maxSendAttempts {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(wait):
-		}
-	}
-	return nil, fmt.Errorf("rate limited on all %d attempts: %w", maxSendAttempts, lastErr)
+	return modulekit.RetryOn429(ctx, maxSendAttempts, maxRetryAfterWait,
+		func() (*models.Message, error) { return s.SendMessage(ctx, req.sendParams()) },
+		retryAfter)
 }
 
 // retryAfter reports whether err is a Telegram 429 and, if so, how long

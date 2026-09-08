@@ -66,7 +66,7 @@ type server struct {
 	conn    *grpc.ClientConn
 	watcher *folderWatcher
 	cancel  context.CancelFunc
-	run     runState
+	run     modulekit.RunState
 
 	// watching and folder are the two halves of "can this module still do its
 	// job", which is what HealthCheck reports: the watch loop is running, and
@@ -94,41 +94,6 @@ func newServer(coreAddr string) *server {
 	}
 }
 
-// runState tracks the in-flight work Stop has to wait for. The loops below run
-// on their own goroutines, so a plain WaitGroup would race with Stop's Wait;
-// enter reports false once stopping has begun, which both prevents the
-// Add-after-Wait race and stops new work from starting during shutdown.
-type runState struct {
-	mu       sync.Mutex
-	stopping bool
-	wg       sync.WaitGroup
-}
-
-func (r *runState) enter() bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.stopping {
-		return false
-	}
-	r.wg.Add(1)
-	return true
-}
-
-func (r *runState) leave() { r.wg.Done() }
-
-func (r *runState) beginStop() {
-	r.mu.Lock()
-	r.stopping = true
-	r.mu.Unlock()
-}
-
-// reset re-arms the state for another Start after a Stop.
-func (r *runState) reset() {
-	r.mu.Lock()
-	r.stopping = false
-	r.mu.Unlock()
-}
-
 // Start brings the module up: find the folder, begin watching it, and begin
 // serving write requests. It returns once all of that is in place — the
 // long-running work is on this module's own goroutines, per the contract.
@@ -143,7 +108,7 @@ func (s *server) Start(_ context.Context, _ *modulev1.StartRequest) (_ *modulev1
 	if s.conn != nil {
 		return nil, errors.New("notepadpp: already started")
 	}
-	s.run.reset()
+	s.run.Reset()
 
 	defer func() {
 		if err != nil {
@@ -205,11 +170,11 @@ func (s *server) Start(_ context.Context, _ *modulev1.StartRequest) (_ *modulev1
 	if err != nil {
 		return nil, fmt.Errorf("notepadpp: subscribe %s: %w", topicWriteRequest, err)
 	}
-	if !s.run.enter() {
+	if !s.run.Enter() {
 		return nil, errors.New("notepadpp: stopping")
 	}
 	go func() {
-		defer s.run.leave()
+		defer s.run.Leave()
 		s.watchWriteRequests(runCtx, stream, f)
 	}()
 
@@ -222,11 +187,11 @@ func (s *server) Start(_ context.Context, _ *modulev1.StartRequest) (_ *modulev1
 	if err != nil {
 		return nil, fmt.Errorf("notepadpp: subscribe %s: %w", topicReadRequest, err)
 	}
-	if !s.run.enter() {
+	if !s.run.Enter() {
 		return nil, errors.New("notepadpp: stopping")
 	}
 	go func() {
-		defer s.run.leave()
+		defer s.run.Leave()
 		s.watchReadRequests(runCtx, readStream, core, f)
 	}()
 
@@ -251,11 +216,11 @@ func (s *server) Start(_ context.Context, _ *modulev1.StartRequest) (_ *modulev1
 	//     Core that never sent the header would leave a census pending rather
 	//     than a module that will not start.
 	if s.announceExisting() {
-		if !s.run.enter() {
+		if !s.run.Enter() {
 			return nil, errors.New("notepadpp: stopping")
 		}
 		go func() {
-			defer s.run.leave()
+			defer s.run.Leave()
 			if _, err := readStream.Header(); err != nil {
 				log.Printf("notepadpp: not announcing the folder's existing files: waiting for the %s subscription failed: %v",
 					topicReadRequest, err)
@@ -266,13 +231,13 @@ func (s *server) Start(_ context.Context, _ *modulev1.StartRequest) (_ *modulev1
 	}
 
 	// 5. The outbound half: the watch loop.
-	if !s.run.enter() {
+	if !s.run.Enter() {
 		return nil, errors.New("notepadpp: stopping")
 	}
 	s.folder.Store(f)
 	s.watching.Store(true)
 	go func() {
-		defer s.run.leave()
+		defer s.run.Leave()
 		defer s.watching.Store(false)
 		s.watchFolder(runCtx, watcher, core, f)
 	}()
@@ -524,7 +489,7 @@ func (s *server) Stop(ctx context.Context, _ *modulev1.StopRequest) (*modulev1.S
 // twice. Caller holds s.mu.
 func (s *server) teardownLocked(context.Context) {
 	// Refuse new work first, so nothing can be added while we drain.
-	s.run.beginStop()
+	s.run.BeginStop()
 
 	// Cancelling the run context ends both loops; closing the watcher releases
 	// the OS handles they were reading from.
@@ -551,7 +516,7 @@ func (s *server) teardownLocked(context.Context) {
 
 	// Only now wait: a change observed just before the cancel is still
 	// publishing, and it needs the Core connection to still be open to finish.
-	s.run.wg.Wait()
+	s.run.Wait()
 
 	if s.conn != nil {
 		_ = s.conn.Close()

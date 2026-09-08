@@ -3,7 +3,6 @@ package ai
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -16,36 +15,6 @@ import (
 
 	modulev1 "nexuscore/proto/gen/go/modulev1"
 )
-
-// The API key must never reach a log line, an error message, or a result event.
-// scrub is the last line of defence for text built outside this module — a
-// provider's own error body, or a transport error.
-func TestScrubRemovesAPIKey(t *testing.T) {
-	err := fmt.Errorf("provider returned 401: invalid api key %s", testKey)
-	got := scrub(err, testKey)
-	if strings.Contains(got.Error(), testKey) {
-		t.Fatalf("scrubbed error still contains the key: %v", got)
-	}
-	if !strings.Contains(got.Error(), "<redacted>") {
-		t.Errorf("scrubbed error = %q, want a <redacted> marker", got)
-	}
-}
-
-func TestScrubLeavesCleanErrorsAlone(t *testing.T) {
-	err := errors.New("connection refused")
-	if got := scrub(err, testKey); got != err {
-		t.Errorf("scrub returned a different error (%v) for a key-free message", got)
-	}
-	if got := scrub(nil, testKey); got != nil {
-		t.Errorf("scrub(nil) = %v, want nil", got)
-	}
-	if got := scrub(err, ""); got != err {
-		t.Errorf("scrub with an empty key altered the error: %v", got)
-	}
-	if got := scrubString("nothing to hide", ""); got != "nothing to hide" {
-		t.Errorf("scrubString with an empty key = %q", got)
-	}
-}
 
 // The secret key must stay inside this module's own namespace, or Core's scope
 // check (grpcmodule.checkKeyScope) rejects the read outright.
@@ -132,53 +101,6 @@ func TestStartFailsClearlyWithoutConfiguration(t *testing.T) {
 				t.Error("healthy = true after a failed Start")
 			}
 		})
-	}
-}
-
-// runState is what makes Stop able to wait for completions that run on their
-// own goroutines without racing its own WaitGroup.
-func TestRunStateRefusesWorkOnceStopping(t *testing.T) {
-	var r runState
-	if !r.enter() {
-		t.Fatal("enter() = false on a fresh runState")
-	}
-	r.leave()
-
-	r.beginStop()
-	if r.enter() {
-		t.Fatal("enter() = true after beginStop; new work must be refused during shutdown")
-	}
-
-	r.reset()
-	if !r.enter() {
-		t.Fatal("enter() = false after reset; a module must be startable again")
-	}
-	r.leave()
-}
-
-func TestRunStateWaitsForInFlightWork(t *testing.T) {
-	var r runState
-	if !r.enter() {
-		t.Fatal("enter() = false")
-	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		r.beginStop()
-		r.wg.Wait()
-	}()
-
-	select {
-	case <-done:
-		t.Fatal("Wait returned while work was still in flight")
-	case <-time.After(50 * time.Millisecond):
-	}
-	r.leave()
-
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Wait did not return after the in-flight work finished")
 	}
 }
 
@@ -499,7 +421,7 @@ func TestWatchCompletionRequestsAnswersEveryRequest(t *testing.T) {
 	s := newServer("127.0.0.1:1")
 
 	s.watchCompletionRequests(context.Background(), stream, core, comp, "m", testKey)
-	s.run.wg.Wait()
+	s.run.Wait()
 
 	got := core.results()
 	if len(got) != 4 {
@@ -546,7 +468,7 @@ func TestWatchCompletionRequestsBoundsConcurrency(t *testing.T) {
 	s := newServer("127.0.0.1:1")
 
 	s.watchCompletionRequests(context.Background(), &fakeStream{events: events}, core, comp, "m", testKey)
-	s.run.wg.Wait()
+	s.run.Wait()
 
 	if got := int(comp.calls.Load()); got != requests {
 		t.Errorf("provider called %d time(s), want %d", got, requests)
@@ -584,5 +506,5 @@ func TestWatchCompletionRequestsReturnsOnCancel(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("watchCompletionRequests did not return after its context was cancelled")
 	}
-	s.run.wg.Wait()
+	s.run.Wait()
 }

@@ -3,10 +3,10 @@ package discord
 import (
 	"context"
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/bwmarrin/discordgo"
+	"nexuscore/proto/modulekit"
 )
 
 // sender is the one piece of DiscordGo the outbound path needs. Narrowing it
@@ -37,31 +37,11 @@ const (
 // first attempt: a bad channel id or a revoked token will not get better by
 // being repeated.
 func sendWithBackoff(ctx context.Context, s sender, req sendRequest) (*discordgo.Message, error) {
-	var lastErr error
-	for attempt := 1; attempt <= maxSendAttempts; attempt++ {
-		msg, err := s.ChannelMessageSendComplex(req.ChannelID, req.messageSend())
-		if err == nil {
-			return msg, nil
-		}
-		wait, ok := retryAfter(err)
-		if !ok {
-			return nil, err
-		}
-		lastErr = err
-		if wait > maxRetryAfterWait {
-			return nil, fmt.Errorf("rate limited for %s, longer than the %s this module will wait: %w",
-				wait, maxRetryAfterWait, err)
-		}
-		if attempt == maxSendAttempts {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(wait):
-		}
-	}
-	return nil, fmt.Errorf("rate limited on all %d attempts: %w", maxSendAttempts, lastErr)
+	return modulekit.RetryOn429(ctx, maxSendAttempts, maxRetryAfterWait,
+		func() (*discordgo.Message, error) {
+			return s.ChannelMessageSendComplex(req.ChannelID, req.messageSend())
+		},
+		retryAfter)
 }
 
 // retryAfter reports whether err is a Discord 429 and, if so, how long

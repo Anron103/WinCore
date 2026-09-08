@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -101,7 +100,7 @@ type server struct {
 	mu     sync.Mutex
 	conn   *grpc.ClientConn
 	cancel context.CancelFunc
-	run    runState
+	run    modulekit.RunState
 
 	// subscribed and reachable are the two halves of "can this module actually
 	// answer a completion request", which is what HealthCheck reports: the
@@ -122,41 +121,6 @@ func newServer(coreAddr string) *server {
 	}
 }
 
-// runState tracks the in-flight work Stop has to wait for. Completions run on
-// their own goroutines, so a plain WaitGroup would race with Stop's Wait; enter
-// reports false once stopping has begun, which both prevents the Add-after-Wait
-// race and stops new work from starting during shutdown.
-type runState struct {
-	mu       sync.Mutex
-	stopping bool
-	wg       sync.WaitGroup
-}
-
-func (r *runState) enter() bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.stopping {
-		return false
-	}
-	r.wg.Add(1)
-	return true
-}
-
-func (r *runState) leave() { r.wg.Done() }
-
-func (r *runState) beginStop() {
-	r.mu.Lock()
-	r.stopping = true
-	r.mu.Unlock()
-}
-
-// reset re-arms the state for another Start after a Stop.
-func (r *runState) reset() {
-	r.mu.Lock()
-	r.stopping = false
-	r.mu.Unlock()
-}
-
 // Start brings the module up: read the non-secret configuration, read the API
 // key from Core, and begin answering completion requests. It returns once all
 // of that is in place — the long-running work is on this module's own
@@ -173,7 +137,7 @@ func (s *server) Start(ctx context.Context, _ *modulev1.StartRequest) (_ *module
 	if s.conn != nil {
 		return nil, errors.New("ai: already started")
 	}
-	s.run.reset()
+	s.run.Reset()
 
 	defer func() {
 		if err != nil {
@@ -198,7 +162,7 @@ func (s *server) Start(ctx context.Context, _ *modulev1.StartRequest) (_ *module
 
 	// 3. The API key, over the contract, scoped to this module's namespace.
 	//    From here on every error that leaves this module is scrubbed of it.
-	apiKey, err := s.apiKey(ctx, core)
+	apiKey, err := modulekit.Secret(ctx, core, "ai", secretAPIKey, "the provider API key")
 	if err != nil {
 		return nil, err
 	}
@@ -223,7 +187,7 @@ func (s *server) Start(ctx context.Context, _ *modulev1.StartRequest) (_ *module
 	if err != nil {
 		return nil, fmt.Errorf("ai: subscribe %s: %w", topicCompletionRequest, err)
 	}
-	if !s.run.enter() {
+	if !s.run.Enter() {
 		return nil, errors.New("ai: stopping")
 	}
 	// Nothing has failed yet, and the subscription is live; the completion loop
@@ -231,7 +195,7 @@ func (s *server) Start(ctx context.Context, _ *modulev1.StartRequest) (_ *module
 	s.reachable.Store(true)
 	s.subscribed.Store(true)
 	go func() {
-		defer s.run.leave()
+		defer s.run.Leave()
 		defer s.subscribed.Store(false)
 		s.watchCompletionRequests(runCtx, stream, core, comp, cfg.Model, apiKey)
 	}()
@@ -239,21 +203,6 @@ func (s *server) Start(ctx context.Context, _ *modulev1.StartRequest) (_ *module
 	log.Printf("ai: started; model %s at %s, watching %s, publishing %s",
 		cfg.Model, completionsEndpoint(cfg.BaseURL), topicCompletionRequest, topicCompletionResult)
 	return &modulev1.StartResponse{}, nil
-}
-
-// apiKey reads the API key from Core. A missing key is a plain, expected
-// misconfiguration, reported as such — and neither branch can leak the value,
-// since only the key *name* is ever formatted into the error.
-func (s *server) apiKey(ctx context.Context, core modulev1.CoreServiceClient) (string, error) {
-	resp, err := core.GetSecret(ctx, &modulev1.GetSecretRequest{Key: secretAPIKey})
-	if err != nil {
-		return "", fmt.Errorf("ai: get secret %q: %w", secretAPIKey, err)
-	}
-	if !resp.GetFound() || resp.GetValue() == "" {
-		return "", fmt.Errorf("ai: secret %q is not set; store the provider API key in Core "+
-			"(PUT /api/v1/secrets/%s) before starting this module", secretAPIKey, secretAPIKey)
-	}
-	return resp.GetValue(), nil
 }
 
 // watchCompletionRequests consumes the subscription until the module stops or
@@ -287,12 +236,12 @@ func (s *server) watchCompletionRequests(
 		case <-ctx.Done():
 			return // Stop is running.
 		}
-		if !s.run.enter() {
+		if !s.run.Enter() {
 			<-slots
 			return
 		}
 		go func(evt *modulev1.Event) {
-			defer s.run.leave()
+			defer s.run.Leave()
 			defer func() { <-slots }()
 			s.handleRequest(ctx, core, comp, defaultModel, apiKey, evt)
 		}(evt)
@@ -322,7 +271,7 @@ func (s *server) handleRequest(
 			RequestID: correlationID(req.RequestID, eventID),
 			EventID:   eventID,
 			OK:        false,
-			Error:     scrubString(err.Error(), apiKey),
+			Error:     modulekit.ScrubString(err.Error(), apiKey),
 		})
 		return
 	}
@@ -366,7 +315,7 @@ func completionFailure(callCtx, runCtx context.Context, err error, apiKey string
 	case callCtx.Err() == context.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded) || isTimeout(err):
 		return fmt.Sprintf("provider did not answer within %s", completionTimeout)
 	default:
-		return scrubString(err.Error(), apiKey)
+		return modulekit.ScrubString(err.Error(), apiKey)
 	}
 }
 
@@ -412,7 +361,7 @@ func (s *server) Stop(ctx context.Context, _ *modulev1.StopRequest) (*modulev1.S
 // twice. Caller holds s.mu.
 func (s *server) teardownLocked(context.Context) {
 	// Refuse new work first, so nothing can be added while we drain.
-	s.run.beginStop()
+	s.run.BeginStop()
 
 	// Cancelling the run context ends the subscription and aborts every
 	// in-flight provider call.
@@ -425,7 +374,7 @@ func (s *server) teardownLocked(context.Context) {
 
 	// Only now wait: a completion already in flight still publishes its result,
 	// and it needs the Core connection to still be open to do that.
-	s.run.wg.Wait()
+	s.run.Wait()
 
 	if s.conn != nil {
 		_ = s.conn.Close()
@@ -438,30 +387,4 @@ func (s *server) teardownLocked(context.Context) {
 // is its actual ability to do its job, not merely whether the process is alive.
 func (s *server) HealthCheck(context.Context, *modulev1.HealthCheckRequest) (*modulev1.HealthCheckResponse, error) {
 	return &modulev1.HealthCheckResponse{Healthy: s.subscribed.Load() && s.reachable.Load()}, nil
-}
-
-// scrub removes the API key from an error's text. The key travels in a header
-// and this module never formats it into anything, but the constraint is that it
-// never appears in a log line, an error message, or a result event — and the
-// only way to guarantee that for text built elsewhere (a provider's own error
-// body, a transport error) is to check.
-func scrub(err error, apiKey string) error {
-	if err == nil || apiKey == "" {
-		return err
-	}
-	msg := err.Error()
-	scrubbed := scrubString(msg, apiKey)
-	if scrubbed == msg {
-		return err
-	}
-	return errors.New(scrubbed)
-}
-
-// scrubString is the same redaction for a bare string, which is what a provider
-// error body arrives as.
-func scrubString(s, apiKey string) string {
-	if apiKey == "" || !strings.Contains(s, apiKey) {
-		return s
-	}
-	return strings.ReplaceAll(s, apiKey, "<redacted>")
 }

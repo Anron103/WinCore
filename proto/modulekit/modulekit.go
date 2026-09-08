@@ -16,12 +16,22 @@
 //
 // # What is here and what is not
 //
-// Only the things that are identical in every module: the environment contract
-// with Core, and the entry point. A module's own behaviour stays in the module.
-// The folder-watching helper the two folder modules also duplicate is a
-// separate job (KB-20's second half) and is deliberately not here — one shared
-// package that grows without a rule becomes the dumping ground the import ban
-// was trying to prevent.
+// Only the things that are identical in every module and that a module cannot
+// get from Core: the environment contract, the entry point, and — in runtime.go
+// — the run-state guard Stop needs, reading a secret, scrubbing a credential
+// out of somebody else's error text, and the 429 retry. A module's own
+// behaviour stays in the module.
+//
+// The rule is "identical in *every* module", and it is a rule rather than a
+// habit because one shared package that grows without one becomes the dumping
+// ground the import ban was trying to prevent.
+//
+// The folder-watching helper is the worked example of that rule being applied,
+// not an exception to it: it is identical in the two folder modules and absent
+// from the other four, so it is its own package — folderkit, in this directory.
+// This paragraph used to say it was "deliberately not here". That was written
+// before it arrived and left standing beside it, which is how a boundary
+// becomes folklore.
 package modulekit
 
 import (

@@ -111,7 +111,7 @@ type server struct {
 	conn    *grpc.ClientConn
 	session *discordgo.Session
 	cancel  context.CancelFunc
-	run     runState
+	run     modulekit.RunState
 
 	// gatewayOpen reflects the live Gateway connection and is what
 	// HealthCheck reports. DiscordGo has no public "is connected" accessor,
@@ -119,41 +119,6 @@ type server struct {
 	// the actual connection state rather than a guess based on Open having
 	// once succeeded.
 	gatewayOpen atomic.Bool
-}
-
-// runState tracks the in-flight work Stop has to wait for. Handlers run on
-// DiscordGo's own goroutines, so a plain WaitGroup would race with Stop's
-// Wait; enter reports false once stopping has begun, which both prevents the
-// Add-after-Wait race and stops new work from starting during shutdown.
-type runState struct {
-	mu       sync.Mutex
-	stopping bool
-	wg       sync.WaitGroup
-}
-
-func (r *runState) enter() bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.stopping {
-		return false
-	}
-	r.wg.Add(1)
-	return true
-}
-
-func (r *runState) leave() { r.wg.Done() }
-
-func (r *runState) beginStop() {
-	r.mu.Lock()
-	r.stopping = true
-	r.mu.Unlock()
-}
-
-// reset re-arms the state for another Start after a Stop.
-func (r *runState) reset() {
-	r.mu.Lock()
-	r.stopping = false
-	r.mu.Unlock()
 }
 
 // Start brings the module up: read the bot token from Core, open the Discord
@@ -172,7 +137,7 @@ func (s *server) Start(ctx context.Context, _ *modulev1.StartRequest) (_ *module
 	if s.session != nil {
 		return nil, errors.New("discord: already started")
 	}
-	s.run.reset()
+	s.run.Reset()
 
 	// Configuration before anything is acquired: a bad value here must fail
 	// before a token is read, not after a Gateway connection is open.
@@ -196,7 +161,7 @@ func (s *server) Start(ctx context.Context, _ *modulev1.StartRequest) (_ *module
 	core := modulev1.NewCoreServiceClient(conn)
 
 	// 2. The bot token, over the contract, scoped to this module's namespace.
-	token, err := s.botToken(ctx, core)
+	token, err := modulekit.Secret(ctx, core, "discord", secretBotToken, "the bot token")
 	if err != nil {
 		return nil, err
 	}
@@ -206,7 +171,7 @@ func (s *server) Start(ctx context.Context, _ *modulev1.StartRequest) (_ *module
 	//    reach a log line or an error message returned to Core.
 	session, err := discordgo.New("Bot " + token)
 	if err != nil {
-		return nil, fmt.Errorf("discord: new session: %w", scrub(err, token))
+		return nil, fmt.Errorf("discord: new session: %w", modulekit.Scrub(err, token))
 	}
 	session.Identify.Intents = intentsFor(inbound)
 	// Retry 429s in sendWithBackoff rather than in DiscordGo's uninterruptible
@@ -227,7 +192,7 @@ func (s *server) Start(ctx context.Context, _ *modulev1.StartRequest) (_ *module
 
 	if err := session.Open(); err != nil {
 		return nil, fmt.Errorf("discord: open gateway (is the bot token valid and Discord reachable?): %w",
-			scrub(err, token))
+			modulekit.Scrub(err, token))
 	}
 	s.session = session
 	s.gatewayOpen.Store(true)
@@ -243,11 +208,11 @@ func (s *server) Start(ctx context.Context, _ *modulev1.StartRequest) (_ *module
 	if err != nil {
 		return nil, fmt.Errorf("discord: subscribe %s: %w", topicSendRequest, err)
 	}
-	if !s.run.enter() {
+	if !s.run.Enter() {
 		return nil, errors.New("discord: stopping")
 	}
 	go func() {
-		defer s.run.leave()
+		defer s.run.Leave()
 		s.watchSendRequests(runCtx, stream, session)
 	}()
 
@@ -258,21 +223,6 @@ func (s *server) Start(ctx context.Context, _ *modulev1.StartRequest) (_ *module
 			envInbound, topicSendRequest)
 	}
 	return &modulev1.StartResponse{}, nil
-}
-
-// botToken reads the bot token from Core. A missing token is a plain,
-// expected misconfiguration, reported as such — and neither branch can leak
-// the value, since only the key name is ever formatted into the error.
-func (s *server) botToken(ctx context.Context, core modulev1.CoreServiceClient) (string, error) {
-	resp, err := core.GetSecret(ctx, &modulev1.GetSecretRequest{Key: secretBotToken})
-	if err != nil {
-		return "", fmt.Errorf("discord: get secret %q: %w", secretBotToken, err)
-	}
-	if !resp.GetFound() || resp.GetValue() == "" {
-		return "", fmt.Errorf("discord: secret %q is not set; store the bot token in Core "+
-			"(PUT /api/v1/secrets/%s) before starting this module", secretBotToken, secretBotToken)
-	}
-	return resp.GetValue(), nil
 }
 
 // onMessage publishes one inbound Discord message onto Core's bus. It runs on
@@ -290,10 +240,10 @@ func (s *server) onMessage(sess *discordgo.Session, m *discordgo.MessageCreate, 
 		m.Author != nil && m.Author.ID == sess.State.User.ID {
 		return
 	}
-	if !s.run.enter() {
+	if !s.run.Enter() {
 		return
 	}
-	defer s.run.leave()
+	defer s.run.Leave()
 
 	payload, err := json.Marshal(newMessageReceived(m.Message))
 	if err != nil {
@@ -345,14 +295,14 @@ func (s *server) watchSendRequests(ctx context.Context, stream modulev1.CoreServ
 		case <-ctx.Done():
 			return // Stop is running.
 		}
-		if !s.run.enter() {
+		if !s.run.Enter() {
 			<-slots
 			return
 		}
 		wg.Add(1)
 		go func(req sendRequest) {
 			defer wg.Done()
-			defer s.run.leave()
+			defer s.run.Leave()
 			defer func() { <-slots }()
 
 			if _, err := sendWithBackoff(ctx, sess, req); err != nil {
@@ -380,7 +330,7 @@ func (s *server) Stop(ctx context.Context, _ *modulev1.StopRequest) (*modulev1.S
 // twice. Caller holds s.mu.
 func (s *server) teardownLocked(context.Context) {
 	// Refuse new work first, so nothing can be added while we drain.
-	s.run.beginStop()
+	s.run.BeginStop()
 	if s.cancel != nil {
 		s.cancel()
 		s.cancel = nil
@@ -397,7 +347,7 @@ func (s *server) teardownLocked(context.Context) {
 
 	// Only now wait: handlers already in flight are still publishing, and
 	// they need the Core connection to still be open to finish.
-	s.run.wg.Wait()
+	s.run.Wait()
 
 	if s.conn != nil {
 		_ = s.conn.Close()
@@ -410,19 +360,4 @@ func (s *server) teardownLocked(context.Context) {
 // process is alive.
 func (s *server) HealthCheck(context.Context, *modulev1.HealthCheckRequest) (*modulev1.HealthCheckResponse, error) {
 	return &modulev1.HealthCheckResponse{Healthy: s.gatewayOpen.Load()}, nil
-}
-
-// scrub removes the bot token from an error's text. DiscordGo is not known to
-// echo credentials into its errors, but the constraint is that the token
-// never appears in a log line or an error message, and the only way to
-// guarantee that for an error built elsewhere is to check.
-func scrub(err error, token string) error {
-	if err == nil || token == "" {
-		return err
-	}
-	msg := err.Error()
-	if !strings.Contains(msg, token) {
-		return err
-	}
-	return errors.New(strings.ReplaceAll(msg, token, "<redacted>"))
 }
