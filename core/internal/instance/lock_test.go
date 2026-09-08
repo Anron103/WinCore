@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -237,7 +238,7 @@ func TestProcessAliveOnSelf(t *testing.T) {
 
 func writeRecord(t *testing.T, path string, r Record) {
 	t.Helper()
-	if err := writeLockFile(path, r); err != nil {
+	if err := writeLockFile(path, r, os.O_TRUNC); err != nil {
 		t.Fatalf("seed lock file: %v", err)
 	}
 }
@@ -261,6 +262,52 @@ func TestDefaultPathSeparatesCoresOnOneMachine(t *testing.T) {
 	for _, bad := range []string{":", "/", `\`} {
 		if strings.Contains(filepath.Base(same), bad) {
 			t.Errorf("lock filename %q contains %q", filepath.Base(same), bad)
+		}
+	}
+}
+
+// TestOnlyOneOfManyConcurrentAcquiresWins is the guarantee the eight sequential
+// tests above could not see.
+//
+// Acquire read the holder and then wrote the file, with nothing atomic in
+// between. Two Cores started in the same moment — a service manager restarting
+// while a tray copy is up, Restart=always racing, two `docker compose up` —
+// both saw "no holder", both wrote, and both proceeded. That is the
+// double-Telegram-bot outcome the package comment exists to prevent, and the
+// second write also erased the first PID, so the first Core's Release became a
+// no-op and the lock file outlived both processes.
+//
+// Rounds, because a race that is lost is invisible: one round can happen to
+// serialise.
+func TestOnlyOneOfManyConcurrentAcquiresWins(t *testing.T) {
+	const rounds, racers = 8, 16
+
+	for round := range rounds {
+		p := lockPath(t)
+		var start, done sync.WaitGroup
+		start.Add(1)
+		won := make(chan *Lock, racers)
+		for range racers {
+			done.Add(1)
+			go func() {
+				defer done.Done()
+				start.Wait()
+				if l, err := Acquire(p, Record{NodeID: "node-a", ListenAddr: "127.0.0.1:8080"}); err == nil {
+					won <- l
+				}
+			}()
+		}
+		start.Done()
+		done.Wait()
+		close(won)
+
+		n := 0
+		for l := range won {
+			n++
+			l.Release()
+		}
+		if n != 1 {
+			t.Fatalf("round %d: %d of %d concurrent Acquires succeeded, want exactly 1", round, n, racers)
 		}
 	}
 }

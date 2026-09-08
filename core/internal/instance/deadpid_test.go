@@ -46,7 +46,7 @@ func TestALockNamingARecycledPIDIsReclaimed(t *testing.T) {
 		Host:       "somewhere",
 		ListenAddr: "127.0.0.1:8080",
 		StartedAt:  time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC),
-	}); err != nil {
+	}, os.O_TRUNC); err != nil {
 		t.Fatal(err)
 	}
 
@@ -70,7 +70,7 @@ func TestALockNamingALiveHolderIsStillRefused(t *testing.T) {
 	// looks like.
 	if err := writeLockFile(path, Record{
 		PID: os.Getpid(), NodeID: "running-core", StartedAt: time.Now().UTC(),
-	}); err != nil {
+	}, os.O_TRUNC); err != nil {
 		t.Fatal(err)
 	}
 	if lock, err := Acquire(path, Record{NodeID: "second-core"}); err == nil {

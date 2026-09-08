@@ -32,7 +32,9 @@ package instance
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -94,20 +96,46 @@ func (l *Lock) Record() Record { return l.rec }
 // A lock file that cannot be parsed is also reclaimed: it names no holder, so
 // there is no holder to respect. That covers a half-written file and one
 // someone edited.
+//
+// The claim itself is one syscall — O_CREATE|O_EXCL — and not a read followed
+// by a write. Those were two operations with nothing atomic between them, so
+// two Cores starting in the same moment both saw "no holder", both wrote, and
+// both proceeded; the second write also erased the first PID, so the first
+// Core's Release became a no-op and the file outlived both processes.
+//
+// Which is why reclaiming a stale lock is a *retry* rather than a special case:
+// removing the file and creating it again exclusively keeps the guarantee for
+// two Cores that both find the same crashed holder. Exactly one of them can win
+// the second create; the other reads the winner's record and is refused, which
+// is the correct answer.
 func Acquire(path string, rec Record) (*Lock, error) {
-	if holder, ok := liveHolder(path); ok {
-		return nil, &ErrHeld{Path: path, Holder: holder}
-	}
-
 	rec.PID = os.Getpid()
 	rec.StartedAt = time.Now().UTC()
 	if rec.Host == "" {
 		rec.Host, _ = os.Hostname() // best effort; the PID is the identifying part
 	}
-	if err := writeLockFile(path, rec); err != nil {
-		return nil, fmt.Errorf("instance: could not write the lock at %s: %w", path, err)
+
+	for range 2 {
+		err := writeLockFile(path, rec, os.O_EXCL)
+		if err == nil {
+			return &Lock{path: path, rec: rec}, nil
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return nil, fmt.Errorf("instance: could not write the lock at %s: %w", path, err)
+		}
+		if holder, ok := liveHolder(path); ok {
+			return nil, &ErrHeld{Path: path, Holder: holder}
+		}
+		// No holder to respect: a crash, a power loss, or a file nothing can
+		// parse. Reclaim it and claim the path again.
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("instance: could not reclaim the stale lock at %s: %w", path, err)
+		}
 	}
-	return &Lock{path: path, rec: rec}, nil
+	// The second create found a file too, so somebody else reclaimed it first
+	// and holds it now. Report that rather than looping.
+	holder, _ := readLockFile(path)
+	return nil, &ErrHeld{Path: path, Holder: holder}
 }
 
 // Release removes the lock, if it is still ours.
@@ -209,11 +237,15 @@ func readLockFile(path string) (Record, error) {
 	return rec, nil
 }
 
-// writeLockFile writes the record. It is not atomic and does not need to be:
-// unlike the secrets file (KB-36) this holds no irreplaceable state, and a
-// torn write is indistinguishable from a corrupt one, which Acquire already
-// treats as "no holder".
-func writeLockFile(path string, rec Record) error {
+// writeLockFile writes the record under flag, which is os.O_EXCL for a claim
+// and os.O_TRUNC to plant a file regardless.
+//
+// The write itself is not atomic and does not need to be: unlike the secrets
+// file (KB-36) this holds no irreplaceable state, and a torn write is
+// indistinguishable from a corrupt one, which Acquire already treats as "no
+// holder". What has to be atomic is deciding whether the file may exist at all,
+// and that is the flag's job.
+func writeLockFile(path string, rec Record, flag int) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
@@ -221,7 +253,15 @@ func writeLockFile(path string, rec Record) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(data, '\n'), 0o600)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|flag, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(append(data, '\n')); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // DefaultPath is where the lock lives when nothing says otherwise.
