@@ -17,28 +17,14 @@
 // dependency on core/internal/module: a workflow step is an event, and Core
 // already has one path for those.
 //
-// # On steps that produce no result event
-//
-// Only one module in this repo publishes a result: the AI module answers
-// "module.ai.completion_request" with "module.ai.completion_result". Discord,
-// Telegram, Obsidian and Notepad++ publish nothing back — see docs/ROADMAP.md
-// part 1, "A write_request is still not acknowledged". A workflow that could
-// only use modules with result topics could use one module, so Step.ResultTopic
-// is **optional**:
-//
-//   - With a result topic, the step is *confirmed*: the engine waits for that
-//     event, up to Step.Timeout, and the step's outcome is what the event said.
-//   - Without one, the step is *fire-and-forget*: publishing the request is the
-//     whole step, and it succeeds if the publish happened.
-//
-// The second kind is weaker and the weakness is worth stating plainly rather
-// than hiding behind the word "succeeded": it means the request reached the
-// bus, not that the module did anything with it. A module that is stopped, or
-// that failed the write, produces exactly the same outcome as one that
-// succeeded. StepResult.Confirmed records which kind of answer a step gave, so
-// nothing downstream has to guess. When a module grows a result topic, the
-// workflow that uses it gains real confirmation by adding one field — no engine
-// change.
+// Step.ResultTopic is optional because only the AI module publishes a result
+// today (docs/ROADMAP.md part 1, "A write_request is still not acknowledged"),
+// and a workflow that required one could use one module. With a result topic a
+// step is *confirmed* — the engine waits for that event, up to Step.Timeout.
+// Without one it is *fire-and-forget*, and "succeeded" means the request
+// reached the bus and nothing more: a stopped module and a working one look
+// identical. StepResult.Confirmed says which kind of answer a step gave, so
+// nothing downstream has to guess.
 package workflows
 
 import (

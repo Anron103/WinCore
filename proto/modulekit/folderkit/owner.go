@@ -8,42 +8,22 @@ import (
 	"time"
 )
 
-// owner.go answers docs/KNOWN_BUGS.md KB-9: two folder watchers pointed at one
-// folder.
+// owner.go answers docs/KNOWN_BUGS.md KB-9: two folder watchers on one folder.
 //
-// # What goes wrong without it
+// Each self-write guard is per-process and knows nothing about its twin, so two
+// watchers on one folder announce each other's writes forever — and the rule
+// engine's chain bound does not catch it, because the chain leaves the engine
+// on every pass and each change arrives as a fresh depth-0 event.
 //
-// `modules/obsidian` and `modules/notepadpp` are the same watcher under two
-// names, and each self-write guard is per-process — it suppresses that module's
-// own writes and knows nothing about its twin's. Point both at one folder and
-// every save produces two events on two topics, each module announces the
-// other's writes, and a rule answering one with a write into the other is an
-// unbounded loop. The rule engine's chain bound does not catch it: the chain
-// *leaves* the engine on every pass, so each change arrives as a fresh depth-0
-// event.
+// The claim is a marker file *in the folder*, not a comparison of resolved
+// paths. That is what makes it exact: every spelling of a folder reaches the
+// same directory, so there is nothing to normalise, and a synced folder syncs
+// the marker, so the Core on the other machine sees it too. The name starts
+// with a dot, so claiming a folder produces no event of its own.
 //
-// # Why a marker in the folder, and not a path comparison
-//
-// KB-9 proposed a startup check comparing resolved paths, and named two things
-// that defeat it: symlinks, bind mounts, case-insensitive filesystems and
-// network paths spelled two ways; and two *Cores* on one synced folder, where
-// "no per-process check ever sees the other".
-//
-// Both fall away if the check is not about paths at all. A marker file **in the
-// folder** is reached by every spelling of that folder, because it is the same
-// directory — there is nothing to normalise. And a synced folder syncs the
-// marker, so the Core on the other machine sees it. The medium that made the
-// second case impossible for a path check is the medium that makes it work
-// here.
-//
-// It is the shape `core/internal/instance` uses for one Core per configuration
-// (KB-46, KB-51): a record naming the holder, a liveness check, and a dead
-// holder reclaimed rather than left to be deleted by hand. This cannot import
-// that package — a module may not import core/internal — so the shape is
-// repeated, deliberately and once, here.
-//
-// The file name starts with a dot, so the watchers ignore it: claiming a folder
-// produces no event of its own.
+// It is core/internal/instance's shape — a record naming the holder, a liveness
+// check, a dead holder reclaimed rather than deleted by hand — repeated here
+// because a module may not import core/internal.
 
 // ownerFile is the marker's name inside the watched folder.
 const ownerFile = ".nexuscore-folder-owner"

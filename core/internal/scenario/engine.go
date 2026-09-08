@@ -521,25 +521,16 @@ func (e *Engine) capture(ctx context.Context, sc Scenario, c Capture, moduleID, 
 //	store "quotes"
 //	  { they tagged as pawns }
 //
-// # Why an append and not a write
+// An append, not a write, because a copy of the note held in Core goes stale the
+// moment somebody types in the editor sitting open on that file, and replaying
+// it would erase their edit. Appending asks the module that owns the folder to
+// read what is there one instant before it writes.
 //
-// This engine does not keep the note's text. It could — onReadResult has it —
-// but a copy held in Core goes stale the moment somebody types in the editor
-// that is sitting open on that file, and replaying it would erase their edit.
-// Appending asks the module that owns the folder to read what is actually there
-// one instant before it writes, so the only thing this package has to know is
-// the line it wants added. It also keeps the note's text out of
-// GET /api/v1/scenarios, which would otherwise start returning whole documents.
-//
-// # Why this cannot loop
-//
-// The write produces a file change, and the folder module's own write guard
-// suppresses it (fingerprint plus a 5s window, verified in folderkit's tests and
-// by step 15 of scenario-test.sh). But suppression is not what bounds this:
-// a capture fires on an inbound *message*, never on a file change, so even a
-// guard that missed entirely would recompile the note once and stop. The
-// appended line is prose to the parser — it starts with "{", which is not a
-// directive — so recompiling changes nothing.
+// It cannot loop. The folder module's write guard suppresses the file change,
+// but that is not what bounds it: a capture fires on an inbound *message* and
+// never on a file change, so even a guard that missed entirely would recompile
+// the note once and stop — and the appended line starts with "{", which is
+// prose to the parser.
 func (e *Engine) noteCapture(ctx context.Context, sc Scenario, content string) {
 	moduleID, path, ok := splitFolderSource(sc.Source)
 	if !ok {

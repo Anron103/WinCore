@@ -13,42 +13,21 @@ import (
 // and returns the files it applied. It is what `nexuscore setup` calls, and it
 // closes docs/KNOWN_BUGS.md KB-16.
 //
-// # Why there is no schema_migrations table
+// There is no schema_migrations table because every statement in these files is
+// an IF NOT EXISTS or a REPLICA IDENTITY, so re-running the set is a no-op by
+// construction — the property compose already relies on. A tracking table would
+// not prevent a failure, it would add one: a row saying 0004 was applied
+// against a database restored from an older backup makes the runner skip the
+// migration that is actually missing, silently. deploy/migrations' own test
+// fails the moment a file gains a bare CREATE or ALTER, which is the trigger to
+// add the table with it.
 //
-// KB-16 proposed one, and the usual migration runner has one, because the usual
-// migration is not safe to run twice. These are: all seven files were read
-// before this was written, and every statement in them is `CREATE TABLE IF NOT
-// EXISTS`, `CREATE INDEX IF NOT EXISTS`, `ADD COLUMN IF NOT EXISTS`, or
-// `REPLICA IDENTITY USING INDEX`, which sets a value rather than changing one.
-// Re-running the whole set is a no-op by construction — which is exactly the
-// property docker-compose.dev.yml already relies on when it tells an operator
-// to loop psql over the directory.
-//
-// A tracking table would therefore not prevent a failure; it would add one. It
-// is a second source of truth about the schema, and the interesting way it
-// breaks is that it disagrees with the database — a row saying 0004 was applied
-// against a database restored from a backup taken before it. The runner then
-// skips the migration that is actually missing, which is a worse failure than
-// the one it was added to prevent, and it is silent.
-//
-// If a future migration is *not* idempotent, this stops being true and the
-// tracking table has to arrive with it. That is the trigger to watch for, and
-// it is why deploy/migrations' own test fails the moment a file gains a bare
-// CREATE or ALTER — the check is on the property this depends on, not on the
-// count of files, so it cannot be satisfied by updating a number.
-//
-// # Why one transaction per file, and not one for all of them
-//
-// Per file, because a migration that fails halfway must not leave half of
-// itself applied — KB-16 names that as the edge to mitigate. Not one
-// transaction across all seven, because then a failure in 0007 would roll back
-// 0001, and an operator who has to re-run everything to retry one file learns
-// to run migrations less often. Each file is atomic; the set is resumable
-// because each file is idempotent.
-//
-// Every statement here is transaction-safe. Nothing uses CREATE INDEX
-// CONCURRENTLY, which PostgreSQL refuses inside a transaction block — checked
-// across the directory rather than assumed, and asserted by the same test.
+// One transaction per file, so a file that fails halfway leaves none of itself
+// applied — and not one across all seven, because a failure in 0007 rolling
+// back 0001 teaches an operator to run migrations less often. Each file is
+// atomic; the set is resumable because each file is idempotent. Nothing uses
+// CREATE INDEX CONCURRENTLY, which PostgreSQL refuses inside a transaction
+// block; the same test asserts that too.
 func Migrate(ctx context.Context, databaseURL string, fsys fs.FS) ([]string, error) {
 	names, err := fs.Glob(fsys, "*.sql")
 	if err != nil {

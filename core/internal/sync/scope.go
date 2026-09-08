@@ -5,37 +5,24 @@
 // It is the other half of core/internal/cluster (docs/ARCHITECTURE.md §7):
 // cluster says what this node is, this says what that means for data.
 //
-// # Nothing here moves a row
+// Nothing here moves a row. Replication is PostgreSQL logical replication and
+// the filtering is publication row filters (PG 15+), so a row that must not
+// leave a node is not in any WAL stream a subscriber can ask for, rather than
+// being fetched and discarded by Go that could have a bug in it. This package
+// decides what the filters say; pgstore executes them, because pgstore has the
+// driver. Hence no goroutine, no connection, no retry loop: an unreachable peer
+// is PostgreSQL's own apply worker to retry.
 //
-// Replication is PostgreSQL logical replication and the filtering is done by
-// publication row filters (PostgreSQL 15+). A row that must not leave a node is
-// not in the WAL stream any subscriber can ask for, rather than being fetched
-// and discarded by Go code that could have a bug in it. This package decides
-// what the filters say and renders them as DDL; pgstore executes them, because
-// pgstore is what has a driver.
+// The decision: a row replicates from A to B when its scope is Global, or it is
+// ModuleMatch and B runs that module, or B is server+aggregate — and never when
+// it is LocalOnly, whatever B's role. Replicates states that as one pure
+// function; ddl.go states it again as row filters, and manager_test.go checks
+// the two agree, because a decision written twice is one that will eventually
+// be written differently.
 //
-// So: no goroutine, no connection, no retry loop, no poll. A Manager is built at
-// startup, applied once, and read from. An unreachable peer is PostgreSQL's own
-// apply worker to retry — a Core with opinions about that would be a second,
-// weaker replication system beside the real one.
-//
-// # The decision
-//
-// A row replicates from node A to node B when its scope is Global, or its scope
-// is ModuleMatch and B runs that module, or B is server+aggregate — and never
-// when the scope is LocalOnly, whatever B's role is.
-//
-// Replicates states that as one pure function over values, so it can be tested
-// without a database. ddl.go expresses the same rule as row filters and
-// manager_test.go checks the two agree: a decision written twice is one that
-// will eventually be written differently.
-//
-// # Deliberately absent
-//
-// No multi-master, no conflict resolution: one primary per table, forward-only.
-// Secrets are permanently out of scope (§7), and so are tasks — a task is a
-// statement about work in *this* node's process, and a replicated "running"
-// task from a node that is down is worse than no record.
+// Deliberately absent: multi-master and conflict resolution (one primary per
+// table, forward-only), secrets (§7), and tasks — a replicated "running" task
+// from a node that is down is worse than no record.
 package sync
 
 import (

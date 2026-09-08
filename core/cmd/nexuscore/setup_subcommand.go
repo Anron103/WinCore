@@ -25,31 +25,16 @@ import (
 // that need a person — connecting bots and configuring the rest in the
 // dashboard.
 //
-// # Why this exists as a subcommand and not a script
+// The steps were correct and spread across SETUP.md, a compose comment and the
+// boot errors naming one migration each — a dozen commands whose order an
+// operator gets wrong once, after which the failure looks like a defect in
+// Core. This is a subcommand rather than a second executable because the binary
+// already carries the schema, and `nexuscore module <id>` established that it
+// dispatches on its first argument.
 //
-// The steps it performs were previously spread across SETUP.md §3, §4 and §12,
-// docker-compose.dev.yml's comment about re-running psql, and the error
-// messages Core prints at boot naming one migration file each. Every one of
-// them was correct and none of them ran. An operator following them types a
-// dozen commands and gets the order wrong once; the failure then looks like a
-// defect in Core, because Core is what prints the error.
-//
-// It is a subcommand of the same binary rather than a second executable because
-// the binary already carries everything it needs — the schema is embedded, and
-// `nexuscore module <id>` established that this executable dispatches on its
-// first argument. A separate installer would be a second thing to ship, version
-// and keep in step with the schema it applies.
-//
-// # What it deliberately does not do
-//
-// It does not start the database. `docker compose up` is one command, it is in
-// the operator's shell history, and a Core that owned a container lifecycle
-// would have to answer for a container it did not create, cannot see the logs
-// of, and must not delete. Detecting and reporting is the useful half; the
-// destructive half stays where the operator can see it.
-//
-// It does not start Core either. Setup finishing and Core running are different
-// states and an operator is entitled to look at the configuration between them.
+// It starts neither the database nor Core. Detecting and reporting is the
+// useful half; owning a container this did not create, and the state between
+// "configured" and "running", both stay where the operator can see them.
 //
 // Exit status follows the convention the rest of this repository uses:
 // 0 for "done", 1 for "a step did not hold", 2 for "could not run".

@@ -4,22 +4,11 @@ import "net/http"
 
 // bus.go is GET /api/v1/bus: what the event bus is doing right now.
 //
-// It exists because the bus's central trade-off is invisible from outside the
-// process. The bus **drops rather than blocks** when a subscriber's buffer is
-// full — deliberately, so one slow subscriber cannot stall a webhook handler
-// (docs/ARCHITECTURE.md §4) — and until KB-8 that drop was silent. KB-8 made it
-// observable *in-process*: a counter per subscription, a total, and a log line
-// on the first drop. What it left was that nothing exposed any of it over HTTP,
-// so "is this Core losing events" could only be answered by reading the log of
-// a machine you might not be on.
-//
-// It is the same question `GET /api/v1/rules/budget` answers for the rule
-// engine, and `GET /api/v1/scenarios/stats` for the scenario engine: why did
-// something not happen, answerable without a log.
-//
-// Read-only, and behind the admin token like everything else — a subscription
-// pattern says which topics a deployment cares about, which is more than a
-// stranger needs to know.
+// The bus drops rather than blocks when a subscriber's buffer is full
+// (docs/ARCHITECTURE.md §4), and KB-8 made that countable in-process but not
+// readable from anywhere else. This is the same door rules/budget and
+// scenarios/stats are: why did something not happen, answerable without
+// reading the log of a machine you may not be on. Read-only, admin token.
 
 // busResponse is what GET /api/v1/bus returns.
 //

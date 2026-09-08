@@ -300,21 +300,9 @@ func (m *Manager) Start(ctx context.Context, name string) error {
 		}
 		return fmt.Errorf("%w: %q is already %s%s", ErrAlreadyRunning, name, was, hint)
 	}
-	// Claim the start before releasing the lock, so two concurrent Starts
-	// cannot both get past the guard.
-	//
-	// This used to write StatusRegistered, which is the status a module *starts
-	// life in* — so the guard above, which refuses only running and unhealthy,
-	// let a second Start straight through and the comment described a protection
-	// the code did not provide. Two Starts then both spawned a process and both
-	// overwrote the references to the other: KB-4's failure mode, which had no
-	// recovery short of restarting Core.
-	//
-	// StatusStarting is a real claim because the guard refuses it. It also
-	// closes an observability gap that cost a Windows run: `registered` meant
-	// both "never started" and "starting right now", so an operator reading
-	// GET /api/v1/modules during a slow start could not tell a module that had
-	// not been asked to start from one that was busy doing it.
+	// Claim the start before releasing the lock, so two concurrent Starts cannot
+	// both get past the guard above. StatusStarting's own doc says why it is
+	// that status and not StatusRegistered.
 	e.status = StatusStarting
 	e.started = true
 	m.mu.Unlock()
