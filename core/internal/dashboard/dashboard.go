@@ -10,6 +10,7 @@ import (
 	"embed"
 	"io/fs"
 	"net/http"
+	"path"
 	"strings"
 )
 
@@ -54,6 +55,16 @@ func Handler() http.Handler {
 //
 // The assets carry no secret — the dashboard asks the operator for the token
 // and holds it in memory — and a login page behind a login is not a login page.
+//
+// The path is cleaned first, and that is not tidiness. r.URL.Path is whatever
+// the client sent: "//api/v1/secrets" does not start with "/api/", and neither
+// does "/x/../api/v1/secrets", so both used to answer "static" — exempt from
+// the admin token. Nothing is disclosed today only because http.ServeMux
+// answers a 307 to the clean path or falls through to the file server, which
+// makes this guard's correctness a property of a component it does not own. A
+// reverse proxy that rewrites, a second mux, or a change to the GET / fallback
+// would turn it into an unauthenticated admin route.
 func IsStatic(r *http.Request) bool {
-	return !strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/healthz"
+	p := path.Clean("/" + strings.TrimLeft(r.URL.Path, "/"))
+	return !strings.HasPrefix(p, "/api/") && p != "/healthz"
 }
