@@ -2,7 +2,6 @@ package folderkit
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 )
 
@@ -66,7 +65,3 @@ func (d *Dir) ParseReadRequest(payload []byte) (ReadRequest, error) {
 	req.Path = clean
 	return req, nil
 }
-
-// Ensure the errors.Is chain works for a caller that wants to tell an empty
-// payload from a malformed one.
-var _ = errors.Is
