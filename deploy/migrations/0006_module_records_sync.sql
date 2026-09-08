@@ -102,7 +102,18 @@ ALTER TABLE module_records
 --       FOR TABLE module_records WHERE (sync_scope = 'global');
 --
 --   CREATE PUBLICATION "nexuscore_sync_all"
---       FOR TABLE module_records WHERE (sync_scope <> 'local-only');
+--       FOR TABLE module_records WHERE (sync_scope IN ('module-match', 'global'));
+--
+--   Enumerated, not "sync_scope <> 'local-only'", even though today the two
+--   select exactly the same rows. The negation was the first version and
+--   core/internal/sync rejected it: under it a scope this build does not know
+--   about — a fourth one added later, a hand-written INSERT that predates the
+--   CHECK constraint — is not local-only, so it matches, and an aggregate node
+--   ships it. A value nothing in this system can interpret would replicate by
+--   default. This file said the negation while Core issued the enumeration, so
+--   an operator who built it by hand got the unsafe filter, and
+--   EnsurePublications skips a publication whose name already exists — it would
+--   never have been repaired.
 --
 --   -- one per entry in NEXUSCORE_MODULES:
 --   CREATE PUBLICATION "nexuscore_sync_module_<module_id>"
