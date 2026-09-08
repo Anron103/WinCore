@@ -364,6 +364,15 @@ func (e *Engine) onReadResult(evt eventbus.Event) {
 		return
 	}
 	moduleID := topicModuleID(evt.Topic)
+	if moduleID == "" {
+		// Not a "module.<id>.read_result", so there is no folder module to
+		// address. Without this the source became ":path", which
+		// splitFolderSource then rejects when a capture tries to write back —
+		// with no log line, so the note simply stopped receiving its captures.
+		e.logger.Debug("scenario: read result on a topic with no module id; ignored",
+			"topic", evt.Topic, "path", res.Path)
+		return
+	}
 	source := moduleID + ":" + res.Path
 
 	name, err := SlugName(res.Path)
@@ -407,6 +416,15 @@ func (e *Engine) onMessage(ctx context.Context, evt eventbus.Event) {
 	}
 	haystack := strings.ToLower(content)
 	moduleID := topicModuleID(evt.Topic)
+	if moduleID == "" {
+		// A rule republish or a webhook topic can end ".message_received"
+		// without being under "module.". Answering it published the malformed
+		// "module..send_request", spent a reply budget slot and persisted a
+		// junk event. onFileChanged has guarded this since it was written.
+		e.logger.Debug("scenario: message on a topic with no module id; ignored",
+			"topic", evt.Topic)
+		return
+	}
 
 	replied := false
 	for _, sc := range e.Scenarios() {

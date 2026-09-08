@@ -842,3 +842,52 @@ func TestLoadStopsAtTheScenarioCeiling(t *testing.T) {
 		}
 	}
 }
+
+// ---------------------------------------------------------------- BUG-13
+
+// onMessage and onReadResult took topicModuleID(evt.Topic) and used it without
+// checking, where onFileChanged already guards. Any event on a topic ending
+// ".message_received" that is not under "module." — a rule republish, a webhook
+// topic — made the engine publish the malformed "module..send_request", consume
+// a reply budget slot and persist a junk event. On the read path the source
+// became ":path", which splitFolderSource then rejects with no log line, so
+// captures for that note silently stop being written back.
+func TestAnEventOutsideTheModuleNamespaceIsIgnored(t *testing.T) {
+	e, bus, _ := newTestEngine(t)
+	sc, err := Parse("bot-rules", "notepadpp:a.txt", "input \"foo\"\noutput \"bar\"")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Load(sc)
+
+	sub := bus.Subscribe("*")
+	defer bus.Unsubscribe(sub)
+
+	// A message on a topic with no module id, then a read result the same way.
+	bus.Publish(context.Background(), eventbus.Event{
+		ID: "1", Topic: "webhook.message_received", Source: "webhook",
+		Payload: []byte(`{"channel_id":"1","content":"foo","author_bot":false}`),
+	})
+	bus.Publish(context.Background(), eventbus.Event{
+		ID: "2", Topic: "rules.read_result", Source: "rules",
+		Payload: []byte(`{"path":"note.txt","content":"input \"zzz\"\noutput \"nope\""}`),
+	})
+	// Then one that is addressed properly. The engine handles events in order
+	// on one goroutine, so this reply arriving means both of the above are done
+	// — which is what makes asserting an absence meaningful.
+	bus.Publish(context.Background(), eventbus.Event{
+		ID: "3", Topic: "module.discord.message_received", Source: "discord",
+		Payload: []byte(`{"channel_id":"1","content":"foo","author_bot":false}`),
+	})
+	if _, ok := waitFor(t, sub, "module.discord.send_request"); !ok {
+		t.Fatal("the properly addressed message was not answered")
+	}
+
+	replies, _, _ := e.Stats()
+	if replies != 1 {
+		t.Errorf("replies = %d, want 1: an event with no module id spent a budget slot", replies)
+	}
+	if n := len(e.Scenarios()); n != 1 {
+		t.Errorf("scenarios = %d, want 1: a read result with no module id loaded one under \":path\"", n)
+	}
+}
