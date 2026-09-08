@@ -230,9 +230,6 @@ func RedactPeerAddrs(addrs []string) []string {
 	return out
 }
 
-// Role is this node's own role.
-func (m *Manager) Role() cluster.Role { return m.role }
-
 // Participates reports whether this node takes part in replication at all.
 // False for client-only, and that is checked here — at the point of service —
 // rather than only at startup, so the answer cannot drift from the role being
