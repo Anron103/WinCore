@@ -34,12 +34,30 @@ func (s *Server) handleListModules(w http.ResponseWriter, _ *http.Request) {
 	s.writeJSON(w, http.StatusOK, s.modules.List())
 }
 
-// handleListEvents is GET /api/v1/events?limit=N (default 100).
+// defaultEventLimit is what GET /api/v1/events answers with when nothing asks
+// for a number, and maxEventLimit is the most it will answer with at all.
+//
+// The ceiling exists because there was none: pgstore applies LIMIT only when
+// the value is > 0, so ?limit=1000000000 loaded the entire events table into
+// memory and JSON-encoded it. The route is admin-authenticated, so that is
+// self-inflicted rather than anonymous — but handleListRuns already bounds
+// itself and this bounded nothing, and "an operator can take their own Core
+// down with a URL" is not a property worth keeping.
+//
+// A larger number is clamped rather than refused: the caller asked for "as much
+// as you have", and answering with as much as is sane is more useful than a 400
+// about a limit they did not know existed.
+const (
+	defaultEventLimit = 100
+	maxEventLimit     = 1000
+)
+
+// handleListEvents is GET /api/v1/events?limit=N (default 100, capped at 1000).
 func (s *Server) handleListEvents(w http.ResponseWriter, r *http.Request) {
-	limit := 100
+	limit := defaultEventLimit
 	if raw := r.URL.Query().Get("limit"); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
-			limit = n
+			limit = min(n, maxEventLimit)
 		}
 	}
 
