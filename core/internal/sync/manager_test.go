@@ -368,6 +368,11 @@ func TestRedactPeerAddr(t *testing.T) {
 		"host=10.0.0.2 password=hunter2 dbname=nexuscore":  "host=10.0.0.2 password=*** dbname=nexuscore",
 		"host=10.0.0.2 dbname=nexuscore password=hunter2":  "host=10.0.0.2 dbname=nexuscore password=***",
 		"host=10.0.0.2 password='hu nter2' dbname=nc":      "host=10.0.0.2 password=*** dbname=nc",
+		// A conninfo using client-cert auth carries two secrets, and
+		// "sslpassword=" ends in "password=" — so a scan that stops at the
+		// first match lands inside the wrong keyword. Both must go.
+		"host=h sslpassword=certpw password=hunter2 dbname=n": "host=h sslpassword=*** password=*** dbname=n",
+		"host=h sslpassword=certpw dbname=n":                  "host=h sslpassword=*** dbname=n",
 		// Nothing to redact: left exactly as it was, so the log line is still
 		// the address somebody configured.
 		"postgres://user@10.0.0.2:5432/nexuscore": "postgres://user@10.0.0.2:5432/nexuscore",
@@ -384,6 +389,8 @@ func TestRedactPeerAddr(t *testing.T) {
 		"postgres://user:hunter2@10.0.0.2:5432/nexuscore",
 		"host=10.0.0.2 password=hunter2 dbname=nexuscore",
 		"host=10.0.0.2 password='hunter2' dbname=nexuscore",
+		"host=10.0.0.2 sslpassword=hunter2 dbname=nexuscore",
+		"host=10.0.0.2 sslpassword=hunter2 password=hunter2 dbname=nexuscore",
 	} {
 		if strings.Contains(RedactPeerAddr(addr), "hunter2") {
 			t.Errorf("RedactPeerAddr(%q) still contains the password", addr)

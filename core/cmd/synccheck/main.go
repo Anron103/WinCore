@@ -372,7 +372,11 @@ func checkTwoNodes(coreBin, dsnA, dsnB string) error {
 	// it must not reach the log whether or not the real test databases happen
 	// to need one. Port 1 refuses immediately rather than hanging, so this
 	// costs no startup time.
-	const deadPeer = "host=127.0.0.1 port=1 dbname=nexuscore password=" + peerPassword
+	// Both secrets, in the order that used to defeat the redactor: "sslpassword="
+	// ends in "password=", so a scan that stopped at the first match found this
+	// one, decided it was not a keyword, and logged the whole string.
+	const deadPeer = "host=127.0.0.1 port=1 dbname=nexuscore sslpassword=" + peerPassword +
+		" password=" + peerPassword
 
 	stopB, logB, err := startCore(coreBin, coreConfig{
 		dsn: dsnB, role: "server", modules: modulesB, peers: []string{dsnA, deadPeer}, sync: true,

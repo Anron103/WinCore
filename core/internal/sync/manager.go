@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"nexuscore/core/internal/cluster"
@@ -205,38 +206,20 @@ func RedactPeerAddr(addr string) string {
 		return addr[:i+3] + userinfo[:colon+1] + mask + rest[at:]
 	}
 
-	// Keyword form. Values may be single-quoted, so the scan ends at the first
-	// unquoted space rather than at the first space.
-	lower := strings.ToLower(addr)
-	i := strings.Index(lower, "password=")
-	if i < 0 {
-		return addr
-	}
-	// Only a real keyword, not the tail of another one such as
-	// "sslpassword=" — which is a different setting and also a secret, but is
-	// not what this branch is looking at.
-	if i > 0 && addr[i-1] != ' ' && addr[i-1] != '\t' {
-		return addr
-	}
-	j := i + len("password=")
-	if j < len(addr) && addr[j] == '\'' {
-		j++
-		for j < len(addr) && addr[j] != '\'' {
-			if addr[j] == '\\' {
-				j++
-			}
-			j++
-		}
-		if j < len(addr) {
-			j++
-		}
-	} else {
-		for j < len(addr) && addr[j] != ' ' && addr[j] != '\t' {
-			j++
-		}
-	}
-	return addr[:i] + "password=" + mask + addr[j:]
+	// Keyword form. *Every* occurrence is redacted, not the first: "sslpassword="
+	// ends in "password=", so a scan that stopped at the first match landed
+	// inside the wrong keyword, decided it was not one, and returned the whole
+	// string — with both secrets still in it. sslpassword is a different
+	// setting and just as much a secret, so it goes too.
+	return keywordPassword.ReplaceAllString(addr, "${1}${2}"+mask)
 }
+
+// keywordPassword matches one libpq password keyword and its value: a keyword
+// boundary, "password=" or "sslpassword=", and then either a single-quoted
+// value — backslash escapes included, an unterminated quote tolerated — or a
+// bare one running to the next space. Quoting is why the value cannot simply
+// end at the first space.
+var keywordPassword = regexp.MustCompile(`(^|[ \t])((?:ssl)?password=)(?:'(?:[^'\\]|\\.)*'?|[^ \t]*)`)
 
 // RedactPeerAddrs is RedactPeerAddr over a list.
 func RedactPeerAddrs(addrs []string) []string {
