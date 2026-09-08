@@ -258,6 +258,14 @@ func (m *Manager) StartAll(ctx context.Context) error {
 // 500 — the request was understood and refused, not broken.
 var ErrAlreadyRunning = errors.New("module: already running")
 
+// ErrStillStarting reports that the module has not finished coming up.
+//
+// Stop returns it rather than stopping the module, for the reason Start refuses
+// StatusStarting: a Start that is in flight is holding a spawn-and-dial that
+// takes seconds, and tearing it down from underneath leaves Start's tail to
+// write its result over the teardown. Two admin requests were enough.
+var ErrStillStarting = errors.New("module: still starting")
+
 // Start starts a single already-registered module by name.
 //
 // Starting a module that is already running is **refused**, not attempted.
@@ -318,6 +326,15 @@ func (m *Manager) Start(ctx context.Context, name string) error {
 		e.status, e.err = StatusFailed, err
 		return fmt.Errorf("module: %q failed to start: %w", name, err)
 	}
+	if !e.started {
+		// StopAll ran while this Start was in flight and has already stopped
+		// the module — which is the right thing for it to do at shutdown, since
+		// it acts on `started` and `started` was true. Writing StatusRunning
+		// here would leave the pair contradicting itself: List() says running,
+		// `started` says no, and the next StopAll walks straight past a process
+		// that is still alive.
+		return nil
+	}
 	e.status, e.err = StatusRunning, nil
 	return nil
 }
@@ -338,13 +355,16 @@ func (m *Manager) Start(ctx context.Context, name string) error {
 func (m *Manager) Stop(ctx context.Context, name string) error {
 	m.mu.RLock()
 	e, ok := m.entries[name]
-	started := false
+	started, status := false, Status("")
 	if ok {
-		started = e.started
+		started, status = e.started, e.status
 	}
 	m.mu.RUnlock()
 	if !ok {
 		return fmt.Errorf("module: %q is not registered", name)
+	}
+	if status == StatusStarting {
+		return fmt.Errorf("%w: %q is still starting; wait for it to finish, then stop it", ErrStillStarting, name)
 	}
 	if !started {
 		return nil

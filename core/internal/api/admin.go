@@ -82,6 +82,12 @@ func (s *Server) handleStopModule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.modules.Stop(r.Context(), name); err != nil {
+		// Still starting is a refusal, not a breakage — handleStartModule's
+		// argument for ErrAlreadyRunning, applied to the other half of the pair.
+		if errors.Is(err, module.ErrStillStarting) {
+			s.writeError(w, http.StatusConflict, err.Error())
+			return
+		}
 		s.logger.Error("api: failed to stop module", "error", err, "module", name)
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return
