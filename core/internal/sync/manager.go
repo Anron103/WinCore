@@ -413,7 +413,9 @@ type PeerReport struct {
 	// MissingModules is Missing's answer for that peer.
 	MissingModules []string
 
-	// Action is what happened: "created", "replaced" or "unchanged".
+	// Action is what happened: "created", "replaced", "unchanged", "dropped",
+	// or "dropped-not-replaced" — a replace whose create failed after the drop
+	// had committed, which is the one value that means data is being lost.
 	Action string
 }
 
@@ -506,6 +508,7 @@ func (m *Manager) applyPeer(ctx context.Context, db Applier, peer cluster.Node) 
 		return pr, nil
 	}
 
+	replacing := false
 	if exists {
 		if sameSet(current, want) {
 			pr.Action = "unchanged"
@@ -520,13 +523,30 @@ func (m *Manager) applyPeer(ctx context.Context, db Applier, peer cluster.Node) 
 		if err := db.DropSubscription(ctx, name); err != nil {
 			return pr, fmt.Errorf("sync: peer %s: %w", name, err)
 		}
-		pr.Action = "replaced"
-	} else {
-		pr.Action = "created"
+		replacing = true
 	}
 
 	if err := db.CreateSubscription(ctx, name, peer.Addr, want); err != nil {
+		if replacing {
+			// The drop has already committed, so this node now has *no*
+			// subscription to that peer — and copy_data = false means there is
+			// no back-fill, so everything written there from this moment until
+			// a restart that succeeds is lost for good. Saying so is the whole
+			// job of this branch: the action was set to "replaced" before the
+			// create was attempted, which made one error line the only trace of
+			// a window nothing else records.
+			pr.Action = "dropped-not-replaced"
+			return pr, fmt.Errorf("sync: peer %s: the old subscription was dropped and the new one "+
+				"could not be created, so this node has no subscription to that peer and nothing "+
+				"written there is being replicated until this succeeds — and there is no back-fill "+
+				"(copy_data = false), so that window is lost: %w", name, err)
+		}
 		return pr, fmt.Errorf("sync: peer %s: %w", name, err)
+	}
+	if replacing {
+		pr.Action = "replaced"
+	} else {
+		pr.Action = "created"
 	}
 	return pr, nil
 }

@@ -430,6 +430,7 @@ type fakeApplier struct {
 	existingPubs []string
 	peerPubs     map[string][]string
 	peerErr      map[string]error
+	createErr    map[string]error
 
 	subs map[string][]string
 
@@ -438,9 +439,10 @@ type fakeApplier struct {
 
 func newFakeApplier() *fakeApplier {
 	return &fakeApplier{
-		peerPubs: map[string][]string{},
-		peerErr:  map[string]error{},
-		subs:     map[string][]string{},
+		peerPubs:  map[string][]string{},
+		peerErr:   map[string]error{},
+		createErr: map[string]error{},
+		subs:      map[string][]string{},
 	}
 }
 
@@ -483,6 +485,9 @@ func (f *fakeApplier) SubscriptionPublications(_ context.Context, name string) (
 
 func (f *fakeApplier) CreateSubscription(_ context.Context, name, _ string, pubs []string) error {
 	f.log = append(f.log, "create:"+name)
+	if err := f.createErr[name]; err != nil {
+		return err
+	}
 	f.subs[name] = pubs
 	return nil
 }
@@ -677,5 +682,40 @@ func TestApplyChecksReadinessFirst(t *testing.T) {
 	}
 	if strings.Join(f.log, ",") != "ready" {
 		t.Fatalf("Apply did %v after the readiness check failed", f.log)
+	}
+}
+
+// Replacing a subscription is drop-then-create, and the drop commits first. If
+// the create fails the peer is left with no subscription at all — and with
+// copy_data = false there is no back-fill, so everything written on that peer
+// from that moment until a restart that succeeds is lost permanently. The only
+// visible symptom was one error line that said nothing about any of it.
+func TestAFailedReplaceNamesTheDataLossWindow(t *testing.T) {
+	peer := "host=10.0.0.2 dbname=nexuscore"
+	name := SubscriptionName(peer)
+	f := newFakeApplier()
+	f.peerPubs[peer] = []string{PubGlobal, PubAll, "nexuscore_sync_module_discord"}
+	f.subs[name] = []string{PubGlobal, "nexuscore_sync_module_discord"}
+	f.createErr[name] = errors.New("connection refused")
+
+	agg, err := New(Config{
+		Role:    cluster.RoleServerAggregate,
+		Modules: []string{"discord"},
+		Peers:   []cluster.Node{{ID: peer, Addr: peer}},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := agg.Apply(context.Background(), f); err == nil {
+		t.Fatal("Apply hid a replace that left the peer with no subscription")
+	} else {
+		for _, want := range []string{name, "no subscription", "back-fill"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("the error does not mention %q, so the log does not name the window: %v", want, err)
+			}
+		}
+	}
+	if _, ok := f.subs[name]; ok {
+		t.Fatal("the subscription survived, so this test is not exercising the drop")
 	}
 }
