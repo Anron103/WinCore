@@ -2,8 +2,10 @@ package grpcmodule
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -126,5 +128,44 @@ func TestSecretsScopedToModule(t *testing.T) {
 	miss, err := c.GetSecret(ctx, &modulev1.GetSecretRequest{Key: "ping.absent"})
 	if err != nil || miss.GetFound() {
 		t.Fatalf("missing key: err=%v found=%v", err, miss.GetFound())
+	}
+}
+
+// failingSaveStore is a memstore whose SaveEvent always fails, which is what
+// makes the order of publish and save observable.
+type failingSaveStore struct {
+	*memstore.Store
+}
+
+func (failingSaveStore) SaveEvent(context.Context, eventbus.Event) error {
+	return errors.New("store is down")
+}
+
+// BUG-07: the gRPC ingest path published first and saved second, returning
+// codes.Internal when the save failed. The module then sees an error and
+// retries — while every subscriber (SSE clients, rules, workflows, scenarios)
+// has already acted on the event, so the retry duplicates it. api/webhooks.go
+// does it the other way round, and coreservice.go's own comment claimed to
+// mirror that.
+func TestPublishEventSavesBeforeItPublishes(t *testing.T) {
+	bus := eventbus.New(8)
+	sub := bus.Subscribe("*")
+	defer bus.Unsubscribe(sub)
+
+	st := memstore.New()
+	c := newCoreService("ping", module.Deps{
+		Bus: bus, Store: failingSaveStore{st}, Secrets: newMemSecrets(), Tasks: st,
+	})
+
+	_, err := c.PublishEvent(context.Background(), &modulev1.PublishEventRequest{
+		Event: &modulev1.Event{Topic: "module.ping.started", Payload: []byte("hi")},
+	})
+	wantCode(t, err, codes.Internal)
+
+	select {
+	case evt := <-sub.C():
+		t.Fatalf("the event reached the bus although the save failed, so the module's "+
+			"retry will duplicate it for every subscriber: %+v", evt)
+	case <-time.After(100 * time.Millisecond):
 	}
 }

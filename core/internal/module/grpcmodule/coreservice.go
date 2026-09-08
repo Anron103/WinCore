@@ -44,8 +44,18 @@ func newCoreService(moduleID string, deps module.Deps) *coreService {
 	return &coreService{moduleID: moduleID, deps: deps}
 }
 
-// PublishEvent publishes onto Core's event bus and persists via Core's store,
-// mirroring the in-process HTTP path (publish, then save). The event's topic
+// PublishEvent persists via Core's store and then publishes onto Core's event
+// bus, in that order, mirroring api/webhooks.go.
+//
+// The order is the contract, not a detail. Publishing first and saving second
+// meant that when the save failed the module got an error and retried — while
+// every subscriber, SSE clients and the rule, workflow and scenario engines
+// among them, had already acted on the event. The retry then duplicated it.
+// Two ingestion paths disagreeing about that invariant is worse than either
+// order, and the comment here used to document the one that was not
+// implemented.
+//
+// The event's topic
 // must sit in this module's own "module.<module_id>." namespace — Core sets
 // Source from the bound identity and rejects any other topic, so a module can
 // neither impersonate another module nor forge a "webhook.*" event.
@@ -81,12 +91,12 @@ func (c *coreService) PublishEvent(ctx context.Context, req *modulev1.PublishEve
 		evt.CreatedAt = time.Now().UTC()
 	}
 
-	c.deps.Bus.Publish(ctx, evt)
 	if c.deps.Store != nil {
 		if err := c.deps.Store.SaveEvent(ctx, evt); err != nil {
 			return nil, status.Errorf(codes.Internal, "publish event: save: %v", err)
 		}
 	}
+	c.deps.Bus.Publish(ctx, evt)
 	return &modulev1.PublishEventResponse{Event: eventToProto(evt)}, nil
 }
 
