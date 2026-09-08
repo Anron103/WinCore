@@ -9,10 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"regexp"
 	"sync"
 	"time"
 
+	"nexuscore/core/internal/enginekit"
 	"nexuscore/core/internal/eventbus"
 	"nexuscore/core/internal/secrets"
 	"nexuscore/core/internal/store"
@@ -171,28 +171,26 @@ func NewManager(deps Deps) *Manager {
 	}
 }
 
-// nameRE is the shape a module id must have. Lowercase letters, digits and
-// hyphens, starting with a letter.
-//
-// It matters because the id is not just a label: it is interpolated into
-// environment variable names (NEXUSCORE_MODULE_<NAME>_COMMAND), event topic
-// prefixes (module.<id>.), and secret key prefixes (<id>.). A dot in an id
-// would silently redraw the topic namespace it is meant to scope — "a.b"
-// publishing "module.a.b.thing" is indistinguishable from module "a"
-// publishing "b.thing" — and an empty or leading-dot id produces keys that do
-// not mean what they look like. The id is operator-supplied through
-// NEXUSCORE_MODULES, so "nobody would do that" is not a guarantee.
-var nameRE = regexp.MustCompile(`^[a-z][a-z0-9-]{0,63}$`)
-
 // ValidName reports whether name is a usable module id, with an error naming
 // what is wrong when it is not. Called from config (so a bad id is a boot
 // error naming the setting) and from Register (so no other path can slip one
 // past).
+//
+// The shape is enginekit.NameRE's: lowercase letters, digits and hyphens,
+// starting with a letter. It matters because the id is not just a label — it is
+// interpolated into environment variable names
+// (NEXUSCORE_MODULE_<NAME>_COMMAND), event topic prefixes (module.<id>.), and
+// secret key prefixes (<id>.). A dot in an id would silently redraw the topic
+// namespace it is meant to scope ("a.b" publishing "module.a.b.thing" is
+// indistinguishable from module "a" publishing "b.thing"), and an empty or
+// leading-dot id produces keys that do not mean what they look like. The id is
+// operator-supplied through NEXUSCORE_MODULES, so "nobody would do that" is not
+// a guarantee.
 func ValidName(name string) error {
 	if name == "" {
 		return fmt.Errorf("module: id is empty")
 	}
-	if !nameRE.MatchString(name) {
+	if !enginekit.ValidName(name) {
 		return fmt.Errorf(
 			"module: id %q is not usable: it must be 1-64 characters of lowercase "+
 				"letters, digits and hyphens, starting with a letter. The id becomes an "+

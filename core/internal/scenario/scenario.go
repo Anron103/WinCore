@@ -29,8 +29,9 @@ package scenario
 
 import (
 	"fmt"
-	"regexp"
 	"strings"
+
+	"nexuscore/core/internal/enginekit"
 )
 
 // The five directives. They are the whole language.
@@ -60,12 +61,6 @@ const (
 	MaxGiveRecords = 16
 	MaxGiveChars   = 1500
 )
-
-// nameRE is the shape a scenario name and a dataset name must have. It is
-// module.ValidName's expression, for a related reason: a dataset name becomes
-// part of a record_type ("scenario.<dataset>"), so a dot in it would redraw
-// that namespace, and a scenario name is what an operator types to find one.
-var nameRE = regexp.MustCompile(`^[a-z][a-z0-9-]{0,63}$`)
 
 // Give is a lookup into what a Capture stored: "give"<dataset>: <selector>"".
 //
@@ -126,7 +121,7 @@ func (s Scenario) Empty() bool { return len(s.Replies) == 0 && len(s.Captures) =
 // system is trying not to have.
 func Parse(name, source, text string) (Scenario, error) {
 	sc := Scenario{Name: name, Source: source}
-	if !nameRE.MatchString(name) {
+	if !enginekit.ValidName(name) {
 		return Scenario{}, fmt.Errorf("scenario: name %q is not usable: it must be 1-64 "+
 			"characters of lowercase letters, digits and hyphens, starting with a letter", name)
 	}
@@ -207,7 +202,7 @@ func Parse(name, source, text string) (Scenario, error) {
 				// The documented meaning of store "": this note's own name.
 				dataset = name
 			}
-			if !nameRE.MatchString(dataset) {
+			if !enginekit.ValidName(dataset) {
 				return Scenario{}, fmt.Errorf("scenario %s, line %d: store %q is not usable as a "+
 					"dataset name: it must be 1-64 characters of lowercase letters, digits and "+
 					"hyphens, starting with a letter (it becomes part of a record type)",
@@ -358,7 +353,7 @@ func withoutGives(arg string) string {
 func parseGive(body string) (Give, error) {
 	dataset, selector, _ := strings.Cut(body, ":")
 	g := Give{Dataset: strings.TrimSpace(dataset), Selector: strings.TrimSpace(selector)}
-	if !nameRE.MatchString(g.Dataset) {
+	if !enginekit.ValidName(g.Dataset) {
 		return Give{}, fmt.Errorf("give %q does not name a usable dataset: it must be 1-64 "+
 			"characters of lowercase letters, digits and hyphens, starting with a letter — and it "+
 			"can only name a dataset some store directive created", body)
@@ -422,7 +417,7 @@ func SlugName(fileName string) (string, error) {
 	// A name has to start with a letter: "2026-notes" would be refused by the
 	// same rule that protects a record type, and trimming the digits off is
 	// worse than saying so.
-	if !nameRE.MatchString(name) {
+	if !enginekit.ValidName(name) {
 		return "", fmt.Errorf("scenario: %q does not give a usable scenario name (%q); "+
 			"name the file with letters, digits and hyphens, starting with a letter",
 			fileName, name)

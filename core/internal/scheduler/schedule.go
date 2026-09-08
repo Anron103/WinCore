@@ -2,11 +2,11 @@ package scheduler
 
 import (
 	"fmt"
-	"regexp"
 	"strings"
 	"time"
 
 	"github.com/robfig/cron/v3"
+	"nexuscore/core/internal/enginekit"
 )
 
 // TopicPrefix and topicSuffix bracket every topic this package publishes on.
@@ -29,13 +29,6 @@ const topicSuffix = ".fired"
 // without looking anything up, and two schedules can never contend for one
 // topic.
 func TopicFor(name string) string { return TopicPrefix + name + topicSuffix }
-
-// nameRE is the same shape as module.ValidName's, and for the same reason: the
-// name is interpolated into a topic, so a dot in it would silently redraw the
-// namespace ("scheduler.a.b.fired" is indistinguishable from a schedule named
-// "a" firing under a sub-topic) and a "*" would make the topic a pattern.
-// docs/KNOWN_BUGS.md KB-18 is the module-id version of this.
-var nameRE = regexp.MustCompile(`^[a-z][a-z0-9-]{0,63}$`)
 
 // specParser is the cron dialect this package accepts, used by both Validate
 // and the Scheduler so that a schedule which validated is a schedule that will
@@ -96,7 +89,7 @@ func (s Schedule) Validate() error {
 	if strings.TrimSpace(s.Name) == "" {
 		return fmt.Errorf("scheduler: name is required")
 	}
-	if !nameRE.MatchString(s.Name) {
+	if !enginekit.ValidName(s.Name) {
 		return fmt.Errorf(
 			"scheduler: name %q is not usable: it must be 1-64 characters of lowercase "+
 				"letters, digits and hyphens, starting with a letter. The name becomes the "+

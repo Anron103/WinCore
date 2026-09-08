@@ -2,8 +2,6 @@ package scenario
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -13,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"nexuscore/core/internal/enginekit"
 	"nexuscore/core/internal/eventbus"
 	"nexuscore/core/internal/store"
 )
@@ -57,6 +56,15 @@ const (
 // answers its own bot — is a log line rather than a rate-limit ban.
 const DefaultMaxRepliesPerMinute = 30
 
+// MaxScenarios bounds how many scenarios may be loaded at once.
+//
+// docs/SCENARIO_SPEC.md §7 has stated the number since it was written —
+// "Scenarios loaded | 64" — for the reason it states the per-scenario directive
+// limit: the matcher runs over every loaded scenario on every inbound message,
+// so the cost is the product of the two. Nothing enforced it, and the sources
+// come from a folder anybody with the folder can drop files into.
+const MaxScenarios = 64
+
 // Config configures New.
 type Config struct {
 	// Bus is the event bus to subscribe to and publish on. Required.
@@ -73,18 +81,23 @@ type Config struct {
 
 	// MaxRepliesPerMinute overrides DefaultMaxRepliesPerMinute. A negative
 	// value means unlimited, which has to be asked for explicitly.
+	//
+	// It bounds *actions*, not only replies: a capture spends the same budget,
+	// which is what SCENARIO_SPEC.md §6 asks for and what the name predates.
 	MaxRepliesPerMinute int
+
+	// MaxActionsTotal bounds how many actions this engine takes for the life of
+	// the process. Zero means unlimited. It is the half a per-minute window
+	// cannot provide — the control that survives a burst the window merely
+	// spreads out — and it is rules.Config.MaxActionsTotal's, deliberately.
+	MaxActionsTotal uint64
 
 	// Logger defaults to slog.Default().
 	Logger *slog.Logger
 }
 
-// EventSaver is the slice of store.Store this package needs. Stated as its own
-// one-method interface for the reason rules.EventSaver is: this package does
-// not depend on the event store, and store.Store satisfies it as-is.
-type EventSaver interface {
-	SaveEvent(ctx context.Context, evt eventbus.Event) error
-}
+// EventSaver is enginekit's, named here because it is part of Config's shape.
+type EventSaver = enginekit.EventSaver
 
 // Engine holds the compiled scenarios and answers inbound messages with them.
 //
@@ -100,13 +113,12 @@ type Engine struct {
 
 	sub eventbus.Subscription
 
+	limiter *enginekit.Limiter
+
 	mu        sync.RWMutex
 	scenarios map[string]Scenario // keyed by Source
 	replies   uint64
 	captures  uint64
-	refused   uint64
-	minute    []time.Time
-	perMin    int
 
 	stopOnce sync.Once
 	done     chan struct{}
@@ -124,13 +136,8 @@ func New(cfg Config) (*Engine, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	perMin := cfg.MaxRepliesPerMinute
-	switch {
-	case perMin == 0:
-		perMin = DefaultMaxRepliesPerMinute
-	case perMin < 0:
-		perMin = 0 // explicitly unlimited
-	}
+	limiter := enginekit.NewLimiter(cfg.MaxRepliesPerMinute, DefaultMaxRepliesPerMinute, cfg.MaxActionsTotal)
+	perMin, maxTotal := limiter.Limits()
 
 	e := &Engine{
 		bus:       cfg.Bus,
@@ -138,7 +145,7 @@ func New(cfg Config) (*Engine, error) {
 		events:    cfg.Events,
 		logger:    logger,
 		scenarios: map[string]Scenario{},
-		perMin:    perMin,
+		limiter:   limiter,
 		done:      make(chan struct{}),
 	}
 	// "*" for the rule engine's reason: the topics this cares about have a
@@ -146,7 +153,8 @@ func New(cfg Config) (*Engine, error) {
 	e.sub = cfg.Bus.Subscribe("*")
 	go e.run()
 
-	logger.Info("scenario: engine started", "max_replies_per_minute", perMin)
+	logger.Info("scenario: engine started",
+		"max_replies_per_minute", perMin, "max_actions_total", maxTotal)
 	return e, nil
 }
 
@@ -171,6 +179,13 @@ func (e *Engine) Load(sc Scenario) {
 			delete(e.scenarios, sc.Source)
 			e.logger.Info("scenario: removed", "source", sc.Source)
 		}
+		return
+	}
+	// Replacing a source is always allowed — editing a note at the ceiling must
+	// not be the thing that breaks. Adding one past it is not.
+	if _, replacing := e.scenarios[sc.Source]; !replacing && len(e.scenarios) >= MaxScenarios {
+		e.logger.Warn("scenario: not loaded; the loaded-scenario ceiling is reached",
+			"name", sc.Name, "source", sc.Source, "loaded", len(e.scenarios), "max", MaxScenarios)
 		return
 	}
 	e.scenarios[sc.Source] = sc
@@ -224,9 +239,10 @@ func (e *Engine) Scenarios() []Scenario {
 // Stats reports replies sent, captures written and actions refused by the
 // engine's own limit.
 func (e *Engine) Stats() (replies, captures, refused uint64) {
+	_, refused, _ = e.limiter.Counts()
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	return e.replies, e.captures, e.refused
+	return e.replies, e.captures, refused
 }
 
 func (e *Engine) run() {
@@ -305,7 +321,7 @@ func (e *Engine) onFileChanged(ctx context.Context, evt eventbus.Event) {
 		return
 	}
 	out := eventbus.Event{
-		ID:        newEventID(),
+		ID:        enginekit.NewEventID(),
 		Topic:     "module." + moduleID + suffixReadRequest,
 		Source:    SourceName,
 		Payload:   payload,
@@ -435,6 +451,20 @@ type capturedRecord struct {
 }
 
 func (e *Engine) capture(ctx context.Context, sc Scenario, c Capture, moduleID, content string, fields map[string]json.RawMessage) {
+	// A capture spends the same budget a reply does. It used to spend none: it
+	// wrote a record and published a write_request per matching message, checking
+	// nothing, so the restore SCENARIO_SPEC.md §6 names by hand — "a folder
+	// restore replaying a thousand notes must not become a thousand Discord
+	// messages" — was a thousand appends with only the reply half bounded.
+	if ok, reason := e.limiter.Allow(); !ok {
+		_, n, _ := e.limiter.Counts()
+		if n == 1 || n%100 == 0 {
+			e.logger.Warn("scenario: capture refused by the engine's own limit; nothing was stored",
+				"reason", reason, "scenario", sc.Name, "dataset", c.Store, "refused_so_far", n)
+		}
+		return
+	}
+
 	author, _ := asString(fields["author_username"])
 	payload, err := json.Marshal(capturedRecord{
 		Key:    c.Require,
@@ -509,7 +539,7 @@ func (e *Engine) noteCapture(ctx context.Context, sc Scenario, content string) {
 		return
 	}
 	out := eventbus.Event{
-		ID:        newEventID(),
+		ID:        enginekit.NewEventID(),
 		Topic:     "module." + moduleID + suffixWriteRequest,
 		Source:    SourceName,
 		Payload:   payload,
@@ -575,11 +605,8 @@ func splitFolderSource(source string) (moduleID, path string, ok bool) {
 // Fields a module does not recognise are ignored on its side, which is the
 // additive-only rule the proto contract already states.
 func (e *Engine) reply(ctx context.Context, sc Scenario, r Reply, moduleID string, evt eventbus.Event) {
-	if ok, reason := e.allow(); !ok {
-		e.mu.Lock()
-		e.refused++
-		n := e.refused
-		e.mu.Unlock()
+	if ok, reason := e.limiter.Allow(); !ok {
+		_, n, _ := e.limiter.Counts()
 		if n == 1 || n%100 == 0 {
 			e.logger.Warn("scenario: reply refused by the engine's own limit; nothing was sent",
 				"reason", reason, "scenario", sc.Name, "refused_so_far", n)
@@ -617,7 +644,7 @@ func (e *Engine) reply(ctx context.Context, sc Scenario, r Reply, moduleID strin
 	}
 
 	out := eventbus.Event{
-		ID:        newEventID(),
+		ID:        enginekit.NewEventID(),
 		Topic:     "module." + moduleID + suffixSendRequest,
 		Source:    SourceName,
 		Payload:   payload,
@@ -737,31 +764,6 @@ func join(values []string) string {
 
 func isRuneStart(b byte) bool { return b&0xC0 != 0x80 }
 
-// allow applies the rolling per-minute limit. It is rules.Engine.allow's window
-// for rules.Engine.allow's reason — a plain slice of timestamps answers "how
-// many in the last 60 seconds", where a token bucket permits a full-bucket
-// burst after an idle period, which is exactly the shape of the failure here.
-func (e *Engine) allow() (ok bool, reason string) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.perMin <= 0 {
-		return true, ""
-	}
-	cutoff := time.Now().Add(-time.Minute)
-	kept := e.minute[:0]
-	for _, t := range e.minute {
-		if t.After(cutoff) {
-			kept = append(kept, t)
-		}
-	}
-	e.minute = kept
-	if len(e.minute) >= e.perMin {
-		return false, "per-minute reply limit reached"
-	}
-	e.minute = append(e.minute, time.Now())
-	return true, ""
-}
-
 // topicModuleID pulls the module id out of "module.<id>.<verb>". It returns ""
 // for anything else, and every caller has already matched a suffix that only
 // module topics carry.
@@ -812,13 +814,4 @@ func asBool(raw json.RawMessage) bool {
 	}
 	var b bool
 	return json.Unmarshal(raw, &b) == nil && b
-}
-
-// newEventID matches the id format every other publish path produces.
-func newEventID() string {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		panic("scenario: crypto/rand unavailable: " + err.Error())
-	}
-	return hex.EncodeToString(b)
 }

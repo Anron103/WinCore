@@ -2,13 +2,12 @@ package rules
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"sync"
 	"time"
 
+	"nexuscore/core/internal/enginekit"
 	"nexuscore/core/internal/eventbus"
 )
 
@@ -29,18 +28,13 @@ const SourceName = "rules"
 // for and short enough that a loop stops before it is a problem.
 const DefaultMaxChainDepth = 3
 
-// EventSaver is the slice of store.Store the engine needs: persisting the
-// events it publishes. It is stated as its own one-method interface rather
-// than taking a store.Store so that this package does not depend on the
-// events/records store at all — store.Store satisfies it as-is.
+// EventSaver is enginekit's, named here because it is part of Config's shape.
 //
 // It matters that the engine saves: store.Store documents that SaveEvent is
 // called right after Publish "so what GET /api/v1/events returns matches what
 // the SSE stream announced". A rule-published event that reached the stream
 // but not the history would quietly break that.
-type EventSaver interface {
-	SaveEvent(ctx context.Context, evt eventbus.Event) error
-}
+type EventSaver = enginekit.EventSaver
 
 // NotifyFunc receives a match whose action is ActionNotify. Returning an
 // error only logs it — there is nothing to retry against and nowhere to
@@ -133,15 +127,12 @@ type Engine struct {
 
 	sub eventbus.Subscription
 
-	mu       sync.RWMutex
-	rules    []Rule
-	matches  uint64
-	dropped  uint64
-	limited  uint64
-	actions  uint64
-	minute   []time.Time
-	perMin   int
-	maxTotal uint64
+	limiter *enginekit.Limiter
+
+	mu      sync.RWMutex
+	rules   []Rule
+	matches uint64
+	dropped uint64
 
 	depths *chainDepths
 
@@ -172,13 +163,8 @@ func New(cfg Config) (*Engine, error) {
 		maxHops = *cfg.MaxChainDepth
 	}
 
-	perMin := cfg.MaxActionsPerMinute
-	switch {
-	case perMin == 0:
-		perMin = DefaultMaxActionsPerMinute
-	case perMin < 0:
-		perMin = 0 // explicitly unlimited
-	}
+	limiter := enginekit.NewLimiter(cfg.MaxActionsPerMinute, DefaultMaxActionsPerMinute, cfg.MaxActionsTotal)
+	perMin, _ := limiter.Limits()
 
 	e := &Engine{
 		bus:      cfg.Bus,
@@ -187,8 +173,7 @@ func New(cfg Config) (*Engine, error) {
 		notify:   cfg.Notify,
 		logger:   logger,
 		maxHops:  maxHops,
-		perMin:   perMin,
-		maxTotal: cfg.MaxActionsTotal,
+		limiter:  limiter,
 		depths:   newChainDepths(chainDepthMemory),
 		stopPoll: make(chan struct{}),
 		done:     make(chan struct{}),
@@ -206,7 +191,7 @@ func New(cfg Config) (*Engine, error) {
 	go e.run()
 
 	if cfg.ReloadInterval > 0 {
-		go e.poll(cfg.ReloadInterval)
+		go enginekit.Poll(e.stopPoll, cfg.ReloadInterval, e.logger, "rules", e.Reload)
 	}
 
 	e.logger.Info("rules: engine started",
@@ -214,40 +199,6 @@ func New(cfg Config) (*Engine, error) {
 		"reload_interval", cfg.ReloadInterval,
 		"max_actions_per_minute", perMin, "max_actions_total", cfg.MaxActionsTotal)
 	return e, nil
-}
-
-// allow reports whether the engine may take one more action now, applying the
-// rolling per-minute limit and the process-lifetime ceiling.
-//
-// The window is a plain slice of timestamps rather than a token bucket because
-// the honest question here is "how many actions in the last 60 seconds", and a
-// bucket answers a subtly different one — it permits a full-bucket burst after
-// an idle period, which is precisely the shape of the failure this is here to
-// stop (a folder quiet all night, then a restore at 3am). At 60/minute the
-// slice is 60 entries.
-func (e *Engine) allow() (ok bool, reason string) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	if e.maxTotal > 0 && e.actions >= e.maxTotal {
-		return false, "total action ceiling reached"
-	}
-	if e.perMin > 0 {
-		cutoff := time.Now().Add(-time.Minute)
-		kept := e.minute[:0]
-		for _, t := range e.minute {
-			if t.After(cutoff) {
-				kept = append(kept, t)
-			}
-		}
-		e.minute = kept
-		if len(e.minute) >= e.perMin {
-			return false, "per-minute rate limit reached"
-		}
-		e.minute = append(e.minute, time.Now())
-	}
-	e.actions++
-	return true, ""
 }
 
 // Reload re-reads the rule set from the Store and swaps it in atomically. A
@@ -314,21 +265,13 @@ type Budget struct {
 
 // Budget returns the current action accounting.
 func (e *Engine) Budget() Budget {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	cutoff := time.Now().Add(-time.Minute)
-	recent := 0
-	for _, t := range e.minute {
-		if t.After(cutoff) {
-			recent++
-		}
-	}
+	actions, refused, recent := e.limiter.Counts()
+	perMinute, total := e.limiter.Limits()
 	return Budget{
-		Actions:             e.actions,
-		Refused:             e.limited,
-		MaxActionsPerMinute: e.perMin,
-		MaxActionsTotal:     e.maxTotal,
+		Actions:             actions,
+		Refused:             refused,
+		MaxActionsPerMinute: perMinute,
+		MaxActionsTotal:     total,
 		InLastMinute:        recent,
 	}
 }
@@ -343,22 +286,6 @@ func (e *Engine) snapshot() []Rule {
 	copy(out, e.rules)
 	return out
 }
-
-func (e *Engine) poll(every time.Duration) {
-	t := time.NewTicker(every)
-	defer t.Stop()
-	for {
-		select {
-		case <-e.stopPoll:
-			return
-		case <-t.C:
-			if err := e.Reload(context.Background()); err != nil {
-				e.logger.Warn("rules: periodic reload failed; keeping the rules already loaded", "error", err)
-			}
-		}
-	}
-}
-
 func (e *Engine) run() {
 	defer close(e.done)
 	for evt := range e.sub.C() {
@@ -414,11 +341,8 @@ func (e *Engine) act(ctx context.Context, r Rule, evt eventbus.Event, depth int)
 	// spend rather than bound it, and an action that arrives ten minutes late
 	// is usually worse than one that never arrives — the file it was about has
 	// moved on. The drop is counted (Stats) and logged.
-	if ok, reason := e.allow(); !ok {
-		e.mu.Lock()
-		e.limited++
-		n := e.limited
-		e.mu.Unlock()
+	if ok, reason := e.limiter.Allow(); !ok {
+		_, n, _ := e.limiter.Counts()
 		if n == 1 || n%100 == 0 {
 			e.logger.Warn("rules: action refused by the engine's own limit; the action did not happen",
 				"reason", reason, "rule", r.ID, "name", r.Name,
@@ -453,7 +377,7 @@ func (e *Engine) act(ctx context.Context, r Rule, evt eventbus.Event, depth int)
 // the body is the caller's.
 func (e *Engine) publish(ctx context.Context, r Rule, evt eventbus.Event, depth int) {
 	out := eventbus.Event{
-		ID:        newEventID(),
+		ID:        enginekit.NewEventID(),
 		Topic:     r.Action.Topic,
 		Source:    SourceName,
 		Payload:   evt.Payload,
@@ -520,16 +444,4 @@ func (c *chainDepths) get(id string) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.depth[id]
-}
-
-// newEventID matches the id format the HTTP API's publish path produces (a
-// random 16-byte hex string), because these events sit in the same store and
-// the same stream as those and there is no reason to be able to tell them
-// apart by id shape — Source says where they came from.
-func newEventID() string {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		panic("rules: crypto/rand unavailable: " + err.Error())
-	}
-	return hex.EncodeToString(b)
 }

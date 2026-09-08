@@ -46,6 +46,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"nexuscore/core/internal/enginekit"
 )
 
 // TopicPrefix is the namespace every module request and result lives under. It
@@ -86,16 +88,7 @@ func ResultTopic(moduleID, action string) string {
 	return TopicPrefix + moduleID + "." + action + resultSuffix
 }
 
-// nameRE is the shape a module id and an action must have. It is deliberately
-// module.ValidName's expression, copied rather than imported: this package must
-// not depend on core/internal/module (a workflow step is an event, not a module
-// handle), and the reason for the shape is this package's own — both halves are
-// interpolated into a topic, so a dot would silently redraw the namespace and a
-// "*" would turn the topic into a pattern. docs/KNOWN_BUGS.md KB-18 is the
-// module-id version of the same argument.
-var nameRE = regexp.MustCompile(`^[a-z][a-z0-9-]{0,63}$`)
-
-// actionRE is nameRE plus the underscore. The action half of a topic already
+// actionRE is enginekit.NameRE plus the underscore. The action half of a topic already
 // contains one in every module in this repo — "send_request",
 // "completion_request", "write_request" — so refusing underscores would refuse
 // the shape the convention is written in the moment anybody wants a two-word
@@ -379,7 +372,7 @@ func (s Step) validate() error {
 	if strings.TrimSpace(s.ModuleID) == "" {
 		return fmt.Errorf("module_id is required")
 	}
-	if !nameRE.MatchString(s.ModuleID) {
+	if !enginekit.ValidName(s.ModuleID) {
 		return fmt.Errorf(
 			"module_id %q is not usable: it must be 1-64 characters of lowercase letters, "+
 				"digits and hyphens, starting with a letter. It becomes part of the request "+

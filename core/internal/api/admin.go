@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"nexuscore/core/internal/enginekit"
 	"nexuscore/core/internal/eventbus"
 	"nexuscore/core/internal/module"
 )
@@ -125,7 +126,7 @@ func lifecycleTopic(status module.Status) string {
 // make, and for the opposite reason — there the event *is* the request.
 func (s *Server) publishLifecycle(ctx context.Context, name string, status module.Status) {
 	evt := eventbus.Event{
-		ID:        newEventID(),
+		ID:        enginekit.NewEventID(),
 		Topic:     lifecycleTopic(status),
 		Source:    "core",
 		Payload:   []byte(fmt.Sprintf(`{"module":%q,"status":%q}`, name, status)),

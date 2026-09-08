@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"nexuscore/core/internal/enginekit"
 	"nexuscore/core/internal/eventbus"
 )
 
@@ -58,7 +59,7 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	evt := eventbus.Event{
-		ID:        newEventID(),
+		ID:        enginekit.NewEventID(),
 		Topic:     "webhook." + source,
 		Source:    source,
 		Payload:   body,

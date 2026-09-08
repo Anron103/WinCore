@@ -3,6 +3,7 @@ package scenario
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"slices"
@@ -692,7 +693,16 @@ func TestScenariosAreReturnedInOneStableOrder(t *testing.T) {
 // Twenty messages rather than one for the reason above: before the fix the
 // order was map order, so a single message captured about half the time.
 func TestAScenarioSortedAfterTheReplyStillCaptures(t *testing.T) {
-	e, bus, st := newTestEngine(t)
+	// Unlimited on purpose: this is about dispatch order, and every message
+	// here spends two actions — one reply and one capture — so the default
+	// budget would answer a different question.
+	bus := eventbus.New(64)
+	st := memstore.New()
+	e, err := New(Config{Bus: bus, Records: st, Logger: quiet(), MaxRepliesPerMinute: -1})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(e.Close)
 	for _, sc := range []struct{ name, src, body string }{
 		{"a-reply", "notepadpp:a.txt", "input \"foo\"\noutput \"bar\""},
 		{"z-capture", "notepadpp:z.txt", "require \"foo\"\nstore \"seen\""},
@@ -704,7 +714,7 @@ func TestAScenarioSortedAfterTheReplyStillCaptures(t *testing.T) {
 		e.Load(parsed)
 	}
 
-	const messages = 20 // under DefaultMaxRepliesPerMinute, so no reply is refused
+	const messages = 20
 	for i := range messages {
 		bus.Publish(context.Background(), eventbus.Event{
 			ID: strconv.Itoa(i), Topic: "module.discord.message_received", Source: "discord",
@@ -754,6 +764,81 @@ func TestTheEarlierSourceIsTheOneThatReplies(t *testing.T) {
 		}
 		if !strings.Contains(string(evt.Payload), "from-a") {
 			t.Fatalf("run %d: %s replied, want the earlier source", i, evt.Payload)
+		}
+	}
+}
+
+// ---------------------------------------------------------------- BUG-10
+
+// allow() was called only on the reply path. A capture wrote a record and
+// published a write_request per matching message, checking nothing — so the
+// folder restore SCENARIO_SPEC.md §6 names by hand ("a thousand notes must not
+// become a thousand Discord messages") was a thousand appends and a thousand
+// writes, with only replies bounded.
+func TestCapturesSpendTheSameBudgetAsReplies(t *testing.T) {
+	bus := eventbus.New(64)
+	st := memstore.New()
+	e, err := New(Config{Bus: bus, Records: st, Logger: quiet(), MaxRepliesPerMinute: 3})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(e.Close)
+
+	sc, err := Parse("only-captures", "notepadpp:c.txt", "require \"foo\"\nstore \"seen\"")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Load(sc)
+
+	const messages = 12
+	for i := range messages {
+		bus.Publish(context.Background(), eventbus.Event{
+			ID: strconv.Itoa(i), Topic: "module.discord.message_received", Source: "discord",
+			Payload: []byte(`{"channel_id":"1","content":"foo","author_bot":false}`),
+		})
+	}
+
+	var captures, refused uint64
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		_, captures, refused = e.Stats()
+		if captures+refused >= messages {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if captures != 3 || refused != messages-3 {
+		t.Fatalf("captures = %d, refused = %d over %d messages with a budget of 3", captures, refused, messages)
+	}
+}
+
+// SCENARIO_SPEC.md §7 has always said "Scenarios loaded | 64" and nothing
+// enforced it: Load took an unbounded number of sources from a folder anyone
+// with the folder can drop files into, and the matcher runs over every one of
+// them on every inbound message.
+func TestLoadStopsAtTheScenarioCeiling(t *testing.T) {
+	e, _, _ := newTestEngine(t)
+	for i := range MaxScenarios + 10 {
+		sc, err := Parse("note", fmt.Sprintf("notepadpp:%03d.txt", i), "input \"foo\"\noutput \"bar\"")
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.Load(sc)
+	}
+	if n := len(e.Scenarios()); n != MaxScenarios {
+		t.Fatalf("loaded %d scenarios, want the ceiling of %d", n, MaxScenarios)
+	}
+
+	// Editing a note that is already loaded must still work at the ceiling —
+	// otherwise the limit turns into "your scenarios are now frozen".
+	sc, err := Parse("note", "notepadpp:000.txt", "input \"foo\"\noutput \"changed\"")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Load(sc)
+	for _, got := range e.Scenarios() {
+		if got.Source == "notepadpp:000.txt" && got.Replies[0].Output != "changed" {
+			t.Fatal("replacing a loaded scenario at the ceiling was refused")
 		}
 	}
 }

@@ -21,8 +21,6 @@ package scheduler
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -32,6 +30,7 @@ import (
 
 	"github.com/robfig/cron/v3"
 
+	"nexuscore/core/internal/enginekit"
 	"nexuscore/core/internal/eventbus"
 )
 
@@ -40,20 +39,14 @@ import (
 // schedule is in the payload and in the topic.
 const SourceName = "scheduler"
 
-// EventSaver is the slice of store.Store this package needs: persisting the
-// events it publishes. It is stated as its own one-method interface rather
-// than taking a store.Store so that the Scheduler does not depend on the
-// events/records store at all — store.Store satisfies it as-is, and
-// rules.EventSaver is the same shape arrived at independently.
+// EventSaver is enginekit's, named here because it is part of Config's shape.
 //
 // It matters that the Scheduler saves: store.Store documents that SaveEvent is
 // called right after Publish "so what GET /api/v1/events returns matches what
 // the SSE stream announced". A fired schedule that reached the stream but not
 // the history would quietly break that, and a schedule is precisely the event
 // nobody was watching for when it happened.
-type EventSaver interface {
-	SaveEvent(ctx context.Context, evt eventbus.Event) error
-}
+type EventSaver = enginekit.EventSaver
 
 // Config configures New.
 type Config struct {
@@ -288,7 +281,7 @@ func (s *Scheduler) fire(sc Schedule) {
 
 	now := time.Now().UTC()
 	evt := eventbus.Event{
-		ID:        newEventID(),
+		ID:        enginekit.NewEventID(),
 		Topic:     sc.Topic(),
 		Source:    SourceName,
 		Payload:   firedPayload(sc, now),
@@ -453,16 +446,4 @@ func (s *Scheduler) poll(every time.Duration) {
 			}
 		}
 	}
-}
-
-// newEventID matches the id format the HTTP API's and the rule engine's publish
-// paths produce (a random 16-byte hex string), because these events sit in the
-// same store and the same stream as those and there is no reason to be able to
-// tell them apart by id shape — Source says where they came from.
-func newEventID() string {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		panic("scheduler: crypto/rand unavailable: " + err.Error())
-	}
-	return hex.EncodeToString(b)
 }

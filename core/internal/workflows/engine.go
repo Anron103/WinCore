@@ -2,13 +2,12 @@ package workflows
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"sync"
 	"time"
 
+	"nexuscore/core/internal/enginekit"
 	"nexuscore/core/internal/eventbus"
 	"nexuscore/core/internal/rules"
 )
@@ -21,14 +20,8 @@ import (
 // It is also the loop guard. See Engine.dispatch.
 const SourceName = "workflows"
 
-// EventSaver is the slice of store.Store this package needs: persisting the
-// request events it publishes. Stated as its own one-method interface rather
-// than taking a store.Store, so this package does not depend on the
-// events/records store at all — store.Store satisfies it as-is, and
-// rules.EventSaver is the same shape arrived at independently.
-type EventSaver interface {
-	SaveEvent(ctx context.Context, evt eventbus.Event) error
-}
+// EventSaver is enginekit's, named here because it is part of Config's shape.
+type EventSaver = enginekit.EventSaver
 
 // DefaultMaxConcurrentRuns bounds how many runs may be in flight at once.
 //
@@ -191,7 +184,7 @@ func New(cfg Config) (*Engine, error) {
 	go e.run()
 
 	if cfg.ReloadInterval > 0 {
-		go e.poll(cfg.ReloadInterval)
+		go enginekit.Poll(e.stopPoll, cfg.ReloadInterval, e.logger, "workflows", e.Reload)
 	}
 
 	logger.Info("workflows: engine started",
@@ -288,21 +281,6 @@ func (e *Engine) snapshot() []Workflow {
 	out := make([]Workflow, len(e.workflows))
 	copy(out, e.workflows)
 	return out
-}
-
-func (e *Engine) poll(every time.Duration) {
-	t := time.NewTicker(every)
-	defer t.Stop()
-	for {
-		select {
-		case <-e.stopPoll:
-			return
-		case <-t.C:
-			if err := e.Reload(context.Background()); err != nil {
-				e.logger.Warn("workflows: periodic reload failed; keeping the workflows already loaded", "error", err)
-			}
-		}
-	}
 }
 
 func (e *Engine) run() {
@@ -540,7 +518,7 @@ func shouldRun(c Condition, prevOK bool) bool {
 // avoid it.
 func (e *Engine) runStep(w Workflow, run Run, step Step, idx int, trigger eventbus.Event) (ok bool, reason string) {
 	req := eventbus.Event{
-		ID:        newEventID(),
+		ID:        enginekit.NewEventID(),
 		Topic:     RequestTopic(step.ModuleID, step.Action),
 		Source:    SourceName,
 		Payload:   trigger.Payload,
@@ -668,16 +646,4 @@ func (e *Engine) outcome(w Workflow, run Run, step Step, idx int, evt eventbus.E
 			step.ResultField, step.ResultFailureValue, step.ResultTopic, evt.ID)
 	}
 	return true, ""
-}
-
-// newEventID matches the id format every other publish path in the Core
-// produces (a random 16-byte hex string), because these events sit in the same
-// store and the same stream as those. Source says where they came from; the id
-// shape should not have to.
-func newEventID() string {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		panic("workflows: crypto/rand unavailable: " + err.Error())
-	}
-	return hex.EncodeToString(b)
 }

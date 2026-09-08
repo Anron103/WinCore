@@ -339,6 +339,7 @@ func run(logger *slog.Logger) error {
 			Records:             st,
 			Events:              st,
 			MaxRepliesPerMinute: cfg.ScenarioMaxRepliesPerMinute,
+			MaxActionsTotal:     cfg.ScenarioMaxActionsTotal,
 			Logger:              logger,
 		})
 		if err != nil {
