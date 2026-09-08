@@ -327,12 +327,20 @@ type Config struct {
 //	                          client-only, NEXUSCORE_DATABASE_URL, and
 //	                          deploy/migrations/0006_module_records_sync.sql.
 func Load() (Config, error) {
+	listenAddr, err := getEnv("NEXUSCORE_LISTEN_ADDR", ":8080")
+	if err != nil {
+		return Config{}, err
+	}
+	corsOrigins, err := getEnv("NEXUSCORE_CORS_ORIGINS", "*")
+	if err != nil {
+		return Config{}, err
+	}
 	cfg := Config{
-		ListenAddr:    getEnv("NEXUSCORE_LISTEN_ADDR", ":8080"),
+		ListenAddr:    listenAddr,
 		WebhookSecret: os.Getenv("NEXUSCORE_WEBHOOK_SECRET"),
 		AdminToken:    os.Getenv("NEXUSCORE_ADMIN_TOKEN"),
 		DatabaseURL:   os.Getenv("NEXUSCORE_DATABASE_URL"),
-		CORSOrigins:   getEnv("NEXUSCORE_CORS_ORIGINS", "*"),
+		CORSOrigins:   corsOrigins,
 	}
 
 	rulesEnabled, err := getBool("NEXUSCORE_RULES_ENABLED", false)
@@ -461,7 +469,11 @@ func Load() (Config, error) {
 	// misspelt role that fell back to the default would demote a server to a
 	// client, and nobody finds that out until they go looking for data the node
 	// was never keeping.
-	role, err := cluster.ParseRole(getEnv("NEXUSCORE_ROLE", string(cluster.DefaultRole)))
+	rawRole, err := getEnv("NEXUSCORE_ROLE", string(cluster.DefaultRole))
+	if err != nil {
+		return Config{}, err
+	}
+	role, err := cluster.ParseRole(rawRole)
 	if err != nil {
 		return Config{}, fmt.Errorf("config: NEXUSCORE_ROLE: %w", err)
 	}
@@ -475,7 +487,11 @@ func Load() (Config, error) {
 	// hostnames — so only the characters that would escape the filename are
 	// refused, and the rest is the operator's business.
 	host, _ := os.Hostname()
-	cfg.NodeID = strings.TrimSpace(getEnv("NEXUSCORE_NODE_ID", host))
+	nodeID, err := getEnv("NEXUSCORE_NODE_ID", host)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.NodeID = strings.TrimSpace(nodeID)
 	if strings.ContainsAny(cfg.NodeID, `/\:*?"<>|`) {
 		return Config{}, fmt.Errorf(
 			"config: NEXUSCORE_NODE_ID %q contains a path separator or a character "+
@@ -548,11 +564,31 @@ func Load() (Config, error) {
 	return cfg, nil
 }
 
-func getEnv(key, def string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
+// getEnv returns key's value, or def when key is not set at all.
+//
+// A variable that is *set and empty* is an error, not a request for the
+// default. Treating "" as unset is the trap loadModules already names as
+// folklore and fixed for NEXUSCORE_MODULES — and it was worse here, because it
+// compounds with ApplyFile: os.LookupEnv reports an empty variable as set, so
+// the settings file is skipped, and then this handed back the default anyway.
+// NEXUSCORE_CORS_ORIGINS= — a blank line in a .env, an unset Environment= in a
+// unit file — therefore discarded the tightened value in nexuscore.json and
+// reverted to "*", which echoes any Origin back with
+// Access-Control-Allow-Headers: Authorization.
+//
+// The difference from NEXUSCORE_MODULES is that there an explicit empty *is* a
+// value ("no modules"). For everything read through here it is not one, so the
+// answer is a boot error naming the variable rather than a guess.
+func getEnv(key, def string) (string, error) {
+	v, set := os.LookupEnv(key)
+	if !set {
+		return def, nil
 	}
-	return def
+	if strings.TrimSpace(v) == "" {
+		return "", fmt.Errorf("config: %s is set but empty, which is not a value: "+
+			"unset it to use the default (%q), or give it one", key, def)
+	}
+	return v, nil
 }
 
 // getBool parses a boolean setting, accepting everything strconv.ParseBool

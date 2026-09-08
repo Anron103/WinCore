@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -21,7 +22,12 @@ func setRequired(t *testing.T) {
 // deployment is the one that needs no configuration to be correct.
 func TestLoadRoleDefault(t *testing.T) {
 	setRequired(t)
-	t.Setenv("NEXUSCORE_ROLE", "")
+	// Unset, not empty: an empty NEXUSCORE_ROLE is now a boot error naming the
+	// variable, which is the point — "" was never a role, it was a typo that
+	// looked like a default. t.Setenv first so the cleanup still restores
+	// whatever the developer had.
+	t.Setenv("NEXUSCORE_ROLE", "placeholder")
+	os.Unsetenv("NEXUSCORE_ROLE")
 	t.Setenv("NEXUSCORE_PEERS", "")
 
 	cfg, err := Load()
