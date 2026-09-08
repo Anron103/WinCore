@@ -323,9 +323,28 @@ func inboundMessage(update *models.Update) *models.Message {
 // dropped: the module keeps serving, because a bad publisher should not take
 // the Telegram connection down with it.
 //
-// Sends go out one at a time, each waiting for its chat's throttle slot, so a
-// burst of bus events is spaced rather than fired at Telegram unbounded.
+// Sends are spaced per chat rather than fired at Telegram unbounded, and each
+// one waits for its slot on a worker rather than on this loop — see
+// maxInFlightSends.
+// maxInFlightSends caps how many sends are in flight at once.
+//
+// Sends are handed to workers rather than made on the receive loop, because
+// waiting on that loop is waiting on everything. throttle.wait spaces sends to
+// one chat by 33ms, so 100 queued sends to one busy chat is ~3.3s during which
+// nothing is received at all — and the bus subscriber buffer is 64 events and
+// drops past it, so a long stall turns into silently discarded sends for every
+// other chat. throttle.go's "different chats never waiting on each other" was
+// true of reserve() and never of the loop that called it.
+//
+// The slot is still claimed on the receive loop, so the bound is unchanged. It
+// is the waiting that moved. The pattern is modules/ai's.
+const maxInFlightSends = 8
+
 func (s *server) watchSendRequests(ctx context.Context, stream modulev1.CoreService_SubscribeEventsClient, snd sender) {
+	slots := make(chan struct{}, maxInFlightSends)
+	var wg sync.WaitGroup
+	defer wg.Wait() // the receive loop ending must not abandon sends already accepted
+
 	for {
 		evt, err := stream.Recv()
 		if err != nil {
@@ -340,15 +359,36 @@ func (s *server) watchSendRequests(ctx context.Context, stream modulev1.CoreServ
 			log.Printf("telegram: dropping event %s: %v", evt.GetId(), err)
 			continue
 		}
-		if err := s.throttle.wait(ctx, req.ChatID.String()); err != nil {
-			return // ctx done: Stop is running.
+		// Reserved here, waited on there. reserve() never blocks, so the loop
+		// stays hot, and reserving in arrival order is what keeps two sends to
+		// one chat in that order.
+		delay := s.throttle.reserve(req.ChatID.String())
+
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			return // Stop is running.
 		}
-		if _, err := sendWithBackoff(ctx, snd, req); err != nil {
-			if ctx.Err() != nil {
-				return
+		if !s.run.enter() {
+			<-slots
+			return
+		}
+		wg.Add(1)
+		go func(req sendRequest, delay time.Duration) {
+			defer wg.Done()
+			defer s.run.leave()
+			defer func() { <-slots }()
+
+			if err := s.throttle.waitFor(ctx, delay); err != nil {
+				return // ctx done: Stop is running.
 			}
-			log.Printf("telegram: send to chat %s failed: %v", req.ChatID, err)
-		}
+			if _, err := sendWithBackoff(ctx, snd, req); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				log.Printf("telegram: send to chat %s failed: %v", req.ChatID, err)
+			}
+		}(req, delay)
 	}
 }
 

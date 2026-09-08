@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -206,8 +207,14 @@ func TestWatchSendRequestsDropsBadEventsAndKeepsGoing(t *testing.T) {
 	if f.calls != 2 {
 		t.Fatalf("sent %d message(s), want 2 (the two well-formed requests)", f.calls)
 	}
-	if f.last == nil || f.last.Text != "second" {
-		t.Errorf("last sent = %+v, want text \"second\"", f.last)
+	// Both went out. Which one was *last* is no longer a property: with the
+	// throttle set to no spacing at all, two sends to one chat are dispatched
+	// to workers that genuinely overlap. Production spaces them by
+	// perChatInterval, and reserving in arrival order is what keeps that order.
+	sent := f.sent()
+	slices.Sort(sent)
+	if !slices.Equal(sent, []string{"first", "second"}) {
+		t.Errorf("sent %v, want both well-formed requests", f.sent())
 	}
 }
 
@@ -264,5 +271,49 @@ func TestThrottleIsConcurrencySafe(t *testing.T) {
 	wg.Wait()
 	if len(th.next) != 5 {
 		t.Errorf("ledger holds %d chats, want 5", len(th.next))
+	}
+}
+
+// BUG-11: throttle.wait ran inside the single stream.Recv() loop, so nothing
+// was received while it waited. 100 queued sends to one busy chat is ~3.3s of
+// head-of-line blocking at the 33ms per-chat interval, and every other chat
+// waits behind it — while the bus subscriber buffer is 64 events and drops past
+// it, so a long stall turns into silently discarded sends. throttle.go claims
+// "different chats never waiting on each other"; throttle_test.go asserted that
+// against reserve() in isolation and never against the loop that called it.
+func TestABusyChatDoesNotHoldUpAnother(t *testing.T) {
+	s := newServer("127.0.0.1:1")
+	s.throttle = newThrottle(80 * time.Millisecond)
+
+	// Four for chat 1, then one for chat 2. Serially the last one waits behind
+	// all four of the first chat's slots.
+	stream := &fakeStream{events: []*modulev1.Event{
+		{Id: "a1", Topic: topicSendRequest, Payload: []byte(`{"chat_id":1,"text":"a1"}`)},
+		{Id: "a2", Topic: topicSendRequest, Payload: []byte(`{"chat_id":1,"text":"a2"}`)},
+		{Id: "a3", Topic: topicSendRequest, Payload: []byte(`{"chat_id":1,"text":"a3"}`)},
+		{Id: "a4", Topic: topicSendRequest, Payload: []byte(`{"chat_id":1,"text":"a4"}`)},
+		{Id: "b1", Topic: topicSendRequest, Payload: []byte(`{"chat_id":2,"text":"b1"}`)},
+	}}
+	f := &fakeSender{}
+	s.watchSendRequests(context.Background(), stream, f)
+
+	sent := f.sent()
+	if len(sent) != 5 {
+		t.Fatalf("sent %v, want all five", sent)
+	}
+	if slices.Index(sent, "b1") > slices.Index(sent, "a4") {
+		t.Errorf("the second chat's only message went out after the first chat's fourth: %v\n"+
+			"chat 2 has no slots to wait for; it was waiting on chat 1's", sent)
+	}
+	// And chat 1 keeps its own order, which is why the slot is reserved on the
+	// receive loop rather than in the worker.
+	var chat1 []string
+	for _, txt := range sent {
+		if strings.HasPrefix(txt, "a") {
+			chat1 = append(chat1, txt)
+		}
+	}
+	if !slices.Equal(chat1, []string{"a1", "a2", "a3", "a4"}) {
+		t.Errorf("chat 1's sends were reordered: %v", chat1)
 	}
 }

@@ -3,6 +3,7 @@ package discord
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,20 +13,35 @@ import (
 // fakeSender stands in for *discordgo.Session: it records the calls and
 // replays a scripted sequence of results, so the retry logic is exercised
 // without a Discord session or any network.
+//
+// It is mutex-guarded because sends are made on a bounded worker pool rather
+// than on the receive loop, so two of them genuinely overlap.
 type fakeSender struct {
-	results []error
-	calls   int
-	last    *discordgo.MessageSend
+	mu       sync.Mutex
+	results  []error
+	calls    int
+	last     *discordgo.MessageSend
+	contents []string
 }
 
 func (f *fakeSender) ChannelMessageSendComplex(_ string, data *discordgo.MessageSend, _ ...discordgo.RequestOption) (*discordgo.Message, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.last = data
+	f.contents = append(f.contents, data.Content)
 	i := f.calls
 	f.calls++
 	if i < len(f.results) && f.results[i] != nil {
 		return nil, f.results[i]
 	}
 	return &discordgo.Message{ID: "sent"}, nil
+}
+
+// sent returns the message contents that went out, in the order they were sent.
+func (f *fakeSender) sent() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.contents...)
 }
 
 // rateLimited builds the error DiscordGo returns for a 429 when

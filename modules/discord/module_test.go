@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -180,8 +181,13 @@ func TestWatchSendRequestsDropsBadEventsAndKeepsGoing(t *testing.T) {
 	if f.calls != 2 {
 		t.Fatalf("sent %d message(s), want 2 (the two well-formed requests)", f.calls)
 	}
-	if f.last == nil || f.last.Content != "second" {
-		t.Errorf("last sent = %+v, want content \"second\"", f.last)
+	// Both went out. Which one was *last* is no longer a property: sends are
+	// dispatched to a bounded worker pool so the receive loop is not blocked by
+	// a 429's Retry-After, and two workers genuinely overlap.
+	sent := f.sent()
+	slices.Sort(sent)
+	if !slices.Equal(sent, []string{"first", "second"}) {
+		t.Errorf("sent %v, want both well-formed requests", f.sent())
 	}
 }
 

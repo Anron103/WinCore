@@ -311,7 +311,21 @@ func (s *server) onMessage(sess *discordgo.Session, m *discordgo.MessageCreate, 
 // or Core closes the stream. One malformed or failed request is logged and
 // dropped: the module keeps serving, because a bad publisher should not take
 // the Discord connection down with it.
+// maxInFlightSends caps how many sends are in flight at once.
+//
+// Sends are handed to workers rather than made on the receive loop for
+// telegram's reason, which applies harder here: sendWithBackoff honours a 429's
+// Retry-After and that reaches 30 seconds, during which the loop received
+// nothing at all — and the bus subscriber buffer is 64 events and drops past
+// it, so one rate-limited channel silently discarded every other channel's
+// sends. The pattern is modules/ai's.
+const maxInFlightSends = 8
+
 func (s *server) watchSendRequests(ctx context.Context, stream modulev1.CoreService_SubscribeEventsClient, sess sender) {
+	slots := make(chan struct{}, maxInFlightSends)
+	var wg sync.WaitGroup
+	defer wg.Wait() // the receive loop ending must not abandon sends already accepted
+
 	for {
 		evt, err := stream.Recv()
 		if err != nil {
@@ -326,12 +340,28 @@ func (s *server) watchSendRequests(ctx context.Context, stream modulev1.CoreServ
 			log.Printf("discord: dropping event %s: %v", evt.GetId(), err)
 			continue
 		}
-		if _, err := sendWithBackoff(ctx, sess, req); err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			log.Printf("discord: send to channel %s failed: %v", req.ChannelID, err)
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			return // Stop is running.
 		}
+		if !s.run.enter() {
+			<-slots
+			return
+		}
+		wg.Add(1)
+		go func(req sendRequest) {
+			defer wg.Done()
+			defer s.run.leave()
+			defer func() { <-slots }()
+
+			if _, err := sendWithBackoff(ctx, sess, req); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				log.Printf("discord: send to channel %s failed: %v", req.ChannelID, err)
+			}
+		}(req)
 	}
 }
 

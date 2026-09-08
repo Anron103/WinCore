@@ -83,7 +83,17 @@ func (t *throttle) pruneLocked(now time.Time) {
 // which is what lets Stop return promptly with sends still queued behind the
 // rate limit.
 func (t *throttle) wait(ctx context.Context, key string) error {
-	d := t.reserve(key)
+	return t.waitFor(ctx, t.reserve(key))
+}
+
+// waitFor blocks for d, or until ctx is done.
+//
+// It is split out of wait so a caller can reserve on one goroutine and serve
+// the wait on another. reserve() is a map update under a mutex and never
+// blocks, so reserving in arrival order on the receive loop keeps two sends to
+// one chat in that order — which workers racing for the same chat's slot would
+// not — while the sleeping happens off the loop.
+func (t *throttle) waitFor(ctx context.Context, d time.Duration) error {
 	if d <= 0 {
 		return ctx.Err()
 	}
