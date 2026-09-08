@@ -269,63 +269,16 @@ type Config struct {
 	SyncEnabled bool
 }
 
-// Load reads Config from environment variables:
+// Load reads Config from the environment, and from the settings file when
+// ApplyFile has already been called.
 //
-//	NEXUSCORE_LISTEN_ADDR     optional, default ":8080"
-//	NEXUSCORE_WEBHOOK_SECRET  required
-//	NEXUSCORE_ADMIN_TOKEN     required
-//	NEXUSCORE_DATABASE_URL    optional
-//	NEXUSCORE_CORS_ORIGINS    optional, default "*"
-//	NEXUSCORE_MODULES         optional, default "echo" (see modules.go for the
-//	                          per-module NEXUSCORE_MODULE_<NAME>_* settings)
-//	NEXUSCORE_RULES_ENABLED   optional, default false — the in-Core rule engine
-//	NEXUSCORE_RULES_RELOAD_INTERVAL
-//	                          optional, default off, e.g. "30s" — poll the rule
-//	                          store on this interval as well as on Reload()
-//	NEXUSCORE_SCHEDULER_ENABLED
-//	                          optional, default false — the in-Core scheduler
-//	NEXUSCORE_SCHEDULER_RELOAD_INTERVAL
-//	                          optional, default off, e.g. "30s" — poll the
-//	                          schedule store as well as on Reload()
-//	NEXUSCORE_SCHEDULER_TIMEZONE
-//	                          optional, default the host's local zone, e.g.
-//	                          "Europe/Prague" — what "0 7 * * *" means
-//	NEXUSCORE_WORKFLOWS_ENABLED
-//	NEXUSCORE_SECRETS_PATH    optional — where the encrypted secrets file lives.
-//	NEXUSCORE_SECRETS_FORCE_FILE
-//	                          optional, default false — skip the keyring probe and
-//	                          use the encrypted file. Set it on a headless server,
-//	                          in CI, and in any harness.
-//	                          Default is machine-wide; set it to keep a test or a
-//	                          second Core out of your real credential store.
-//	NEXUSCORE_SCENARIO_ENABLED
-//	                          optional, default false — the in-Core scenario
-//	                          engine: notes that tell bots what to answer.
-//	NEXUSCORE_SCENARIO_MAX_REPLIES_PER_MINUTE
-//	                          optional — actions across all scenarios per minute.
-//	NEXUSCORE_SCENARIO_MAX_ACTIONS_TOTAL
-//	                          optional, default unlimited — actions across all
-//	                          scenarios for the life of the process.
-//	                          optional, default false — the in-Core workflow
-//	                          engine. Needs deploy/migrations/0007_workflows.sql.
-//	NEXUSCORE_WORKFLOWS_RELOAD_INTERVAL
-//	                          optional, default off, e.g. "30s" — poll the
-//	                          workflow store as well as on Reload()
-//	NEXUSCORE_WORKFLOWS_MAX_CONCURRENT_RUNS
-//	                          optional, default 16; negative means unlimited
-//	NEXUSCORE_ROLE            optional, default "client-only" — this node's part
-//	                          in a multi-node deployment; also "server" or
-//	                          "server+aggregate". Changing it takes a restart.
-//	NEXUSCORE_PEERS           optional, default none — comma-separated
-//	                          PostgreSQL connection strings for the peer Cores'
-//	                          databases, e.g.
-//	                          "postgres://nexuscore@10.0.0.2:5432/nexuscore".
-//	                          Core dials none of them; the local PostgreSQL
-//	                          server does, when NEXUSCORE_SYNC_ENABLED is set.
-//	NEXUSCORE_SYNC_ENABLED    optional, default false — replicate module_records
-//	                          between nodes. Needs a role other than
-//	                          client-only, NEXUSCORE_DATABASE_URL, and
-//	                          deploy/migrations/0006_module_records_sync.sql.
+// The variables are deliberately not listed here. Every one of them is
+// documented on the Config field it fills, and again in docs/SETUP.md §3 for
+// the operator who is setting them rather than reading this. This was the third
+// copy and the one that rotted: NEXUSCORE_WORKFLOWS_ENABLED lost its
+// description entirely and the orphaned text drifted thirteen lines down the
+// block, where it read as belonging to the setting above it. A list that three
+// places state and nothing checks is a list that will be wrong again.
 func Load() (Config, error) {
 	listenAddr, err := getEnv("NEXUSCORE_LISTEN_ADDR", ":8080")
 	if err != nil {

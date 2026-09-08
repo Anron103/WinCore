@@ -6,17 +6,10 @@
 // require either by default. main.go only imports this package when
 // NEXUSCORE_DATABASE_URL is actually set.
 //
-// Driver note: this uses database/sql with lib/pq rather than pgx.
-// pgx is the more actively developed driver and a perfectly reasonable
-// choice — the reason it isn't this one is specific to the sandbox this
-// package was built and verified in: pgx's dependency graph pulls in a
-// test-only chain (pgservicefile -> testify -> yaml.v3 -> check.v1) that
-// needs several gopkg.in hosts a restricted network egress allowlist
-// doesn't include, whereas lib/pq has zero third-party dependencies and
-// built cleanly first try. On a machine with normal internet access this
-// isn't a real constraint either way — swapping the driver later is a
-// contained change: only this file and go.mod would need to change, since
-// nothing outside this package touches database/sql or lib/pq directly.
+// Driver note: database/sql with lib/pq, which has no third-party dependencies
+// of its own. pgx is the more actively developed driver and swapping to it is a
+// contained change — only this file and go.mod — since nothing outside this
+// package touches database/sql or lib/pq directly.
 package pgstore
 
 import (

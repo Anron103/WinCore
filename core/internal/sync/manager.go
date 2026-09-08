@@ -184,11 +184,11 @@ func ValidatePeerAddr(addr string) error {
 // synccheck asserts that no peer's raw address appears in a Core's output; this
 // is what makes that pass.
 //
-// Both libpq forms are handled: the userinfo half of a URI, and a password=
-// keyword. Anything it does not recognize is returned unchanged, which is the
-// safe direction only because what it does not recognize is a string with no
-// password in either standard place — a caller wanting a guarantee should log
-// SubscriptionName instead, which is derived and carries nothing.
+// Both libpq forms are handled: the userinfo half of a URI, and the password=
+// and sslpassword= keywords, every occurrence of each. Anything it does not
+// recognize is returned unchanged, and that is still not a guarantee — a caller
+// who needs one should log SubscriptionName, which is derived and carries
+// nothing.
 func RedactPeerAddr(addr string) string {
 	const mask = "***"
 

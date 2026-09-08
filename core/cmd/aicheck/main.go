@@ -443,9 +443,12 @@ type completionResult struct {
 // carries the same event id, so a duplicate delivery produces an identical
 // result rather than a second, differently-correlated one.
 //
-// Core now signals this: SubscribeEvents sends a readiness header once the bus
-// subscription exists (grpcmodule.SubscribeReadyHeader, KB-11). Waiting on it
-// would replace the republish loop below.
+// Core does signal readiness — SubscribeEvents sends a header once the bus
+// subscription exists (grpcmodule.SubscribeReadyHeader, KB-11) — but that is
+// the *module's* stream, and this harness is a different process. The loop goes
+// when a module waits on the header for the subscription its requests arrive
+// on. None does: obsidian and notepadpp wait on it only for the census, on
+// their read stream, and ai does not wait at all.
 //
 // Results are matched on event_id, so a duplicate answer to an earlier phase's
 // request is skipped rather than mistaken for this one's.

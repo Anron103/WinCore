@@ -199,14 +199,23 @@ Core refuses to start without them:
 | `NEXUSCORE_DATABASE_URL` | no | — | PostgreSQL DSN; unset means in-memory |
 | `NEXUSCORE_MODULES` | no | `echo` | Comma-separated module ids to register |
 | `NEXUSCORE_SECRETS_KEY` | see §4 | — | base64 32-byte key for the file secrets backend |
+| `NEXUSCORE_SECRETS_PATH` | no | machine-wide config dir | Where the encrypted secrets file lives. Set it to keep a test Core out of your real credential store |
+| `NEXUSCORE_SECRETS_FORCE_FILE` | no | `false` | Skip the OS-keyring probe and use the encrypted file. Set it on a headless server, in CI, and in any harness |
+| `NEXUSCORE_CONFIG_FILE` | no | `nexuscore.json` beside the binary | Settings file read at boot; an environment variable always wins over it |
+| `NEXUSCORE_HEALTH_INTERVAL` | no | 30s | How often Core asks each module whether it is actually working; negative turns polling off |
 | `NEXUSCORE_RULES_ENABLED` | no | `false` | Turn on the in-Core rule engine (see below) |
 | `NEXUSCORE_RULES_RELOAD_INTERVAL` | no | off | e.g. `30s` — also re-read rules on this interval |
+| `NEXUSCORE_RULES_MAX_ACTIONS_PER_MINUTE` | no | 60 | Actions across all rules per rolling minute; negative means unlimited |
+| `NEXUSCORE_RULES_MAX_ACTIONS_TOTAL` | no | unlimited | Actions across all rules for the life of the process — the half a per-minute window cannot provide |
 | `NEXUSCORE_SCHEDULER_ENABLED` | no | `false` | Turn on the in-Core scheduler (see below) |
 | `NEXUSCORE_SCHEDULER_RELOAD_INTERVAL` | no | off | e.g. `30s` — also re-read schedules on this interval |
 | `NEXUSCORE_SCHEDULER_TIMEZONE` | no | host local | e.g. `Europe/Prague` — what `0 7 * * *` means |
 | `NEXUSCORE_WORKFLOWS_ENABLED` | no | `false` | Turn on the in-Core workflow engine (see below) |
 | `NEXUSCORE_WORKFLOWS_RELOAD_INTERVAL` | no | off | e.g. `30s` — also re-read workflows on this interval |
 | `NEXUSCORE_WORKFLOWS_MAX_CONCURRENT_RUNS` | no | `16` | Runs in flight at once; negative means unlimited |
+| `NEXUSCORE_SCENARIO_ENABLED` | no | `false` | Turn on the in-Core scenario engine: notes that tell bots what to answer |
+| `NEXUSCORE_SCENARIO_MAX_REPLIES_PER_MINUTE` | no | 30 | Scenario actions per rolling minute — replies *and* captures; negative means unlimited |
+| `NEXUSCORE_SCENARIO_MAX_ACTIONS_TOTAL` | no | unlimited | Scenario actions for the life of the process |
 | `NEXUSCORE_ROLE` | no | `client-only` | This node's role: `client-only`, `server`, or `server+aggregate` |
 | `NEXUSCORE_PEERS` | no | none | Comma-separated **PostgreSQL connection strings** for the peer Cores' databases |
 | `NEXUSCORE_SYNC_ENABLED` | no | `false` | Replicate `module_records` between nodes (see below) |

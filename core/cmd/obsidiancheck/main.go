@@ -571,9 +571,12 @@ func (h *harness) publishWriteRequest(path, content string) {
 // identical content, so a duplicate delivery is a no-op rather than a second,
 // different note.
 //
-// Core now signals this: SubscribeEvents sends a readiness header once the bus
-// subscription exists (grpcmodule.SubscribeReadyHeader, KB-11). Waiting on it
-// would replace the republish loop below.
+// Core does signal readiness — SubscribeEvents sends a header once the bus
+// subscription exists (grpcmodule.SubscribeReadyHeader, KB-11) — but that is
+// the *module's* stream, and this harness is a different process. The loop goes
+// when a module waits on the header for the subscription its requests arrive
+// on. None does: obsidian and notepadpp wait on it only for the census, on
+// their read stream, and ai does not wait at all.
 func (h *harness) requestWriteAndAwaitFile(path, content, target string) error {
 	const republishEvery = 2 * time.Second
 
