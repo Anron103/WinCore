@@ -44,6 +44,14 @@
 #                     defect stays fixed, every open one is still real)
 #  18. http smoke   — smoke-test.sh (admin API + CORS preflight), if curl + openssl
 #  19. web dash     — Plan C dashboard: npm unit tests + production build, if npm
+#  20. scenarios    — scenario-test.sh (the whole system at once: two instances of
+#                     one module template side by side with separate credentials,
+#                     an inbound event reaching one and not the other, a second
+#                     Core refused, and a lock left by a dead process reclaimed)
+#  21. one binary   — onecheck (the shipping configuration: one executable, no
+#                     module binaries, no Vite, a settings file instead of an
+#                     environment — the only step that runs what an operator
+#                     actually unzips)
 #
 # Optional: set NEXUSCORE_DATABASE_URL (with every file in deploy/migrations
 # applied — 0001_init.sql through 0007_workflows.sql) to also run the pgstore
