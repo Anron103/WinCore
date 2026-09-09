@@ -9,7 +9,7 @@
 set -u
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-ADDR="localhost:8099"
+ADDR="127.0.0.1:8099"
 TOKEN="smoke-$(date +%s)"
 TMP="$(mktemp -d)"
 BIN="$TMP/nexuscore"
@@ -50,7 +50,14 @@ export no_proxy='127.0.0.1,localhost' NO_PROXY='127.0.0.1,localhost'
 
 export NEXUSCORE_WEBHOOK_SECRET=dev-secret
 export NEXUSCORE_ADMIN_TOKEN="$TOKEN"
-export NEXUSCORE_LISTEN_ADDR=":8099"
+# Loopback, not ":8099". A bare ":port" binds every interface, and on Windows
+# that makes the firewall prompt — and then add a permanent inbound Allow rule
+# keyed to this run's binary, which lives under a fresh mktemp -d every time. So
+# each answered prompt left one more orphan rule naming a path that no longer
+# exists, granting inbound access to anything later written to a user-writable
+# temp path. Nothing here needs an interface: $ADDR is loopback. Every other
+# listener in the tree already binds 127.0.0.1 for the same reason.
+export NEXUSCORE_LISTEN_ADDR="127.0.0.1:8099"
 export NEXUSCORE_CORS_ORIGINS="*"
 export NEXUSCORE_SECRETS_KEY="$(openssl rand -base64 32)"
 export XDG_CONFIG_HOME="$TMP/cfg"          # keep the secrets file in TMP
